@@ -1,0 +1,17 @@
+id: async-result-ignored
+language: java
+severity: warning
+message: >-
+  The CompletableFuture returned by an *Async call is discarded: failures vanish and ordering is lost.
+  Return/compose it (thenCompose) or attach an explicit .exceptionally(...) handler that logs.
+rule:
+  kind: expression_statement
+  has:
+    kind: method_invocation
+    has:
+      field: name
+      regex: 'Async$'
+    not:
+      has:
+        field: name
+        regex: '^(thenApplyAsync|thenAcceptAsync|thenRunAsync|thenComposeAsync|whenCompleteAsync|handleAsync|supplyAsync|runAsync|thenCombineAsync|exceptionallyAsync)$'

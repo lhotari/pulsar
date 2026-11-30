@@ -1,0 +1,10 @@
+id: async-no-executor
+language: java
+severity: warning
+message: >-
+  supplyAsync/runAsync without an explicit executor runs on ForkJoinPool.commonPool(), which Pulsar does
+  not size or name and where blocking starves unrelated work. Pass the intended executor.
+rule:
+  any:
+    - pattern: CompletableFuture.supplyAsync($A)
+    - pattern: CompletableFuture.runAsync($A)

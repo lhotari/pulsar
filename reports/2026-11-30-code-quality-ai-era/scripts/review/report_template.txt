@@ -1,0 +1,559 @@
+# 02 — The review process in apache/pulsar, 2025-12 to 2026-11
+
+Slice of the "code quality and maintainer time in the AI era" report. It tests the review-process
+claims of the draft dev@ email with data from apache/pulsar: who reviews, how much review a PR gets,
+what the observably unverified AI-assisted PRs cost, and whether "close it and fix it directly" is
+supported by what already happened.
+
+**Data.** 2,752 pull requests pulled through the GitHub GraphQL API on 2026-11-30: every PR created
+since 2025-11-01, every PR merged or closed since then, and every open PR, each with its reviews,
+review threads, conversation comments, commits and close/cross-reference events. Unless a table says
+otherwise, "merged" means merged to `master` between 2025-12-01 and 2026-11-30 (1,935 PRs), and
+"created in the window" means created 2025-11-30..2026-11-30. All PRs were fetched at full depth, so
+the numbers are not sampled. 68 review threads were read in full or in digest for the qualitative
+parts, plus the closing comments of all 119 non-committer PRs closed without merge.
+
+**Terms.** *Committer* = member of the `apache/pulsar-committers` GitHub team on 2026-11-30 (84
+logins, 33 of them authored a PR in the window). *Non-committer* PRs are split by the author's
+history at the time the PR was opened: *first-time* (no PR merged in apache/pulsar before),
+*occasional* (1–4 merged), *regular* (5 or more). *Substantive comment* = an inline review comment,
+a review body or a conversation comment written by a human other than the PR author, excluding
+empty bodies, "LGTM"/"thanks"-type one-liners and `/pulsarbot` commands. *Round* = a review with
+feedback followed by a new non-merge commit. *Maintainer comments/characters* = substantive comments
+by committers on a PR they did not author, and their length. Non-committer authors are never named;
+PR numbers are given as evidence.
+
+## The ten findings that matter most
+
+1. **Review and merge rights are exercised by very few people, and that did not change while volume
+   grew tenfold.** 55 people reviewed at least one PR in 12 months, but the busiest reviewer did 29%
+   of all PR reviews, the top two 47%, the top five 79%, the top ten 95%. Each month 15–20 people
+   review; that number was the same at 43 merged PRs/month (2025-12) and at 427 (2026-11). The
+   busiest reviewer went from 32 PRs reviewed in a month to 360. Two people (merlimat 38%, lhotari
+   34%) pressed the merge button on 72% of merged PRs; the top five on 94%.
+2. **Every merged PR had at least one human approval, but two thirds had exactly one, and half had
+   no substantive review comment.** 0 of 1,935 merged without an approval; 67% had one approver;
+   50% merged with zero substantive human comments; 40% were merged by their own author (16% when
+   the two top committers' own PRs are left out).
+3. **Review depth did not fall in step with volume. It fell when the two top committers' own PRs
+   became most of the flow, and recovered afterwards.** The zero-comment share was 34–49% in
+   2025-12..2026-02, 57–74% in 2026-03..2026-09 and 29–43% in 2026-10..11. In March 2026, 99 of 122
+   merged PRs were authored by merlimat or lhotari; in October and November that share was 45–47%.
+   Their own PRs merge with zero substantive comments 61% (merlimat) and 78% (lhotari) of the time
+   and with a single approver 85% and 66% of the time; for other committers and for non-committers
+   the zero-comment share is 25%.
+4. **Non-committer PRs are reviewed more, not less, than a year ago.** Sep–Nov 2026 versus Dec–Feb:
+   mean substantive comments 4.57 vs 3.95, at least one review round 53% vs 42%, two or more
+   approvers 54% vs 47%. Comments per 100 changed lines fell (1.59 vs 3.62) because the PRs grew
+   (median 137 vs 67 changed lines).
+5. **The two top committers review each other, but not instantly.** lhotari approved 57% of
+   merlimat's merged PRs and was the only approver on 44%; merlimat approved 50% of lhotari's and
+   was the only approver on 34%. Median time from PR creation to first approval was 354 minutes
+   for merlimat's PRs and 154 for lhotari's; 2–3% were approved within 5 minutes and 5–9% within 15.
+   The weak spot is size, not speed: of 105 PRs of 1,000+ changed lines by the two, 72 had one
+   approver and 45 had no substantive comment (other authors: 3 of 50 with no comment).
+6. **Explicit AI attribution is as common among committers as among outside contributors, and it
+   does not predict trouble.** A tool is named in a commit trailer or the PR body on 64% of
+   lhotari's PRs, 28% of other committers', 39% of non-committers' and 7% of merlimat's. It rose
+   through the year: of the PRs created in November 2026 it is on 41 of 49 by other committers, 70
+   of 124 by regular contributors and 20 of 39 by first-time contributors. Non-committer PRs with
+   attribution merged slightly more often than those without (75% vs 68%) with about the same
+   number of rounds (0.81 vs 0.69).
+7. **PRs with observable evidence of missing human verification exist, are few, and are expensive
+   one by one.** 38 of 648 non-committer PRs (6%), from 16 of 127 authors, carry at least one of:
+   the description says the tests were not run; a reviewer reports the head does not compile or
+   fails checkstyle; a reviewer shows the new test passes without the fix; a maintainer cites the
+   human-in-the-loop rule; agent artefacts leaked into the text. Three authors account for 22 of
+   the 38. These PRs drew 8.1 maintainer comments on average against 4.1 for the rest, and 26% of
+   them merged against 73%. They took 11% of the maintainer comments and 13% of the maintainer
+   characters written on non-committer PRs; in November 2026, 11% of all committer review text.
+   This is a lower bound on prevalence: it only counts what somebody wrote down.
+8. **The policy the email proposes is already being applied.** `AGENTS.md` with the "human in the
+   loop" rule was merged on 2026-05-27 (#25871); the rule was in its first version. A maintainer
+   first quoted it to a contributor on 2026-06-03 (#25893). Since then maintainers cited it, or
+   asked "are you a bot", on 17 PRs by 8 authors, and closed 7 PRs by 3 authors with that pointer.
+   Closing early cost one comment per PR (#26107, #26426, #26428); the one case that was reviewed
+   first cost 31 maintainer comments from three committers over five rounds before it was closed
+   (#26729).
+9. **Maintainers already supersede contributor PRs, mostly for reasons other than AI.** 17 of the
+   119 non-committer PRs closed without merge (3% of all 654) were replaced by a committer's own PR
+   or direct push; 3 of those 17 are in the weak-verification set. The replacing PRs took a median
+   31 hours from creation to merge; the replaced PRs had been open a median 22 days. Committers also
+   pushed their own commits onto 40 contributor branches (34 of them merged). On the other side, one
+   issue behind an AI-policy close was fixed eleven weeks later by another first-time contributor
+   (#26428 → #27509), and nothing referencing the other one (#26425) has been merged.
+10. **The burst authors are the committers.** merlimat opened up to 112 PRs in seven days and
+    lhotari up to 71; 1,030 of their 1,113 PRs fall inside a seven-day window holding ten or more of
+    their own PRs. Five non-committers reached 10–19 PRs in a week; their burst PRs merged at 78%
+    and 6 of 155 are in the weak-verification set. The pattern that goes with trouble is narrower:
+    a contributor with fewer than five merged PRs opening five or more in a week (7 authors, 50 PRs,
+    50% merged, 13 in the weak-verification set).
+
+Two findings about the data itself: (a) GitHub search undercounts closed PRs (34 returned for
+October 2026, 368 actual), so `data/closed-unmerged.json` is incomplete; this slice re-enumerated
+through the `pullRequests` connection. (b) The open-PR backlog grew from 405 to 517 between
+2025-11-30 and 2026-10-13 and was then cut to 103 in ten days by a one-off triage in which
+merlimat closed 331 PRs; it stands at 132.
+
+## Claims: supported / not supported / undetermined
+
+| Claim in the draft email | Verdict | Evidence |
+|---|---|---|
+| "We are receiving more and more PRs where an AI agent has been applied blindly and the contributor relies on maintainer feedback to adjust the content." | **Partly supported.** The cases are real and the absolute number rose with volume (0–1 per month until April 2026, 5–10 per month in May–June and September–November). As a share of non-committer PRs it did not rise (5 of 51 in May, 10 of 179 in November). They come from few authors. | §3.2, §3.4 |
+| "Reviewing the resulting PRs consumes our time." | **Supported in direction; the size is 11–13% of review output on outside PRs, not the bulk of it.** Per PR these cost about twice the comments and 2.5 times the text. Time itself is not observable, and maintainers' reviews are now largely tool-assisted, so text volume overstates hours. | §3.3, §1.2 |
+| "At least some recent PRs seem to violate the ASF Generative Tooling guidance and our AGENTS.md (a human must have reviewed and verified the change)." | **Supported.** 13 PRs by 2 authors state in the description that the tests could not be run locally; one PR was announced as generated by an autonomous "swarm"; one PR's body and review replies were unexpanded agent file references; reviewers found 6 PRs whose head did not compile. | §3.2, vignettes 1–4 |
+| Proposal: close unverified PRs with a pointer to AGENTS.md. | **Supported by the cost difference between early and late closing, with one caution.** 7 such closes so far; early ones cost 1 comment, the late one 31. Caution: two of the seven were closed on the author's profile history rather than on a defect in the PR, and the fix behind one of them was later contributed and merged by someone else. A criterion that can be read off the PR (states tests were not run; does not compile; no personal response to review) is easier to defend than a judgement about the person. | §3.4, §7 |
+| Proposal: maintainers fix valid issues directly; implied claim that this is more efficient. | **Mixed.** Faster in elapsed time (31 h median for the replacing PR; 5–11 h median for the two top committers' own PRs). But those PRs get a fraction of the review that outside PRs get, the typical outside PR is cheap (median 2 maintainer comments, 3.4 days to merge, 70% merged), and the people who would do the fixing already author 55% of merged PRs, merge 72% and do most of the reviewing. In at least one case the issue was not fixed directly after the close. | §7 |
+| Implied: review capacity is the bottleneck. | **Supported.** Reviewer count flat at 15–20 per month through a tenfold volume increase; top five do 79% of reviews. | §1 |
+| Implied: AI-generated outside PRs are lower quality than maintainers' PRs. | **Undetermined.** Reviewer-reported compile and checkstyle failures are more frequent on non-committer PRs (1.7% and 2.4% of PRs) than on committers' (under 1%); "test does not pin the fix" is as frequent on other committers' PRs (3.7%) as on non-committers' (4.3%). The two top committers' PRs show almost none of these, but they also receive few comments in which such a finding could appear. The follow-up-fix reference rate is 4–5% for every author group, by a crude heuristic. | §3.2, §4 |
+| Implied: the trend is caused by AI tools. | **Undetermined.** Attribution is voluntary. merlimat's PRs carry it 7% of the time and lhotari's 64%; nothing in this data says how much tooling is behind an unattributed PR. | §3.1 |
+
+## 1. Who reviews
+
+### 1.1 Reviewer concentration by month
+
+Counted on review submissions by humans other than the PR author, by the month the review was
+submitted, over all PRs in the dataset. A "PR×reviewer pair" counts a reviewer once per PR per month.
+
+@@T:q1.md:F. Reviewer concentration@@
+
+- Distinct reviewers per month: 15–20, no trend. Reviewers with five or more PRs in a month: 4–9.
+- PR×reviewer pairs per month rose from 119 to 789 (6.6×); pairs per reviewer from 7 to 44. The
+  median reviewer still reviews 1–6 PRs a month; the growth was absorbed by the top five, whose
+  share rose from 75–79% to 89–92%.
+- 18 of the 55 reviewers are non-committers; together they account for 219 of 3,279 pairs (7%). No
+  merged PR was approved by non-committers only.
+
+### 1.2 The two highest-volume committers as reviewers
+
+@@T:q1b.md:I. Monthly review workload@@
+
+lhotari is the top reviewer in 8 of 12 months and overall (951 PRs reviewed); merlimat is third
+overall (461) and reviews in bursts (132 and 154 PRs in September and October, 12 in November).
+From August 2026 the text volume per review jumps by an order of magnitude (lhotari: 54k characters
+in July, 383k in August, 1.28M in November; the other reviewers together: 38k, 210k, 668k). The
+reviews say why: many are signed as tool-assisted ("AI-assisted review", "Claude Code + Codex"), use
+fixed finding tags (`[BUG]`, `[QUALITY]`, `[P1]`) and report that the reviewer reverted the fix
+locally and re-ran the test. By a conservative marker match, 16–29% of committer comments from
+August to November carry such markers (0% before May). Review *output* per PR is therefore not
+comparable across the year as a measure of reviewer *time*.
+
+### 1.3 Who merges
+
+@@T:q1.md:G. Merge concentration@@
+
+27 people merged at least one PR in the year; 7–11 in any month.
+
+## 2. How much review a PR gets
+
+### 2.1 By month, all authors
+
+@@T:q1.md:A. Review depth of merged PRs by merge month@@
+
+### 2.2 By author group
+
+@@T:q1.md:C. Review depth by author group@@
+
+By contributor history (non-committers split):
+
+@@T:q1.md:B. Review depth by author class@@
+
+Reading: an outside PR waits a median 10 hours for its first review and 25 hours for its first
+approval, and merges after about 4 days; half of them go through at least one review round. A PR
+by one of the two top committers gets its first approval after 2.5–6 hours and merges within
+5–11 hours, usually with one approver and no comment. PRs by the other 31 committers are treated
+like outside PRs (same zero-comment share, same number of rounds, similar waiting times), except
+that 41% are merged by their author.
+
+### 2.3 Did depth fall as volume rose?
+
+Per author group, by period.
+
+**merlimat's PRs**
+
+@@T:q1.md:D. Review depth over time — author group: merlimat@@
+
+**lhotari's PRs**
+
+@@T:q1.md:D. Review depth over time — author group: lhotari@@
+
+**Other committers' PRs**
+
+@@T:q1.md:D. Review depth over time — author group: other committers@@
+
+**Non-committers' PRs**
+
+@@T:q1.md:D. Review depth over time — author group: non-committers@@
+
+Controlling for size (all non-bot authors):
+
+@@T:q1.md:E. Size-controlled@@
+
+Answer: the all-author average fell from spring to late summer and came back in October–November.
+Within each author group there is no decline from the low-volume to the high-volume period: other
+committers 26% → 19% zero-comment and 2.96 → 5.09 mean comments; non-committers 23% → 21% and
+3.95 → 4.57; merlimat's PRs 76% (Mar–Jun) → 47% (Sep–Nov); lhotari's PRs flat at 74–87%. The
+spring dip is a composition effect: the lightly reviewed group became 66–81% of merged PRs. Size
+for size, mid-sized PRs (101–500 lines) were still commented on less in Sep–Nov (35% zero-comment,
+mean 2.78) than in Dec–Feb (23%, 4.90); PRs of 501–2,000 lines were commented on more (mean 7.29
+vs 5.11).
+
+### 2.4 The two top committers reviewing each other
+
+@@T:q1.md:H. merlimat <-> lhotari mutual review@@
+
+Who approves whom, and large PRs:
+
+@@T:q1b.md:J. Approver shares and large PRs@@
+
+Fast approvals are rare for everyone. Of the ≥500-line PRs, 2% of merlimat's and 7% of lhotari's
+were approved within 15 minutes of creation, none of anyone else's. Minutes-to-approval therefore
+does not show rubber-stamping; the single-approver, no-comment pattern on large PRs is the thing a
+reader should look at. Tool-assisted pre-review by the author or the approver would leave no trace
+in this data, so absence of comments is not proof of absence of review.
+
+## 3. Outside and AI-assisted PRs
+
+654 PRs by 132 non-committer authors were created in the window: 458 merged, 119 closed without
+merge, 77 open on 2026-11-30. Three high-volume contributors account for 248 of them.
+
+### 3.1 Explicit tool attribution
+
+Signal: a commit trailer `Assisted-by:` / `Generated-by:` / `Co-authored-by: <tool>` or a tool
+name / "AI-assisted" in the PR body.
+
+@@T:q2-signals.md:Explicit AI-tool attribution@@
+
+Attribution is voluntary, so these are floors, and they measure honesty about tooling as much as
+tooling. They do show that "AI-assisted" does not separate outside PRs from maintainers' PRs.
+
+### 3.2 Observable evidence of weak human verification
+
+Method: regexes over PR bodies, review comments and author replies produced candidate lists; every
+candidate was read and kept only if the text says what the label says (`manual_labels.py` holds the
+resulting PR lists). Signals and counts:
+
+| Signal (what somebody wrote down) | PRs | Authors | Outcome | PR numbers |
+|---|---|---|---|---|
+| Description says the tests / build were **not run locally** ("no Java runtime is installed", "no Gradle toolchain on this machine … let CI be the judge") | 13 | 2 | 4 merged, 6 closed, 3 open | #25656, #25876, #25877, #25893, #25901, #25907, #25994, #26071, #26078, #26449, #27743, #27744, #27745 |
+| Reviewer reports the submitted head **does not compile** (main or test sources) | 6 | 5 | 2 merged, 4 open | #25939, #26919, #27325, #27679, #27727, #27745 |
+| Reviewer reports **checkstyle / license-header / import-order** failure that `./gradlew quickCheck` catches | 10 | 9 | 3 merged, 3 closed, 4 open | #25158, #25210, #26602, #26658, #26729, #26941, #26969, #27509, #27679, #27745 |
+| Reviewer verified a **new test passes without the fix** or never reaches the changed code | 9 | 7 | 1 merged, 2 closed, 6 open | #25158, #26651, #26729, #27375, #27700, #27727, #27735, #27743, #27744 |
+| Maintainer **cites the human-verification rule** (AGENTS.md / ASF guidance) or asks "are you a bot" | 17 | 8 | 2 merged, 11 closed, 4 open | #25210, #25893, #26107, #26124, #26426, #26428, #26658, #26729, #26914, #26918, #26919, #26934, #26977, #27727, #27743, #27744, #27745 |
+| **Agent artefacts** in the PR text (declared autonomous generation; unexpanded `@/tmp/…` file references as body and replies) | 2 | 2 | 2 closed | #26107, #26729 |
+| **Any of the above** | **38** | **16** | 10 merged, 17 closed, 11 open | |
+
+Only 8 of the 38 carry an explicit AI attribution; the two signals are close to independent.
+The strict reviewer-comment patterns applied to every author group, without manual validation:
+
+@@T:same-signals.md:Same strict reviewer-comment patterns@@
+
+So "the new test does not pin the fix" is a general review finding in this code base, about as
+common on other committers' PRs as on outside ones. Compile and checkstyle failures reaching review
+are the part that is specific to outside PRs, and they are the part a contributor can rule out
+locally in minutes.
+
+Month by month (by PR creation month):
+
+@@T:misc.md:Timeline of weak-verification evidence@@
+
+A control: a seeded random sample of 18 merged non-committer PRs (9 with attribution, 9 without) was
+read in digest. One is in the weak-verification set (#26969, a license-header slip fixed in one
+round); on one more the reviewer asked whether the leak had been observed or came from "AI analysis
+of the code base" and then approved (#26089). The other 16 are ordinary reviews, several with
+tool-attributed code approved after the reviewer reproduced the bug against the old code (#27064,
+#27068, #27624).
+
+### 3.3 What they cost
+
+@@T:q2-q6.md:Q2-A. Maintainer effort on non-committer PRs@@
+
+- The weak-verification set: 8.1 maintainer comments and 7,537 characters per PR against 4.1 and
+  3,034; 3,642 maintainer characters per 100 changed lines against 972. In total 309 of 2,838
+  maintainer comments on non-committer PRs (11%).
+- The 17 policy-cited PRs: 172 maintainer comments and 169,078 characters for 4,802 changed lines
+  in total, about 35 characters of review per changed line. Two of the 17 merged.
+- The ten outside PRs that drew the most maintainer text are mostly not in the set (2 of 10): the
+  heavy reviews go to large, hard changes by regular contributors (#26289: 33 comments, 47,820
+  characters, 658 lines, merged; #25967, #27698, #27332 open).
+- First-time contributors as a class are not costlier per PR than regulars in comments (median 2
+  in both), only in text per changed line (their PRs are smaller) and in outcome (55% merged vs 79%).
+
+Where committer review text goes, by month:
+
+@@T:q2-q6.md:Q2-B. Where maintainer review output goes@@
+
+(October includes the closing comments of the backlog triage, see §5.)
+
+### 3.4 Vignettes
+
+Authors are described by category only.
+
+1. **Declared autonomous PR: #26107.** Title and body announce a PR "automatically generated by"
+   an agent swarm, 20 added lines across three unrelated files. Closed the same day with one
+   comment pointing to AGENTS.md. Cost: one comment.
+2. **"Could not run locally" series: #25656, #25876, #25877, #25893, #25901, #25907, #25994,
+   #26071, #26078, #26449.** One contributor, May–September 2026, small single-purpose fixes with a
+   test each; every description lists the Gradle command and adds that it could not be run because
+   no Java runtime is installed. Four were approved and merged after CI passed. On #25893 a
+   maintainer approved, then noticed the sentence and asked whether the author had personally
+   reviewed the PR, quoting AGENTS.md; that PR was closed because the class turned out to be unused,
+   and the maintainer removed the class instead (#25934). Five others were closed by the author
+   with an identical "closing this stale PR because it is older than 15 days" note, without a
+   maintainer decision. Cost per PR: 0–5 comments. This is the clearest policy violation in the
+   data and also the cheapest for reviewers.
+3. **Agent replying to review: #26729.** A first-time contributor's fix for timed-out topic loads,
+   +335/−11. The first review found that the new test still passed with the fix reverted and that
+   an existing test now failed. Five rounds followed in 18 days with three committers and 31
+   maintainer comments; each round fixed the listed points and introduced new defects (reentrant
+   map mutation, unbounded recursion, a test asserting the pre-PR behaviour). The PR body read
+   `@/tmp/pr_body.md` and several thread replies read `@/tmp/reply_thread2.txt`. A maintainer
+   quoted the ASF guidance, closed the PR when there was no personal answer, and merged a fix by
+   reviving an older maintainer PR (#20540, +182/−3) six days later. The same author opened 19 PRs
+   in the window (6 merged, 7 closed, 6 open), four of them duplicating work in progress by others
+   (#26918, #26934, #26942, #26977).
+4. **Four PRs in two days against someone else's planned follow-ups: #27727, #27743, #27744,
+   #27745.** A first-time contributor, late November 2026. Three descriptions say the tests could
+   not be run locally and ask to "let CI be the judge". On #27745 the test sources did not compile
+   (wrong import package, a method that does not exist on the interface, an undeclared checked
+   exception); on #27743 the new test failed with the fix too; on #27727 removing a constructor
+   broke compilation of two other modules. The issues behind #27744/#27745 had been filed by another
+   contributor as their own follow-ups. Cost in six days: 91 maintainer comments and 116,334
+   characters from three committers for 2,279 changed lines; none merged yet. The author did
+   respond to each round and the later revisions fixed the listed points.
+5. **Closed on profile, fixed later by someone else: #26426, #26428.** Two small fixes (+29 and
+   +12/−4) from a first-time contributor, closed within a day with the AGENTS.md pointer and the
+   remark that the author's GitHub history did not suggest they could keep up. No defect in either
+   diff was stated. The issue behind #26428 was fixed eleven weeks later by a different first-time
+   contributor (#27509, +69/−4 including a test, merged after one checkstyle round). No merged PR
+   references the issue behind #26426 (#26425).
+6. **Non-existent type in a requested test: #26919.** The reviewer asked for a regression test;
+   the added test referenced a Netty class in a package where it does not exist, so the client
+   tests did not compile, and it leaked a buffer. Both were fixed in the next push and the PR
+   merged the next day: two rounds, 68 changed lines. "Relies on maintainer feedback" applies, at
+   low cost.
+7. **Counter-example, the slow side was the maintainers: #25939.** An occasional contributor, four
+   rounds over three months. One round was a compile break after applying a reviewer's rename
+   suggestion in the GitHub UI; the author then posted the exact commands run. A five-week gap was
+   the reviewer's, who said so. The final review found a neighbouring test method that had never
+   run for lack of `@Test`. Merged.
+8. **Counter-example, real user bug: #26658.** A chunked-message leak found in production use,
+   28 commits (most of them merges of master), four rounds, one checkstyle failure at the end with
+   a pointer to `quickCheck`. Two committers independently reproduced a race in the first version.
+   Merged.
+9. **Rescue instead of replace: #26105, #26190, #26318, #26396.** PRs by regular and occasional
+   contributors that had waited two to four months. In the October triage a committer merged
+   master into the branch, pushed commits answering the open review points and merged three of
+   them; the fourth was closed because a parallel PR by another contributor (#26305, also finished
+   with committer commits) covered it.
+10. **Duplicate work: #25893/#25931, #26918/#26816, #26942/#26396, #27362, #27794.** 16 closed PRs
+    duplicated another contributor's open PR or an issue whose reporter had ticked "I'm willing to
+    submit a PR". CONTRIBUTING.md now asks reviewers to check for this first; the median such PR
+    was closed after 2 days.
+
+### 3.5 Author replies that look machine-written, and mechanical follow-ups
+
+Not quantified. Reply openers such as "Good catch, you're exactly right" and "Fixed in
+<sha>" followed by a restatement of the comment are frequent in the threads read, on PRs that went
+well (#26672, #27664, #26246) and on PRs that went badly (#26729), and maintainers' own review
+comments have the same machine regularity. Style does not discriminate. What did discriminate in
+the threads read: the same defect class reappearing in each new revision; one summary comment
+instead of per-thread replies; no answer to a direct question.
+
+## 4. Bursts
+
+@@T:q3-q4.md:Q3-A. Burst authors@@
+
+@@T:q3-q4.md:Q3-B. What happened to PRs opened inside@@
+
+- Two revert commits landed on master in the window; both reverted PRs by other committers
+  (#25238, #25194). No PR from a burst was reverted.
+- "Later referenced by a `[fix]` PR" is a regex over merged `[fix]` PR bodies ("introduced by",
+  "regression from", "follow-up to", "since", "after" + PR number). It is a rough, symmetric
+  indicator: 4–5% for the two top committers, for other committers outside bursts and for
+  non-committers. The fix-chain slice of the report should be preferred for this question.
+- Burst PRs by the two top committers get the same (low) review as their non-burst PRs.
+- NC-4, NC-8 and NC-10 in the per-author table are the three authors behind 22 of the 38
+  weak-verification PRs. NC-1, NC-2, NC-3, NC-5, NC-6 and NC-7 are high-volume contributors with
+  merge rates of 76–95% and no PR in the set; NC-2 and NC-5 attribute a tool on 68% and 93% of
+  their PRs.
+
+## 5. Outcomes and backlog
+
+@@T:q3-q4.md:Q4-A. Outcomes of non-committer PRs by creation month@@
+
+- Merge rate of outside PRs: 70% overall, 63% within 30 days, no downward trend (79% for the
+  September and October cohorts; November is right-censored with 27% still open).
+- Closed without merge: 18% overall; cohorts from before the October triage show 16–50% because the
+  triage closed what was left of them.
+- The `Stale` / `lifecycle/stale` labels are not applied to any PR created in the window; there is
+  no stale automation to measure.
+- Median time to the first human response: 8.9 hours; 8% of outside PRs never got one (most of
+  those were closed by their author within a day).
+
+Why the 119 were closed:
+
+@@T:q2-q6.md:Q6-A. Why non-committer PRs were closed without merge@@
+
+Backlog:
+
+@@T:q3-q4.md:Q4-B. Open-PR backlog at month end@@
+
+The backlog grew by about 10 PRs a month for eleven months, half of it outside PRs, and 428 of the
+517 open PRs on 2026-10-13 were older than 90 days. The triage of 2026-10-14..22 closed 331 PRs
+with an individual closing comment each (the comments link a dev@ thread), merged some after
+pushing fixes, and left 103. On 2026-11-30 there are 132 open PRs, 109 of them younger than 90
+days, 81 by non-committers; 112 have at least one human review, and 36 have changes requested with
+no approval since.
+
+## 6. Recurring review comments
+
+Corpus and method: all substantive comments by humans other than the PR author dated in the window
+(6,593 comments on 1,494 PRs, older PRs that were commented on in the window included), matched
+against 31 keyword clusters. A comment can match several.
+The counts are **topic-mention frequencies**, an upper bound on "reviewer corrects the author":
+precision was judged by reading a handful of random matches per cluster and is given in the table.
+Example PRs are those with the most matching comments.
+
+@@Q5@@
+
+What the list says for the "turn review comments into checks" recommendation:
+
+- **Already checked by the build, still costing review comments:** checkstyle, import order, license
+  headers (82 PRs), LICENSE/NOTICE. The comments are about the check not having been run before the
+  push. The fix is ordering (fast source-only job first, bot comment with the failing lines), not a
+  new rule. Related: 66 PRs where the reviewer asks for a local or fork-CI run first, 48 of them
+  outside PRs.
+- **Mechanical and not yet checked** (high-precision clusters with a plausible rule): `Thread.sleep`
+  in tests (53 PRs), reflection into private state in tests (45), TestNG asserts vs AssertJ (33),
+  fully qualified class names, synchronous throw from a future-returning method (101, with noise),
+  `getCause()`/`instanceof` on a wrapped exception (60), `thenApply` returning a future, slf4j in
+  new code. Each needs a baseline for existing code.
+- **Checkable by a job rather than a lint:** "the new test passes without the fix" (121 PRs; on
+  committers' PRs as often as on outside ones) can be automated for `[fix]` PRs by running the
+  changed tests against the base revision's main sources. "Missing test" (232 PRs) can be
+  approximated by "main changed, no test changed" plus patch coverage. Public API / SPI changes
+  (165 PRs) by an API-diff job that asks for a PIP link.
+- **Process bots:** duplicate/overlapping work (118 PRs), PR description and scope (262), force-push
+  and merge-conflict reminders (63).
+- **Not automatable:** races, atomicity and ordering (277 PRs), locking (112), most resource-lifecycle
+  and error-path findings. These are the largest correctness clusters and the reason human (or
+  tool-assisted) review cannot be replaced by lint. A grep of the build files finds no ArchUnit,
+  japicmp/revapi, BlockHound or NullAway configuration today; checkstyle has `IllegalImport` and
+  `Regexp` modules that can carry bans. The guardrails slice of the report covers what exists.
+
+## 7. Is it more efficient for a maintainer to fix it directly?
+
+Evidence for:
+
+- **Elapsed time.** In the 15 cases with an identifiable replacing PR, that PR took a median 31
+  hours from creation to merge (14 PRs; the fifteenth is a 2023 PR revived in 2026), while the
+  contributor PRs replaced had been open a median 22 days and had received 99 maintainer comments
+  in total across the 17 cases.
+
+@@T:misc.md:Superseded contributor PR vs. the committer PR that replaced it@@
+
+- **The late close is the expensive path.** #26729: 31 maintainer comments and five rounds, then a
+  maintainer fix of +182/−3. #25349: 14 maintainer comments over 68 days, then a committer PR of 84
+  lines. The four-PR series of vignette 4 has used 91 maintainer comments in six days.
+- **Rounds are the cost driver.** Outside PRs merged after two or more rounds needed 12.0
+  maintainer comments on average and a median 11 days; the average merged outside PR without
+  committer commits needed 3.6 comments and 3 days.
+
+@@T:q2-q6.md:Q6-B. Committers pushing commits@@
+
+Evidence against, or limiting it:
+
+- **The typical outside PR is cheap and lands.** Median 2 maintainer comments, 70% merged, median
+  3.4 days. 73% of the PRs without weak-verification evidence merged. A rule aimed at the 6% must
+  not tax the 94%.
+- **Speed of the maintainers' own PRs partly reflects lighter review, not lower cost.** The
+  replacing PRs in the table had one approver in 9 of 15 cases and no substantive comment in 5;
+  three were themselves later referenced by a `[fix]` PR. Across the year the two top committers'
+  PRs merge with one approver 66–85% of the time. "Fix it directly" moves work from a reviewed
+  path to a less reviewed one.
+- **It loads the people who are already the bottleneck.** The two committers who close and replace
+  most PRs authored 1,059 of 1,935 merged PRs (55%), merged 72% and include the top reviewer.
+- **It did not always happen.** #26428 was closed on policy grounds and the bug stayed until another
+  newcomer fixed it eleven weeks later; #26425 has no merged fix. In the October triage, on the
+  other hand, several stalled contributor PRs were finished by pushing commits to the contributor's
+  branch (34 merged outside PRs carry committer commits), which keeps the contributor's authorship
+  and costs the maintainer one sitting.
+- **Most superseding had nothing to do with AI.** 14 of the 17 superseded PRs are outside the
+  weak-verification set: long-stalled PRs, overlapping maintainer work (PIP-478), release-branch
+  fixes pushed directly.
+
+Net: the data supports closing early when the evidence is in the PR itself (says it was not run,
+does not compile, no personal response), because every review round on such a PR is expensive and
+they rarely merge (26%). It does not show that replacing outside PRs in general is cheaper, and it
+shows a capacity risk in routing more fixes through two people.
+
+## Method notes
+
+- **Enumeration.** `pullRequests(orderBy: CREATED_AT)` for everything created since 2025-11-01 and
+  `pullRequests(orderBy: UPDATED_AT)` for everything updated since 2025-11-30, unioned with the
+  pre-downloaded lists. GitHub search (`is:unmerged closed:…`) returned 211 closed PRs for the year
+  where the connection listing has 562 since 2025-11-01; the search index is missing 278 old PRs
+  closed in October 2026.
+- **Detail fetch.** One GraphQL query per 12 PRs: up to 100 reviews, 80 review threads with 20
+  comments each, 80 conversation comments, 100 commits, 60 timeline events. No PR exceeds the
+  review, thread or comment limits; 13 PRs have more than 100 commits (round counts for those are
+  floors).
+- **Committer status** is today's team membership, applied to the whole year; someone who became a
+  committer during the year is counted as one throughout.
+- **First-time / occasional / regular** uses the number of the author's PRs merged in apache/pulsar
+  before the PR's creation (GitHub search count before the window plus in-window merges).
+- **Bots** (dependabot, Copilot review, codecov, github-actions) are excluded from human counts.
+  Copilot reviewed 98 PRs; its comments are not counted as review.
+- **Rounds** use commit dates, which rebases and force-pushes distort; merge-from-master commits
+  are ignored.
+- **Minutes to first approval** are measured from PR creation, including time spent as a draft.
+- **Close reasons, weak-verification labels and supersede pairs** are manual, from reading the
+  closing comments and thread digests; the PR lists are in `manual_labels.py` and
+  `15_misc_checks.py` for re-checking.
+- **Recurring-comment clusters** are regexes; see the precision column.
+
+## Caveats
+
+- Maintainer time is not observable. Comment counts and characters are output, and since August
+  2026 a large part of that output is tool-assisted on the reviewer side.
+- Verification is not observable either. The weak-verification set contains only PRs where the
+  author or a reviewer wrote the evidence down; a PR that compiles, passes CI and was never run or
+  read by its author is invisible here, for committers and non-committers alike. Detection also
+  improved during the year (reviewers now routinely revert the fix and re-run the test), which
+  inflates the recent months relative to the early ones.
+- Explicit attribution measures disclosure. Its absence says nothing.
+- The two top committers' PRs receive few comments, so comment-based defect signals are
+  structurally rare on them. The low rates in §3.2 for their PRs are not evidence of higher quality.
+- Zero substantive comments is not the same as no review: an approval after reading leaves no
+  comment, and review may have happened elsewhere.
+- November 2026 cohorts are right-censored (27% of outside PRs still open).
+- The follow-up-fix and revert indicators are crude and are covered properly elsewhere in the report.
+- Review-thread digests under `data/review/digests/` contain contributor logins and are working
+  material, not for publication.
+
+## Scripts and data
+
+All under the session scratchpad. Scripts in `scripts/review/`, run as
+`python3 -I <script> <scratchpad>` in this order:
+
+| Script | Purpose |
+|---|---|
+| `01_list_prs.py`, `01b_list_updated.py` | enumerate PR numbers (created since 2025-11-01; updated since 2025-11-30) |
+| `02_fetch_details.py` | batched GraphQL detail fetch with on-disk cache (`data/review/details/`) |
+| `03_author_history.py` | per-author prior PR counts (first-time / occasional / regular) |
+| `common.py` | loaders, bot list, "substantive comment" filter |
+| `04_build_table.py` | one row per PR with review metrics → `data/review/prs.json` |
+| `05_q1_review_depth.py`, `14_q1_top_reviewers.py` | §1, §2 tables |
+| `06_signals.py` | attribution and reviewer-comment signal regexes → `data/review/signals.json` |
+| `07_digest.py`, `08_digest_compact.py`, `09_close_reasons.py`, `10_snippets.py` | thread digests and match contexts for manual reading (`data/review/digests/`) |
+| `manual_labels.py` | manually validated PR lists (weak-verification signals, close reasons) |
+| `11_q2_q6_effort.py`, `15_misc_checks.py`, `16_committer_same_signals.py` | §3, §5 close reasons, §7 tables |
+| `12_q3_q4_bursts_outcomes.py` | §4, §5 tables; `data/review/followups.json` |
+| `13_q5_clusters.py` | §6 clusters; sampled matches in `data/review/digests/q5-samples.txt` |
+| `17_assemble_report.py`, `report_template.txt` | builds this file from the template and `findings/review-tables/*.md` |
+
+Other data: `data/review/committers-team.txt` (team membership), `data/review/author-history.json`,
+`data/review/git-reverts.txt` (revert commits on master from `git log`),
+`data/review/random-sample-nc-merged.json` (seeded control sample), `findings/review-tables/*.md`
+(every generated table, including ones not reproduced above).

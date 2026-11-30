@@ -1,0 +1,20 @@
+# PROTOTYPE signatures file for de.thetaphi.forbiddenapis (bytecode-level, so type-accurate and Lombok-proof).
+# Applied to main source sets only; CLI/tooling modules get their own, looser file.
+@defaultMessage Thread pools must have named threads: pass io.netty.util.concurrent.DefaultThreadFactory (CODING.md#concurrency)
+java.util.concurrent.Executors#newFixedThreadPool(int)
+java.util.concurrent.Executors#newCachedThreadPool()
+java.util.concurrent.Executors#newSingleThreadExecutor()
+java.util.concurrent.Executors#newSingleThreadScheduledExecutor()
+java.util.concurrent.Executors#newScheduledThreadPool(int)
+
+@defaultMessage Runs on ForkJoinPool.commonPool(), which Pulsar neither sizes nor names; pass the intended executor
+java.util.concurrent.CompletableFuture#supplyAsync(java.util.function.Supplier)
+java.util.concurrent.CompletableFuture#runAsync(java.lang.Runnable)
+
+@defaultMessage Never use System.out/System.err in server code; log with slog via @CustomLog (CODING.md#logging)
+java.lang.System#out
+java.lang.System#err
+java.lang.Throwable#printStackTrace()
+
+@defaultMessage Blocking sleep in production code; schedule on an executor instead (CODING.md#asynchronous-programming)
+java.lang.Thread#sleep(long)

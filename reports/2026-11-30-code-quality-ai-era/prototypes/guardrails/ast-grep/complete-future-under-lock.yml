@@ -1,0 +1,25 @@
+id: complete-future-under-lock
+language: java
+severity: warning
+message: >-
+  Completing a CompletableFuture while holding a monitor runs every dependent stage (arbitrary caller
+  code) inside the lock - a deadlock/contention source. Capture the result into a local inside the
+  synchronized block and complete the future after leaving it. See CODING.md#concurrency.
+rule:
+  kind: method_invocation
+  has:
+    field: name
+    regex: '^(complete|completeExceptionally)$'
+  inside:
+    stopBy:
+      any:
+        - kind: lambda_expression
+        - kind: class_body
+        - kind: method_declaration
+        - kind: synchronized_statement
+    any:
+      - kind: synchronized_statement
+      - kind: method_declaration
+        has:
+          kind: modifiers
+          regex: '\bsynchronized\b'

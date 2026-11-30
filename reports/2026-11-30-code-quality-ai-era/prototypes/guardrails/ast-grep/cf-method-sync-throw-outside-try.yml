@@ -1,0 +1,18 @@
+id: cf-method-sync-throw-outside-try
+language: java
+severity: error
+message: Synchronous throw (not enclosed in any try statement) in a method returning CompletableFuture.
+rule:
+  kind: throw_statement
+  inside:
+    stopBy:
+      any:
+        - kind: lambda_expression
+        - kind: class_body
+        - kind: method_declaration
+        - kind: try_statement
+        - kind: try_with_resources_statement
+    kind: method_declaration
+    has:
+      field: type
+      regex: '^CompletableFuture<'

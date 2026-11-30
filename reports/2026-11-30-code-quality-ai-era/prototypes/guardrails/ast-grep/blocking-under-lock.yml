@@ -1,0 +1,24 @@
+id: blocking-under-lock
+language: java
+severity: warning
+message: >-
+  Blocking wait (join()/get(timeout)/Thread.sleep) while holding a monitor. Return a future instead
+  or move the wait outside the synchronized region.
+rule:
+  any:
+    - pattern: $F.join()
+    - pattern: $F.get($T, TimeUnit.$U)
+    - pattern: Thread.sleep($$$)
+  inside:
+    stopBy:
+      any:
+        - kind: lambda_expression
+        - kind: class_body
+        - kind: method_declaration
+        - kind: synchronized_statement
+    any:
+      - kind: synchronized_statement
+      - kind: method_declaration
+        has:
+          kind: modifiers
+          regex: '\bsynchronized\b'

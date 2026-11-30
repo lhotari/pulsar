@@ -1,0 +1,25 @@
+id: test-without-assertion
+language: java
+severity: info
+message: >-
+  @Test method contains no assertion, verification, expected exception or await: it can only fail by
+  throwing. Assert the behaviour the test is named for (AssertJ assertThat(...).as(...)).
+rule:
+  kind: method_declaration
+  has:
+    kind: modifiers
+    has:
+      any:
+        - kind: marker_annotation
+          regex: '^@Test$'
+        - kind: annotation
+          regex: '^@Test\('
+    not:
+      regex: 'expectedExceptions|enabled\s*=\s*false'
+  not:
+    has:
+      stopBy: end
+      kind: method_invocation
+      has:
+        field: name
+        regex: '(?i)(assert|verify|fail|expect|await|until|check|validate|ensure|should|test|run|when|consume|receive|publish|produce|send)'

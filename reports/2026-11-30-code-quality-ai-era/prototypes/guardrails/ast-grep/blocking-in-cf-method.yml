@@ -1,0 +1,20 @@
+id: blocking-in-cf-method
+language: java
+severity: warning
+message: >-
+  join()/get() inside a method that itself returns CompletableFuture: the method is async by contract,
+  so compose (thenCompose/thenCombine) instead of blocking the calling (possibly event-loop) thread.
+rule:
+  any:
+    - pattern: $F.join()
+    - pattern: $F.get($T, TimeUnit.$U)
+  inside:
+    stopBy:
+      any:
+        - kind: lambda_expression
+        - kind: class_body
+        - kind: method_declaration
+    kind: method_declaration
+    has:
+      field: type
+      regex: '^CompletableFuture<'

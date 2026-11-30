@@ -1,0 +1,17 @@
+id: interrupted-swallowed
+language: java
+severity: warning
+message: >-
+  InterruptedException caught without restoring the interrupt flag or rethrowing. Call
+  Thread.currentThread().interrupt() before continuing, or propagate the exception.
+rule:
+  kind: catch_clause
+  has:
+    kind: catch_formal_parameter
+    regex: '^(final\s+)?InterruptedException\b'
+  not:
+    has:
+      stopBy: end
+      any:
+        - pattern: Thread.currentThread().interrupt()
+        - kind: throw_statement

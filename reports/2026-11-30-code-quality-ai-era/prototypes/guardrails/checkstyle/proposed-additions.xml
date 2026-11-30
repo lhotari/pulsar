@@ -1,0 +1,43 @@
+<!-- PROTOTYPE (not applied to the repo): additions for buildtools/src/main/resources/pulsar/checkstyle.xml.
+     All modules used here (RegexpSinglelineJava, IllegalImport, TodoComment) already exist in the current
+     config, so no new tool is needed. Violation counts measured 2026-11-30 are in 05-guardrails.md. -->
+<module name="RegexpSinglelineJava">
+  <property name="id" value="NoLogLevelGuard"/>
+  <property name="format" value="\.is(Debug|Trace)Enabled\(\)"/>
+  <property name="ignoreComments" value="true"/>
+  <property name="message" value="Do not guard logs with isDebugEnabled()/isTraceEnabled(). Use slog's lazy form: log.debug().attr(&quot;k&quot;, () -> expensive()).log(&quot;msg&quot;). See CODING.md#logging."/>
+</module>
+<module name="RegexpSinglelineJava">
+  <property name="id" value="NoNestedCompletableFuture"/>
+  <property name="format" value="CompletableFuture&lt;\s*CompletableFuture&lt;"/>
+  <property name="ignoreComments" value="true"/>
+  <property name="message" value="Nested CompletableFuture: flatten with thenCompose(...) instead of thenApply(...). See CODING.md#asynchronous-programming."/>
+</module>
+<module name="RegexpSinglelineJava">
+  <property name="id" value="NoPrintStackTrace"/>
+  <property name="format" value="\.printStackTrace\(\)"/>
+  <property name="ignoreComments" value="true"/>
+  <property name="message" value="Do not printStackTrace(); log with slog: log.warn().exception(e).log(&quot;what failed&quot;)."/>
+</module>
+<module name="RegexpSinglelineJava">
+  <property name="id" value="NoNewRecycler"/>
+  <property name="format" value="new\s+Recycler&lt;"/>
+  <property name="ignoreComments" value="true"/>
+  <property name="message" value="No new Netty Recycler usage (PIP-443: under ZGC it costs more CPU than it saves). Allocate a plain (ideally immutable) object. Existing users are frozen in suppressions.xml."/>
+</module>
+<module name="RegexpSinglelineJava">
+  <property name="id" value="NoThreadSleepInTests"/>
+  <property name="format" value="\bThread\.sleep\("/>
+  <property name="ignoreComments" value="true"/>
+  <property name="message" value="No Thread.sleep in tests: wait for the condition with Awaitility.await().untilAsserted(...) or Mockito timeout(...). See CODING.md#testing-conventions. (Existing files are frozen in suppressions.xml; do not add yours.)"/>
+</module>
+<module name="IllegalImport">
+  <property name="id" value="NoWhiteboxReflection"/>
+  <property name="illegalClasses" value="org.awaitility.reflect.WhiteboxImpl"/>
+  <message key="import.illegal" value="{0}; tests must not reach into private state. Add a package-private @VisibleForTesting accessor and put the test in the same package. See CODING.md#testing-conventions."/>
+</module>
+<module name="IllegalImport">
+  <property name="id" value="NoSlf4jInNewCode"/>
+  <property name="illegalPkgs" value="org.slf4j"/>
+  <message key="import.illegal" value="{0}; SLF4J is deprecated here. Use slog via Lombok @CustomLog: log.info().attr(&quot;topic&quot;, topic).log(&quot;Published&quot;). See CODING.md#logging."/>
+</module>

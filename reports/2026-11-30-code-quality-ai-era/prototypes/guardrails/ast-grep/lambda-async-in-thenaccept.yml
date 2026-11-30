@@ -1,0 +1,24 @@
+id: lambda-async-in-non-compose-stage
+language: java
+severity: warning
+message: >-
+  An *Async call is the body of a thenAccept/thenRun/thenApply/whenComplete lambda: the inner future is
+  dropped (or nested). Use thenCompose so the returned future covers the inner operation.
+rule:
+  kind: method_invocation
+  has:
+    field: name
+    regex: 'Async$'
+  not:
+    has:
+      field: name
+      regex: '^(thenApplyAsync|thenAcceptAsync|thenRunAsync|thenComposeAsync|whenCompleteAsync|handleAsync|supplyAsync|runAsync|thenCombineAsync|exceptionallyAsync)$'
+  inside:
+    kind: lambda_expression
+    inside:
+      kind: argument_list
+      inside:
+        kind: method_invocation
+        has:
+          field: name
+          regex: '^(thenAccept|thenRun|thenApply)$'

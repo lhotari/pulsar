@@ -1,0 +1,154 @@
+===== typecheck
+ok
+===== Prototype 1: managed ledger terminate vs. adds in flight (#26678, #27018)
+### MlTerminate.qnt pre26678: expecting a violation of everyAddAnswered (--max-steps 10 --seed 0x8cb)
+[violation] Found an issue (14ms at 71 traces/second).
+  ❌ everyAddAnswered
+error: Invariant violated
+ 0 init: (initial state)
+ 1 asyncAddEntry: executor=[InternalAdd(1)]; issued=1; opState={1: OPEN}
+ 2 executorRunsTask: bkInFlight=[1]; executor=[]; opState={1: INITIATED}; pendingAddEntries=[1]
+ 3 asyncAddEntry: executor=[InternalAdd(2)]; issued=2; opState={1: INITIATED, 2: OPEN}
+ 4 asyncTerminate: mlState=Terminated; termPhase=AwaitLedgerClose
+ 5 bkClosesLedger: bkInFlight=[]; executor=[InternalAdd(2), HandleAddFailure(1)]; opState={1: COMPLETED, 2: OPEN}; termPhase=AwaitMetadata
+ 6 executorRunsTask: callbacks=[{ok: false, op: 2}]; executor=[HandleAddFailure(1)]; producerCut=true
+ 7 executorRunsTask: executor=[]
+ 8 asyncAddEntry: executor=[InternalAdd(3)]; issued=3; opState={1: COMPLETED, 2: OPEN, 3: OPEN}
+ 9 metadataStored: termPhase=TermCompleted
+10 executorRunsTask: callbacks=[{ok: false, op: 2}, {ok: false, op: 3}]; executor=[]
+
+### MlTerminate.qnt pre27018: expecting a violation of noStoredAddReportedFailed (--max-steps 6 --seed 0xbb9)
+[violation] Found an issue (10ms at 100 traces/second).
+  ❌ noStoredAddReportedFailed
+error: Invariant violated
+ 0 init: (initial state)
+ 1 asyncAddEntry: executor=[InternalAdd(1)]; issued=1; opState={1: OPEN}
+ 2 executorRunsTask: bkInFlight=[1]; executor=[]; opState={1: INITIATED}; pendingAddEntries=[1]
+ 3 asyncAddEntry: executor=[InternalAdd(2)]; issued=2; opState={1: INITIATED, 2: OPEN}
+ 4 bkConfirmsAdd: bkInFlight=[]; bkStored={1}; executor=[InternalAdd(2), RunAdd(1)]; opState={1: COMPLETED, 2: OPEN}
+ 5 asyncTerminate: mlState=Terminated; termPhase=AwaitLedgerClose
+ 6 executorRunsTask: callbacks=[{ok: false, op: 2}]; executor=[RunAdd(1)]; producerCut=true
+
+### MlTerminate.qnt pre27018: expecting a violation of callbacksInOrder (--max-steps 7 --seed 0x1b7c)
+[violation] Found an issue (11ms at 91 traces/second).
+  ❌ callbacksInOrder
+error: Invariant violated
+ 0 init: (initial state)
+ 1 asyncAddEntry: executor=[InternalAdd(1)]; issued=1; opState={1: OPEN}
+ 2 executorRunsTask: bkInFlight=[1]; executor=[]; opState={1: INITIATED}; pendingAddEntries=[1]
+ 3 asyncTerminate: mlState=Terminated; termPhase=AwaitLedgerClose
+ 4 asyncAddEntry: executor=[InternalAdd(2)]; issued=2; opState={1: INITIATED, 2: OPEN}
+ 5 executorRunsTask: callbacks=[{ok: false, op: 2}]; executor=[]; producerCut=true
+ 6 bkClosesLedger: bkInFlight=[]; executor=[HandleAddFailure(1)]; opState={1: COMPLETED, 2: OPEN}; termPhase=AwaitMetadata
+ 7 executorRunsTask: callbacks=[{ok: false, op: 2}, {ok: false, op: 1}]; executor=[]; pendingAddEntries=[]
+
+### MlTerminate.qnt halfFixA: expecting a violation of noStoredAddReportedFailed (--max-steps 6 --seed 0x21c1)
+[violation] Found an issue (6ms at 167 traces/second).
+  ❌ noStoredAddReportedFailed
+error: Invariant violated
+ 0 init: (initial state)
+ 1 asyncAddEntry: executor=[InternalAdd(1)]; issued=1; opState={1: OPEN}
+ 2 executorRunsTask: bkInFlight=[1]; executor=[]; opState={1: INITIATED}; pendingAddEntries=[1]
+ 3 asyncTerminate: mlState=Terminated; termPhase=AwaitLedgerClose
+ 4 bkConfirmsAdd: bkInFlight=[]; bkStored={1}; executor=[RunAdd(1)]; opState={1: COMPLETED}
+ 5 bkClosesLedger: termPhase=AwaitMetadata
+ 6 metadataStored: producerCut=true; termPhase=TermCompleted
+
+### MlTerminate.qnt halfFixB: expecting a violation of noStoredAddReportedFailed (--max-steps 6 --seed 0xbb9)
+[violation] Found an issue (10ms at 100 traces/second).
+  ❌ noStoredAddReportedFailed
+error: Invariant violated
+ 0 init: (initial state)
+ 1 asyncAddEntry: executor=[InternalAdd(1)]; issued=1; opState={1: OPEN}
+ 2 executorRunsTask: bkInFlight=[1]; executor=[]; opState={1: INITIATED}; pendingAddEntries=[1]
+ 3 asyncAddEntry: executor=[InternalAdd(2)]; issued=2; opState={1: INITIATED, 2: OPEN}
+ 4 bkConfirmsAdd: bkInFlight=[]; bkStored={1}; executor=[InternalAdd(2), RunAdd(1)]; opState={1: COMPLETED, 2: OPEN}
+ 5 asyncTerminate: mlState=Terminated; termPhase=AwaitLedgerClose
+ 6 executorRunsTask: callbacks=[{ok: false, op: 2}]; executor=[RunAdd(1)]; producerCut=true
+
+### MlTerminate.qnt fixed: expecting safety to hold (200000 samples x 25 steps, seed 42)
+[ok] No violation found (56536ms at 3538 traces/second).
+Use --seed=0xac --backend=typescript to reproduce.
+
+### MlTerminate.qnt fixed: expecting a violation of witnessStoredAfterTerminate (--max-steps 25 --seed 1)
+[violation] Found an issue (12ms at 83 traces/second).
+  ❌ witnessStoredAfterTerminate
+error: Invariant violated
+ 0 init: (initial state)
+ 1 asyncAddEntry: executor=[InternalAdd(1)]; issued=1; opState={1: OPEN}
+ 2 asyncAddEntry: executor=[InternalAdd(1), InternalAdd(2)]; issued=2; opState={1: OPEN, 2: OPEN}
+ 3 asyncAddEntry: executor=[InternalAdd(1), InternalAdd(2), InternalAdd(3)]; issued=3; opState={1: OPEN, 2: OPEN, 3: OPEN}
+ 4 executorRunsTask: bkInFlight=[1]; executor=[InternalAdd(2), InternalAdd(3)]; opState={1: INITIATED, 2: OPEN, 3: OPEN}; pendingAddEntries=[1]
+ 5 executorRunsTask: bkInFlight=[1, 2]; executor=[InternalAdd(3)]; opState={1: INITIATED, 2: INITIATED, 3: OPEN}; pendingAddEntries=[1, 2]
+ 6 asyncTerminate: mlState=Terminated; termPhase=AwaitLedgerClose
+ 7 executorRunsTask: executor=[]; pendingAddEntries=[1, 2, 3]
+ 8 bkConfirmsAdd: bkInFlight=[2]; bkStored={1}; executor=[RunAdd(1)]; opState={1: COMPLETED, 2: INITIATED, 3: OPEN}
+ 9 bkClosesLedger: bkInFlight=[]; executor=[RunAdd(1), HandleAddFailure(2)]; opState={1: COMPLETED, 2: COMPLETED, 3: OPEN}; termPhase=AwaitMetadata
+10 metadataStored: executor=[RunAdd(1), HandleAddFailure(2), TerminateComplete]; termPhase=TermCompleted
+11 executorRunsTask: appAcked={1}; callbacks=[{ok: true, op: 1}]; executor=[HandleAddFailure(2), TerminateComplete]; pendingAddEntries=[2, 3]
+12 executorRunsTask: callbacks=[{ok: true, op: 1}, {ok: false, op: 2}, {ok: false, op: 3}]; executor=[TerminateComplete]; pendingAddEntries=[]; producerCut=true
+13 executorRunsTask: executor=[]
+
+### MlTerminate.qnt fixed: expecting a violation of witnessQueuedBehindInFlight (--max-steps 25 --seed 1)
+[violation] Found an issue (10ms at 100 traces/second).
+  ❌ witnessQueuedBehindInFlight
+error: Invariant violated
+ 0 init: (initial state)
+ 1 asyncAddEntry: executor=[InternalAdd(1)]; issued=1; opState={1: OPEN}
+ 2 asyncAddEntry: executor=[InternalAdd(1), InternalAdd(2)]; issued=2; opState={1: OPEN, 2: OPEN}
+ 3 asyncAddEntry: executor=[InternalAdd(1), InternalAdd(2), InternalAdd(3)]; issued=3; opState={1: OPEN, 2: OPEN, 3: OPEN}
+ 4 executorRunsTask: bkInFlight=[1]; executor=[InternalAdd(2), InternalAdd(3)]; opState={1: INITIATED, 2: OPEN, 3: OPEN}; pendingAddEntries=[1]
+ 5 executorRunsTask: bkInFlight=[1, 2]; executor=[InternalAdd(3)]; opState={1: INITIATED, 2: INITIATED, 3: OPEN}; pendingAddEntries=[1, 2]
+ 6 asyncTerminate: mlState=Terminated; termPhase=AwaitLedgerClose
+ 7 executorRunsTask: executor=[]; pendingAddEntries=[1, 2, 3]
+
+### scripted PR scenario as a test: fails before the fix, passes after
+    1) pre27018::MlTerminate::rejectWaitsForInFlightAddTest failed after 1 test(s)
+  1 failed
+  1) pre27018::MlTerminate::rejectWaitsForInFlightAddTest:
+error: Tests failed
+    ok fixed::MlTerminate::rejectWaitsForInFlightAddTest passed 1 test(s)
+  1 passing (9ms)
+
+===== Prototype 2: dispatcher pending-read flag (#27059)
+### DispatcherPendingRead.qnt happyPathOnly: expecting noOrphanFlag to hold (50000 samples x 20 steps, seed 7)
+[ok] No violation found (14426ms at 3466 traces/second).
+Use --seed=0x7 --backend=typescript to reproduce.
+
+### DispatcherPendingRead.qnt pre27059: expecting a violation of noOrphanFlag (--max-steps 20 --seed 7)
+[violation] Found an issue (4ms at 250 traces/second).
+  ❌ noOrphanFlag
+error: Invariant violated
+ 0 init: (initial state)
+ 1 readMoreEntries {'parks': 'false'}: havePendingRead=true; cursorReads=1
+ 2 cursorFinishesRead: cursorReads=0; queuedCallbacks=1
+ 3 readEntriesFailedThrows: queuedCallbacks=0; faults=1
+
+### DispatcherPendingRead.qnt post27059: expecting noOrphanFlag to hold (100000 samples x 30 steps, seed 7)
+[ok] No violation found (41722ms at 2397 traces/second).
+Use --seed=0x7 --backend=typescript to reproduce.
+
+### DispatcherPendingRead.qnt post27059: expecting atMostOneRead to hold (100000 samples x 30 steps, seed 7)
+[ok] No violation found (42121ms at 2374 traces/second).
+Use --seed=0x7 --backend=typescript to reproduce.
+
+### DispatcherPendingRead.qnt post27059: expecting a violation of witnessReadsAgainAfterFault (--max-steps 20 --seed 7)
+[violation] Found an issue (5ms at 200 traces/second).
+  ❌ witnessReadsAgainAfterFault
+error: Invariant violated
+ 0 init: (initial state)
+ 1 readMoreEntries {'parks': 'false'}: havePendingRead=true; cursorReads=1
+ 2 cursorFinishesRead: cursorReads=0; queuedCallbacks=1
+ 3 readEntriesFailedThrows: havePendingRead=false; queuedCallbacks=0; faults=1
+ 4 readMoreEntries {'parks': 'false'}: havePendingRead=true; cursorReads=1
+ 5 cursorFinishesRead: cursorReads=0; queuedCallbacks=1
+
+### DispatcherPendingRead.qnt post27059FaultAfterHandoff: expecting a violation of atMostOneRead (--max-steps 20 --seed 0x106)
+[violation] Found an issue (5ms at 200 traces/second).
+  ❌ atMostOneRead
+error: Invariant violated
+ 0 init: (initial state)
+ 1 readMoreEntriesThrowsAfterHandoff {'parks': 'false'}: cursorReads=1; faults=1
+ 2 cursorFinishesRead: cursorReads=0; queuedCallbacks=1
+ 3 readMoreEntries {'parks': 'false'}: havePendingRead=true; cursorReads=1
+

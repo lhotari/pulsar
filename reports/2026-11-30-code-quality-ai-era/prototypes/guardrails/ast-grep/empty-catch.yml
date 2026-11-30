@@ -1,0 +1,31 @@
+id: empty-catch
+language: java
+severity: warning
+message: >-
+  Empty catch block swallows the failure. Handle it, propagate it, or log at DEBUG with the exception
+  attached (log.debug().exception(e).log("...")) and say why ignoring is safe.
+rule:
+  kind: catch_clause
+  has:
+    field: body
+    kind: block
+    not:
+      has:
+        any:
+          - kind: expression_statement
+          - kind: return_statement
+          - kind: throw_statement
+          - kind: if_statement
+          - kind: local_variable_declaration
+          - kind: try_statement
+          - kind: break_statement
+          - kind: continue_statement
+          - kind: for_statement
+          - kind: enhanced_for_statement
+          - kind: while_statement
+          - kind: switch_expression
+          - kind: synchronized_statement
+          - kind: assert_statement
+          - kind: try_with_resources_statement
+          - kind: do_statement
+          - kind: yield_statement

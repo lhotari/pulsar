@@ -1,0 +1,24 @@
+id: callback-under-lock
+language: java
+severity: warning
+message: >-
+  Calling a callback/listener while holding a lock. Capture what the callback needs into locals and
+  invoke it after the synchronized block. See CODING.md#concurrency ("Minimize work while holding a lock").
+rule:
+  kind: method_invocation
+  has:
+    field: object
+    regex: '(?i)^(this\.)?\w*(callback|listener|cb)$'
+  inside:
+    stopBy:
+      any:
+        - kind: lambda_expression
+        - kind: class_body
+        - kind: method_declaration
+        - kind: synchronized_statement
+    any:
+      - kind: synchronized_statement
+      - kind: method_declaration
+        has:
+          kind: modifiers
+          regex: '\bsynchronized\b'

@@ -1,0 +1,19 @@
+id: cf-method-sync-throw
+language: java
+severity: error
+message: >-
+  A method returning CompletableFuture must not throw synchronously: callers chaining
+  .exceptionally()/.handle() never see this exception. Use `return CompletableFuture.failedFuture(e);`
+  (or FutureUtil.supplySafely(...)). See CODING.md#asynchronous-programming.
+rule:
+  kind: throw_statement
+  inside:
+    stopBy:
+      any:
+        - kind: lambda_expression
+        - kind: class_body
+        - kind: method_declaration
+    kind: method_declaration
+    has:
+      field: type
+      regex: '^CompletableFuture<'
