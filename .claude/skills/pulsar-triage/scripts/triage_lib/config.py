@@ -48,17 +48,21 @@ DEFAULTS: dict = {
     },
     # name -> [color, description]; used by `triage.py labels`.
     "label_info": {
-        "passed": ["0e8a16", "Triage: the quality gate passed"],
-        "waiting": ["fbca04", "Triage: a request was made to the author; re-checked when the author responds"],
-        "maintainer": ["d93f0b", "Triage: a maintainer needs to look at this and decide"],
-        "retriage": ["c5def5", "Add this label to get the PR or issue triaged again"],
-        "accountability": ["e99695", "Triage: reminded of the ASF generative tooling policy (a human is accountable)"],
-        "restricted": ["b60205", "Triage: changes CI, .asf.yaml or build files"],
-        "duplicate": ["cfd3d7", "Triage: overlaps with other work on the same issue"],
-        "from_user": ["1d76db", "Triage: the author shows real-world Pulsar usage"],
-        "priority_high": ["b60205", "Triage ranking: high"],
-        "priority_medium": ["fbca04", "Triage ranking: medium"],
-        "priority_low": ["c2e0c6", "Triage ranking: low"],
+        # State reads as a traffic light. Shades are picked to differ from existing apache/pulsar labels
+        # (need-info fbca04, type/bug and release/blocker d93f0b, type/* 5319e7, ready-to-test 0052cc).
+        "passed": ["2da44e", "Triage: the quality gate passed"],  # green: go
+        "waiting": ["d4a72c", "Triage: a request was made to the author; re-checked when the author responds"],  # amber: wait
+        "maintainer": ["bc4c00", "Triage: a maintainer needs to look at this and decide"],  # deep orange: a person must act
+        "retriage": ["54aeff", "Add this label to get the PR or issue triaged again"],  # light blue: a request, not a verdict
+        # Flags. Accountability is a neutral slate on purpose: it is a reminder, not an accusation.
+        "accountability": ["57606a", "Triage: reminded of the ASF generative tooling policy (a human is accountable)"],
+        "restricted": ["cf222e", "Triage: changes CI, .asf.yaml or build files"],  # red: the one flag with a security side
+        "duplicate": ["cfd3d7", "Triage: overlaps with other work on the same issue"],  # GitHub's own grey for duplicates
+        # Value. Priority is one hue in three strengths, so it reads as a scale and not as a state.
+        "from_user": ["0969da", "Triage: the author shows real-world Pulsar usage"],  # blue: positive information
+        "priority_high": ["bf3989", "Triage ranking: high"],
+        "priority_medium": ["e99bcb", "Triage ranking: medium"],
+        "priority_low": ["f6d5e8", "Triage ranking: low"],
     },
     # Staged rollout: what an unattended run may do by itself. An action that is off becomes a proposal:
     # the item gets triage/needs-maintainer and the proposal is listed in the run summary.
