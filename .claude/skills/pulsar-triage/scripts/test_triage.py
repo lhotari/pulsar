@@ -81,7 +81,8 @@ def pr(**kw):
          "files": [{"path": "pulsar-broker/src/main/java/A.java", "status": "modified", "additions": 30, "deletions": 5, "patch": "+int a;"},
                    {"path": "pulsar-broker/src/test/java/ATest.java", "status": "modified", "additions": 10, "deletions": 0, "patch": "+int b;"}],
          "last_commit_at": ago(1), "ci_state": "SUCCESS", "comments": [], "reviews": [], "review_threads": [],
-         "label_events": [], "linked_issues": [], "fork_ci": [], "mentions_personal_ci": False, "previous": None}
+         "label_events": [], "linked_issues": [], "regression_prs": [], "fork_ci": [], "mentions_personal_ci": False,
+         "previous": None}
     p.update(kw)
     return p
 
@@ -176,7 +177,6 @@ class Rules(unittest.TestCase):
         self.assertIn(L["passed"], p["labels_add"])
 
     def test_skips(self):
-        self.assertEqual(self.plan(pr(author=author(is_committer=True, permission="write")))["skip"], "author is a committer")
         self.assertEqual(self.plan(pr(is_draft=True))["skip"], "draft")
         self.assertEqual(self.plan(pr(author=author(is_bot=True)))["skip"], "bot author")
 
@@ -189,8 +189,9 @@ class Rules(unittest.TestCase):
         self.assertFalse(p["proposals"][0]["enforced"])
         p = self.plan(item, request_changes=True)
         self.assertEqual((p["state"], p["review"]["event"], p["comment"]), ("waiting", "REQUEST_CHANGES", None))
-        # A committer may change CI.
-        self.assertIsNotNone(self.plan(pr(files=item["files"], author=author(is_committer=True)))["skip"])
+        # A committer may change CI: the PR is only ranked.
+        p = self.plan(pr(files=item["files"], author=author(is_committer=True)), request_changes=True)
+        self.assertEqual((p["rank_only"], p["requests"], p["proposals"], p["review"]), (True, [], [], None))
 
     def test_unknown_permission_never_blocks(self):
         item = pr(author=author(is_committer=None, permission=None),
@@ -272,6 +273,33 @@ class Rules(unittest.TestCase):
         self.assertEqual([r["code"] for r in big["requests"]], ["personal-ci"])
         verified = self.plan(pr(additions=900, fork_ci=[{"url": "u", "kind": "pull", "exists": True, "conclusion": "success"}]))
         self.assertEqual(verified["state"], "passed")
+
+    def test_committer_pr_is_only_ranked(self):
+        committer = author(is_committer=True, permission="write", profile={**author()["profile"], "repos_with_prs": 69})
+        p = self.plan(pr(author=committer, title="no prefix", body="no template", labels=[L["priority_low"], L["retriage"]]),
+                      {"low_effort": "strong", "confidence": "high"})
+        self.assertEqual((p["skip"], p["state"], p["requests"], p["flags"], p["comment"]), (None, None, [], [], None))
+        self.assertEqual((p["priority"], p["labels_add"]), ("medium", [L["priority_medium"]]))
+        self.assertEqual(set(p["labels_remove"]), {L["priority_low"], L["retriage"]})
+        issue = {"kind": "issue", "state": "OPEN", "author": committer}
+        self.assertEqual(decide.skip_reason(issue), "author is a committer")
+
+    def test_regression_fix_ranks_higher(self):
+        self.assertEqual(S.regression_refs(["This is a regression from #25240.", "Since #25240 adds fail", "caused by "
+                                            "https://github.com/apache/pulsar/pull/777", "see #5 for context"], exclude={777}), [25240])
+        blamed = [{"number": 25240, "author": "carol"}]
+        base = self.plan(pr())["score"]
+        # Someone else's regression, not a committer: no boost.
+        other = self.plan(pr(regression_prs=blamed))
+        self.assertEqual(other["score"], base)
+        self.assertIn("no boost", other["notes"][0])
+        # The author of the PR that caused it.
+        self.assertEqual(self.plan(pr(regression_prs=[{"number": 25240, "author": "alice"}]))["score"], base + 2)
+        # A committer.
+        committer = author(is_committer=True, permission="write")
+        plain = self.plan(pr(author=committer))
+        fix = self.plan(pr(author=committer, regression_prs=blamed))
+        self.assertEqual((plain["priority"], fix["priority"], fix["score"] - plain["score"]), ("medium", "high", 2))
 
     def test_value(self):
         item = pr(linked_issues=[issue_ref(author="alice")])

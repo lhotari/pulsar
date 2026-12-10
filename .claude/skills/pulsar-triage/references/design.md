@@ -74,8 +74,13 @@ The worst a successful injection can do is flip soft fields of its own item, whi
 
 ## Rules
 
-Skipped without a label: committers (write permission on the repository), bots, drafts, closed items, and
-items younger than an hour. When the permission cannot be read, the close and request-changes rules are off.
+Skipped without a label: bots, drafts, closed items, committers' issues, and items younger than an hour. When
+the permission cannot be read, the close and request-changes rules are off.
+
+A committer's pull request (write permission on the repository) is **ranked only**: it gets a
+`triage/priority-*` label from the hard signals and nothing else. None of the rules below apply to it, the judge
+is not run on it, and no comment is posted. Once it has a priority label it is left alone; `triage/retriage`
+ranks it again.
 
 | # | Rule (source) | Hard signal | Model adds | Outcome |
 |---|---|---|---|---|
@@ -92,8 +97,13 @@ items younger than an hour. When the permission cannot be read, the close and re
 | 8 | Issue forms | required sections missing or `_No response_`; no version | `needs_info`, `is_support_question` | `need-info` (existing label), request |
 
 Value, for ranking only: `triage/from-user` when the judge finds strong evidence of real usage (or some, on the
-author's own issue), and `triage/priority-high|medium|low` from a score: own issue +2, real user +2, track
-record +1, bug issue +1, tests changed +1, high-quality issue +1, accountability flag −2, template ignored −1.
+author's own issue), and `triage/priority-high|medium|low` from a score (high from 4, medium from 2): own
+issue +2, real user +2, regression fix +2, track record +1, bug issue +1, tests changed +1, high-quality issue +1,
+accountability flag −2, template ignored −1.
+
+Regression fix: the PR or its linked issue blames a merged pull request ("regression from #N", "caused by #N",
+"introduced in #N", "since #N"). The +2 is given only when the PR author is a committer or wrote the PR that
+caused the regression. Anyone else's regression fix is noted in the summary without a boost.
 
 ## Labels and the triage loop
 
@@ -114,7 +124,9 @@ Selection costs three searches per kind and run, however many items are open:
 1. `label:triage/retriage`: a committer asked.
 2. `label:triage/waiting-for-author` where the author commented, reviewed, pushed or edited the description
    after the label was added (read from the timeline in the same query).
-3. Open, non-draft, without a state label: never triaged.
+3. Open, non-draft, without a state label: never triaged. Committers' pull requests in this set that already
+   have a priority label are passed over. Ranking committers' PRs has its own `--limit`, so it does not use up
+   the triage budget.
 
 A committer can also just remove the state label; the item is then untriaged again.
 

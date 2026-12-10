@@ -73,8 +73,10 @@ def cmd_list(args, cfg):
     for t in _targets(args, cfg):
         committer = t.get("association") in collect.WRITE_ASSOCIATIONS \
             and collect.permission(cfg["repo"], t["author"]) in ("admin", "maintain", "write")
-        if committer and not args.verbose:
+        if committer and (t["kind"] == "issue" or any(x.startswith("triage/priority-") for x in t.get("labels", []))):
             continue
+        if committer:
+            t["reason"] = "rank"
         print(f"{t['kind']:5} #{t['number']:<6} {t['reason']:10} {t.get('association') or '':22} {t.get('author') or '':20} {t.get('title', '')[:70]}")
 
 
@@ -93,7 +95,7 @@ def _print_plan(plan: dict, done: list[str] | None, verbose: bool):
         print(f"{head}\n  skipped: {plan['skip']}")
         return
     print(head)
-    print(f"  state: {plan['state']}   priority: {plan['priority']}   flags: {', '.join(plan['flags']) or '-'}"
+    print(f"  state: {plan['state'] or 'ranked only (committer)'}   priority: {plan['priority']}   flags: {', '.join(plan['flags']) or '-'}"
           f"   value: {', '.join(plan['value']) or '-'}   llm: {'yes' if plan['llm'] else 'no'}")
     for r in plan["requests"]:
         print(f"  request: {r['code']}")
@@ -133,7 +135,7 @@ def _summary(results: list[dict], applied: bool) -> str:
         for r in rows:
             p = r["plan"]
             acts = r["done"] if applied else actions.describe(p)
-            lines.append(f"| [{p['kind']} #{p['number']}]({p['url']}) | `{p['author']}` | {p['state']} | {p['priority'] or '-'} | "
+            lines.append(f"| [{p['kind']} #{p['number']}]({p['url']}) | `{p['author']}` | {p['state'] or 'ranked only'} | {p['priority'] or '-'} | "
                          f"{', '.join(p['flags'] + p['value']) or '-'} | {', '.join(x['code'] for x in p['requests']) or '-'} | "
                          f"{'; '.join(acts) or '-'} |")
     proposals = [(r["plan"], p) for r in rows for p in r["plan"]["proposals"] if not p["enforced"]]
@@ -150,14 +152,18 @@ def _summary(results: list[dict], applied: bool) -> str:
 def cmd_run(args, cfg):
     repo = cfg["repo"]
     use_llm = not args.no_llm
-    results, triaged = [], 0
+    results, triaged, ranked = [], 0, 0
+    priority_labels = {cfg["labels"][k] for k in ("priority_high", "priority_medium", "priority_low")}
     for t in _targets(args, cfg):
         if triaged >= args.limit:
             break
-        # A committer's item is skipped without reading it and without using up the limit.
-        if t["reason"] != "requested" and t.get("association") in collect.WRITE_ASSOCIATIONS \
-                and collect.permission(repo, t["author"]) in ("admin", "maintain", "write"):
-            continue
+        # A committer's issue is skipped without reading it. A committer's pull request is only ranked: once it has
+        # a priority label it is left alone, and ranking has its own limit so that it does not crowd out triage.
+        committer = t.get("association") in collect.WRITE_ASSOCIATIONS \
+            and collect.permission(repo, t["author"]) in ("admin", "maintain", "write")
+        if committer and t["reason"] == "new":
+            if t["kind"] == "issue" or ranked >= args.limit or any(x in priority_labels for x in t.get("labels", [])):
+                continue
         try:
             item = collect.collect(repo, t["kind"], t["number"], cfg)
         except Exception as e:  # one unreadable item does not stop the run
@@ -165,7 +171,7 @@ def cmd_run(args, cfg):
             continue
         sig = decide.compute_signals(item, cfg)
         verdict, llm_error = None, None
-        if use_llm and not decide.skip_reason(item):
+        if use_llm and not decide.skip_reason(item) and not decide.rank_only(item):
             from triage_lib import agent
             res = asyncio.run(agent.judge(item, sig, cfg, model=args.model, permission_mode=args.permission_mode,
                                           log=(lambda m: print(f"    {m}", file=sys.stderr, flush=True)) if args.verbose else None))
@@ -181,7 +187,9 @@ def cmd_run(args, cfg):
                 done = [f"FAILED: {e}"]
         _print_plan(plan, done, args.verbose)
         results.append({"plan": plan, "done": done or [], "llm_error": llm_error})
-        if not plan["skip"]:
+        if plan["rank_only"]:
+            ranked += 1
+        elif not plan["skip"]:
             triaged += 1
     summary = _summary(results, args.apply)
     for path in filter(None, [args.summary, os.environ.get("GITHUB_STEP_SUMMARY")]):
@@ -189,7 +197,7 @@ def cmd_run(args, cfg):
             f.write(summary)
     if args.json:
         Path(args.json).write_text(json.dumps(results, indent=1))
-    print(f"\n{sum(1 for r in results if not r['plan']['skip'])} triaged ({'applied' if args.apply else 'dry run'}).")
+    print(f"\n{triaged} triaged, {ranked} committer PRs ranked ({'applied' if args.apply else 'dry run'}).")
 
 
 def cmd_labels(args, cfg):

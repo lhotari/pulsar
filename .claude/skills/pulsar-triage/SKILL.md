@@ -63,5 +63,7 @@ local Claude Code login (pass `--model` to choose a model).
 - **Proposals**: `close` and `request_changes` are only proposed unless the run enforces them
   (`--enforce-close`, `--enforce-request-changes`, or `enforce` in `config.json`). Do not pass those flags unless
   the user asks for exactly that.
+- **Committers' PRs** are only ranked: a `triage/priority-*` label, no gate, no judge, no comment.
+- **Regression fixes** rank higher (+2) when the author is a committer or wrote the PR that caused the regression.
 - **Re-triage**: a committer adds `triage/retriage`; the next run judges the item again, says so in the comment,
   and removes the label.

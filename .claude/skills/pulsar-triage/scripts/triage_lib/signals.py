@@ -136,6 +136,25 @@ def referenced_issues(body, repo: str = "apache/pulsar") -> list[int]:
     return sorted({int(m.group(1)) for m in pat.finditer(strip_comments(body))})
 
 
+_REGRESSION = re.compile(
+    r"\b(?:regression|regressed|caused by|introduced (?:by|in|with)|broken? (?:by|in)|since)\b[^.\n]{0,80}?"
+    r"(?:#|/pull/)(\d+)", re.I)
+
+
+def regression_refs(texts: list[str], exclude: set[int] | None = None) -> list[int]:
+    """Numbers the text blames for a regression ("regression from #N", "caused by #N", "since #N", ...).
+
+    Only candidates: collect.py keeps those that are merged pull requests.
+    """
+    found: list[int] = []
+    for t in texts:
+        for m in _REGRESSION.finditer(strip_comments(t)):
+            n = int(m.group(1))
+            if n not in found and n not in (exclude or set()):
+                found.append(n)
+    return found[:3]
+
+
 # ---------------------------------------------------------------- issue template
 
 

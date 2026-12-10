@@ -111,11 +111,37 @@ def skip_reason(item: dict) -> str | None:
         return "not open"
     if a["is_bot"]:
         return "bot author"
-    if a["is_committer"]:
+    if a["is_committer"] and item["kind"] == "issue":
         return "author is a committer"
     if item["kind"] == "pr" and item.get("is_draft"):
         return "draft"
     return None
+
+
+def rank_only(item: dict) -> bool:
+    """A committer's pull request: it gets a priority label and nothing else. No gate, no requests, no comment."""
+    return item["kind"] == "pr" and bool(item["author"]["is_committer"])
+
+
+def _regression(item: dict) -> tuple[int, str | None]:
+    """The PR fixes a regression that a merged PR caused. It ranks higher when its author is a committer or wrote
+    the PR that caused the regression: the people best placed to fix it quickly and correctly."""
+    blamed = item.get("regression_prs") or []
+    if not blamed:
+        return 0, None
+    me = item["author"]["login"]
+    refs = ", ".join(f"#{b['number']} by `{b['author']}`" for b in blamed)
+    if item["author"]["is_committer"] or any(b["author"] == me for b in blamed):
+        return 2, f"fixes a regression from {refs}: ranked higher"
+    return 0, f"refers to a regression from {refs}; the author is neither its author nor a committer, so no boost"
+
+
+def _value_score(item: dict, sig: dict) -> int:
+    """The part of the ranking that comes from hard signals about the PR itself."""
+    score = 2 if any(o["kind"] == "own" for o in sig["ownership"]) else 0
+    score += 1 if any("type/bug" in i["labels"] for i in item["linked_issues"]) else 0
+    score += 1 if sig["has_tests"] else 0
+    return score
 
 
 def _priority(score: int) -> str:
@@ -131,8 +157,21 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
     plan = {"kind": kind, "number": item["number"], "url": item["url"], "title": item["title"], "author": item["author"]["login"],
             "skip": skip_reason(item), "state": None, "flags": [], "value": [], "priority": None, "requests": [],
             "proposals": [], "notes": [], "labels_add": [], "labels_remove": [], "comment": None, "review": None,
-            "close": False, "llm": verdict is not None, "verdict": v, "head_sha": item.get("head_sha")}
+            "close": False, "llm": verdict is not None, "verdict": v, "head_sha": item.get("head_sha"),
+            "rank_only": False}
     if plan["skip"]:
+        return plan
+    if rank_only(item):
+        boost, note = _regression(item)
+        score = 1 + _value_score(item, sig) + boost  # 1: a committer has a track record
+        if note:
+            plan["notes"].append(note)
+        plan.update(rank_only=True, llm=False, priority=_priority(score), score=score)
+        want = {L[f"priority_{plan['priority']}"]}
+        mine = {L["priority_high"], L["priority_medium"], L["priority_low"], L["retriage"]}
+        have = set(item["labels"])
+        plan["labels_add"] = sorted(want - have)
+        plan["labels_remove"] = sorted((have & mine) - want)
         return plan
     author = item["author"]["login"]
     prev = item.get("previous") or {}
@@ -171,7 +210,6 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
         # 3. Issue ownership and overlapping work (CONTRIBUTING.md, AI coding agents, checks 2 and 3).
         for o in sig["ownership"]:
             if o["kind"] == "own":
-                score += 2
                 if o["competing"]:
                     notes.append(f"issue #{o['issue']} is the author's own; other open PRs for it: "
                                  + ", ".join(f"#{n}" for n in o["competing"]))
@@ -233,12 +271,13 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
                 requests.append({"code": "personal-ci", "why": why})
 
         # Value.
+        score += _value_score(item, sig)
         if v["linked_issue_quality"] == "high":
             score += 1
-        if any("type/bug" in i["labels"] for i in item["linked_issues"]):
-            score += 1
-        if sig["has_tests"]:
-            score += 1
+        boost, note = _regression(item)
+        score += boost
+        if note:
+            notes.append(note)
     else:
         tpl = sig["template"]
         if v["is_support_question"] and sure:

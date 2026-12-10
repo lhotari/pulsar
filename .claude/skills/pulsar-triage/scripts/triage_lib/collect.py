@@ -244,6 +244,19 @@ def verify_fork_ci(claims: list[dict], head_sha: str) -> list[dict]:
     return out
 
 
+def regression_prs(repo: str, numbers: list[int]) -> list[dict]:
+    """The merged pull requests among `numbers`, with their authors: [{number, author}]."""
+    out = []
+    for n in numbers:
+        try:
+            p = gh.rest("GET", f"repos/{repo}/pulls/{n}")
+        except gh.GitHubError:
+            continue  # an issue, or gone
+        if p.get("merged_at"):
+            out.append({"number": n, "author": (p.get("user") or {}).get("login") or "ghost"})
+    return out
+
+
 def collect_pr(repo: str, number: int, cfg: dict) -> dict:
     owner, name = repo.split("/")
     p = gh.graphql(_PR_QUERY, {"owner": owner, "name": name, "number": number})["repository"]["pullRequest"]
@@ -260,6 +273,9 @@ def collect_pr(repo: str, number: int, cfg: dict) -> dict:
     issue_numbers = sorted({n["number"] for n in p["closingIssuesReferences"]["nodes"]} | set(S.referenced_issues(p["body"], repo)))
     last = (p["commits"]["nodes"] or [{}])[-1].get("commit") or {}
     own_texts = [p["body"] or ""] + [c["body"] for c in comments + reviews if c["author"] == author["login"]]
+    linked = [i for i in (_linked_issue(repo, n) for n in issue_numbers[:3]) if i]
+    blamed = S.regression_refs([p["title"], p["body"] or ""] + [i["title"] + "\n" + i["body"] for i in linked],
+                               exclude={number, *issue_numbers})
     return {
         "kind": "pr", "repo": repo, "number": p["number"], "url": p["url"], "title": p["title"], "body": p["body"] or "",
         "state": p["state"], "is_draft": p["isDraft"], "created_at": p["createdAt"], "updated_at": p["updatedAt"],
@@ -269,7 +285,7 @@ def collect_pr(repo: str, number: int, cfg: dict) -> dict:
         "last_commit_at": last.get("committedDate"), "ci_state": (last.get("statusCheckRollup") or {}).get("state"),
         "comments": comments, "reviews": reviews, "review_threads": threads,
         "label_events": _label_events(p["timelineItems"]["nodes"]),
-        "linked_issues": [i for i in (_linked_issue(repo, n) for n in issue_numbers[:3]) if i],
+        "linked_issues": linked, "regression_prs": regression_prs(repo, blamed),
         "fork_ci": verify_fork_ci(S.fork_ci_claims(own_texts, author["login"]), p["headRefOid"]),
         "mentions_personal_ci": S.mentions_personal_ci(own_texts),
         "previous": find_marker(comments),
@@ -325,7 +341,7 @@ def candidates(repo: str, kind: str, limit: int, cfg: dict, order: str = "update
     searches = [
         ("retriage", f'{base} label:"{L["retriage"]}" sort:updated-desc', 30),
         ("responded", f'{base} label:"{L["waiting"]}" sort:updated-desc', 50),
-        ("new", f"{base} {states} sort:{order}", min(100, max(limit * 3, 20))),
+        ("new", f"{base} {states} sort:{order}", 100),
     ]
     out, seen = [], set()
     for reason, q, n in searches:
@@ -341,5 +357,5 @@ def candidates(repo: str, kind: str, limit: int, cfg: dict, order: str = "update
                 continue
             seen.add(node["number"])
             out.append({"kind": kind, "number": node["number"], "reason": reason, "title": node["title"], "author": _login(node),
-                        "association": node.get("authorAssociation")})
+                        "association": node.get("authorAssociation"), "labels": [x["name"] for x in node["labels"]["nodes"]]})
     return out
