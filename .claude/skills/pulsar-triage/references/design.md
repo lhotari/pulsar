@@ -143,9 +143,11 @@ The judge talks to the ASF LLM gateway (`https://llm.apache.org`, model `gemma4-
 - Its terms say keys are personal and CI use is not documented. A script key for the project has to be
   requested from the gateway maintainers before the secret is set.
 - Every prompt is logged there for about 90 days. The judge sends only public GitHub content.
-- The gateway serves small open-weight models. The tool loop was verified with a Claude model through the local
-  login; tool calling with `gemma4-26b` is untested. If it proves unreliable, the run degrades to hard signals
-  for that item and says so in the summary.
+- The gateway serves small open-weight models. Two settings beyond the gateway's Claude Code page are needed
+  for the tool loop to work with `gemma4-26b`: extended thinking is disabled (otherwise the model thinks for
+  minutes before its first tool call) and tool search is off (`ENABLE_TOOL_SEARCH=false`, so the tools are in the
+  prompt). If the judge fails or times out, the run degrades to hard signals for that item and says so in the
+  summary.
 
 ## Template changes proposed with this work
 

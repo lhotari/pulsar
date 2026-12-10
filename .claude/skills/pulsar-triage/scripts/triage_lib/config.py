@@ -86,6 +86,8 @@ DEFAULTS: dict = {
         "max_context_tokens": 120000,
         "max_output_tokens": 8192,
         "max_turns": 12,
+        # Extended thinking on the gateway. Off: its models can think for minutes before the first tool call.
+        "thinking": False,
         # "dontAsk" denies every tool that is not one of the skill's own. "bypassPermissions" can be chosen with
         # --permission-mode where the default does not work. The agent has no built-in tools either way.
         "permission_mode": "dontAsk",

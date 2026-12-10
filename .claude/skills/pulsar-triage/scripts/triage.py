@@ -168,7 +168,7 @@ def cmd_run(args, cfg):
         if use_llm and not decide.skip_reason(item):
             from triage_lib import agent
             res = asyncio.run(agent.judge(item, sig, cfg, model=args.model, permission_mode=args.permission_mode,
-                                          log=(lambda m: print(f"    {type(m).__name__}", file=sys.stderr)) if args.verbose else None))
+                                          log=(lambda m: print(f"    {m}", file=sys.stderr, flush=True)) if args.verbose else None))
             verdict, llm_error = res["verdict"], res["error"]
             if args.verbose or llm_error:
                 print(f"  judge #{item['number']}: turns={res['turns']} calls={res['calls']} error={llm_error}", file=sys.stderr)

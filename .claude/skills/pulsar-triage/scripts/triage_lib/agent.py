@@ -228,11 +228,41 @@ def agent_env(cfg: dict, model: str | None) -> tuple[dict, str | None]:
     env.update(ANTHROPIC_BASE_URL=llm["base_url"], ANTHROPIC_AUTH_TOKEN=key,
                CLAUDE_CODE_MAX_CONTEXT_TOKENS=str(llm["max_context_tokens"]),
                CLAUDE_CODE_MAX_OUTPUT_TOKENS=str(llm["max_output_tokens"]),
-               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+               # Not on the gateway's page: load the skill's tools into the prompt instead of deferring them behind
+               # tool search, which needs a model feature the gateway's models do not have.
+               ENABLE_TOOL_SEARCH="false")
     for name in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
                  "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"):
         env[name] = model
     return env, model
+
+
+def describe(message) -> str:
+    """One line per agent message for -v: what the model said and which tools it called."""
+    name = type(message).__name__
+    parts = []
+    for block in getattr(message, "content", None) or []:
+        if isinstance(block, str):
+            continue
+        kind = type(block).__name__
+        if kind == "TextBlock":
+            parts.append("text: " + " ".join(block.text.split())[:300])
+        elif kind == "ThinkingBlock":
+            parts.append("thinking")
+        elif kind == "ToolUseBlock":
+            parts.append(f"calls {block.name.split('__')[-1]}({json.dumps(block.input)[:120]})")
+        elif kind == "ToolResultBlock":
+            parts.append("tool result" + (" (error)" if block.is_error else ""))
+    if name == "SystemMessage":
+        subtype = str(getattr(message, "subtype", ""))
+        data = getattr(message, "data", None) or {}
+        # "init" and the thinking progress ticks carry nothing worth a line each; anything else (API retries,
+        # errors) is shown with its payload.
+        quiet = subtype in ("init", "thinking_tokens")
+        detail = {k: v for k, v in data.items() if k not in ("type", "subtype", "uuid", "session_id")} if isinstance(data, dict) else data
+        parts.append(subtype if quiet or not detail else f"{subtype} {json.dumps(detail, default=str)[:300]}")
+    return f"{name}: {'; '.join(parts)}" if parts else name
 
 
 async def judge(item: dict, sig: dict, cfg: dict, model: str | None = None, permission_mode: str | None = None,
@@ -255,10 +285,15 @@ async def judge(item: dict, sig: dict, cfg: dict, model: str | None = None, perm
         model=model,
         env=env,
         cwd=tempfile.mkdtemp(prefix="pulsar-triage-"),
+        stderr=(lambda line: log(f"cli: {line.rstrip()}")) if log else None,
+        # The gateway's page: "Prefer a model that does not think before it answers."
+        thinking={"type": "disabled"} if os.environ.get("LLMAO_KEY") and not cfg["llm"]["thinking"] else None,
     )
     prompt = (f"Triage this {'pull request' if item['kind'] == 'pr' else 'issue'}. Here is the overview; use the tools for "
               "anything else you need, then call submit_verdict.\n\n" + session.overview())
     out = {"verdict": None, "error": None, "turns": None, "cost_usd": None, "calls": session.calls}
+
+    last = [None]
 
     async def run():
         async for message in query(prompt=prompt, options=options):
@@ -267,7 +302,10 @@ async def judge(item: dict, sig: dict, cfg: dict, model: str | None = None, perm
                 if message.is_error:
                     out["error"] = f"{message.subtype}: {str(message.result)[:200]}"
             elif log:
-                log(message)
+                line = describe(message)
+                if line != last[0]:  # progress ticks repeat; show each distinct line once in a row
+                    log(line)
+                last[0] = line
 
     try:
         await asyncio.wait_for(run(), timeout)
