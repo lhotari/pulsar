@@ -96,6 +96,8 @@ DEFAULTS: dict = {
         # --permission-mode where the default does not work. The agent has no built-in tools either way.
         "permission_mode": "dontAsk",
     },
+    # Accounts whose comments carry the triage marker, besides the account that runs the script.
+    "bot_logins": ["github-actions"],
     "limits": {"text_chars": 6000, "comment_chars": 1500, "comments": 40, "patch_chars": 12000, "files": 300},
 }
 

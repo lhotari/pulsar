@@ -81,7 +81,7 @@ class Session:
         out = []
         for c in comments[-lim["comments"]:]:
             role = "item author" if c["author"] == me else "bot" if c["is_bot"] else \
-                "committer" if c["association"] in ("MEMBER", "OWNER", "COLLABORATOR") else "other"
+                "committer" if c.get("is_committer") else "other"
             head = f"[{c['created_at']}] {role} `{c['author']}`" + (f" ({c['state']})" if c.get("state") else "")
             out.append(head + "\n" + self.untrusted(label, c["body"], lim["comment_chars"]))
         return "\n\n".join(out) or "(none)"
@@ -95,9 +95,12 @@ class Session:
             facts.update(base=i["base"], additions=i["additions"], deletions=i["deletions"], changed_files=i["changed_files"],
                          ci_state=i["ci_state"], last_commit_at=i["last_commit_at"],
                          linked_issues=[x["number"] for x in i["linked_issues"]], previous_triage=i["previous"])
-            signals.update(title_problem=s["title_problem"], ownership=s["ownership"], unanswered_review_threads=s["unanswered"],
-                           large_change=s["large"], has_test_changes=s["has_tests"], fork_ci=i["fork_ci"],
-                           restricted_files=s["restricted"], diff_scan_hits=len(s["scan_hits"]))
+            # Counts and booleans only: file paths and title fragments are contributor text and are served by the
+            # tools inside untrusted blocks.
+            signals.update(title_follows_rules=s["title_problem"] is None, ownership=s["ownership"],
+                           unanswered_review_threads=s["unanswered"], large_change=s["large"], has_test_changes=s["has_tests"],
+                           fork_ci=[{k: c.get(k) for k in ("kind", "exists", "for_this_head", "conclusion")} for c in i["fork_ci"]],
+                           restricted_files={k: len(v) for k, v in s["restricted"].items()}, diff_scan_hits=len(s["scan_hits"]))
         return "\n".join([
             "facts: " + json.dumps(facts, indent=1), "signals: " + json.dumps(signals, indent=1),
             "title:", self.untrusted("title", i["title"], 300), "description:", self.untrusted("description", i["body"]),
@@ -173,7 +176,8 @@ class Session:
             @tool("get_changed_files", "The files the PR changes, with added and deleted line counts.", obj({}))
             async def get_changed_files(args):
                 self.calls.append("get_changed_files")
-                return text("\n".join(f"{f['status']:9} +{f['additions']:<5} -{f['deletions']:<5} {f['path']}" for f in item["files"][:200]))
+                listing = "\n".join(f"{f['status']:9} +{f['additions']:<5} -{f['deletions']:<5} {f['path']}" for f in item["files"][:200])
+                return text(self.untrusted("changed files", listing, 20000))
 
             @tool("get_file_patch", "The diff of ONE changed file (text only, capped). Use sparingly: you are not reviewing the "
                   "code, only judging effort, testing and scope.", obj({"path": {"type": "string"}}, ["path"]))
@@ -205,6 +209,12 @@ class Session:
             if errors or missing:
                 self.errors = errors + [f"missing {k}" for k in missing]
                 return text("verdict rejected: " + "; ".join(self.errors) + ". Call submit_verdict again with every field valid.")
+            # An agreement is something somebody wrote: it cannot be reported without having read a discussion.
+            if verdict.get("coordinated_with_issue_author") and not any(
+                    c.startswith(("get_linked_issue:", "get_discussion:")) for c in self.calls):
+                self.errors = ["coordinated_with_issue_author without reading a discussion"]
+                return text("verdict rejected: coordinated_with_issue_author is true, but you have not read the linked issue or "
+                            "the discussion. Read them with get_linked_issue and get_discussion, then submit again.")
             self.verdict = verdict
             return text("verdict recorded. Stop now.")
 
@@ -267,53 +277,63 @@ def describe(message) -> str:
 
 async def judge(item: dict, sig: dict, cfg: dict, model: str | None = None, permission_mode: str | None = None,
                 timeout: int = 600, log=None) -> dict:
-    """Run the agent on one item. Returns {verdict | None, error, turns, cost_usd, calls}."""
-    from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, create_sdk_mcp_server, query
+    """Run the agent on one item. Returns {verdict | None, error, turns, cost_usd, calls}.
 
-    session = Session(item, sig, cfg)
-    tools = session.tools()
-    env, model = agent_env(cfg, model)
-    options = ClaudeAgentOptions(
-        tools=[],  # no built-in tools at all
-        mcp_servers={SERVER: create_sdk_mcp_server(SERVER, tools=tools)},
-        allowed_tools=[f"mcp__{SERVER}__{t.name}" for t in tools],
-        strict_mcp_config=True,
-        setting_sources=[],  # no CLAUDE.md, no settings, no hooks from disk
-        system_prompt=PREAMBLE + "\n# Rules\n\n" + _rules(),
-        permission_mode=permission_mode or cfg["llm"]["permission_mode"],
-        max_turns=cfg["llm"]["max_turns"],
-        model=model,
-        env=env,
-        cwd=tempfile.mkdtemp(prefix="pulsar-triage-"),
-        stderr=(lambda line: log(f"cli: {line.rstrip()}")) if log else None,
-        # The gateway's page: "Prefer a model that does not think before it answers."
-        thinking={"type": "disabled"} if os.environ.get("LLMAO_KEY") and not cfg["llm"]["thinking"] else None,
-    )
-    prompt = (f"Triage this {'pull request' if item['kind'] == 'pr' else 'issue'}. Here is the overview; use the tools for "
-              "anything else you need, then call submit_verdict.\n\n" + session.overview())
-    out = {"verdict": None, "error": None, "turns": None, "cost_usd": None, "calls": session.calls}
-
-    last = [None]
-
-    async def run():
-        async for message in query(prompt=prompt, options=options):
-            if isinstance(message, ResultMessage):
-                out.update(turns=message.num_turns, cost_usd=message.total_cost_usd)
-                if message.is_error:
-                    out["error"] = f"{message.subtype}: {str(message.result)[:200]}"
-            elif log:
-                line = describe(message)
-                if line != last[0]:  # progress ticks repeat; show each distinct line once in a row
-                    log(line)
-                last[0] = line
-
+    A verdict is returned only from a run that ended without an error: a run that timed out or failed after
+    submitting one counts as not judged. Nothing here raises; the caller goes on with the hard signals.
+    """
+    out = {"verdict": None, "error": None, "turns": None, "cost_usd": None, "calls": []}
+    # The gateway logs prompts. Only public content goes there.
+    if item.get("private") and os.environ.get("LLMAO_KEY"):
+        out["error"] = "the repository is private: nothing is sent to the LLM gateway"
+        return out
     try:
+        from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, create_sdk_mcp_server, query
+
+        session = Session(item, sig, cfg)
+        out["calls"] = session.calls
+        tools = session.tools()
+        env, model = agent_env(cfg, model)
+        options = ClaudeAgentOptions(
+            tools=[],  # no built-in tools at all
+            mcp_servers={SERVER: create_sdk_mcp_server(SERVER, tools=tools)},
+            allowed_tools=[f"mcp__{SERVER}__{t.name}" for t in tools],
+            strict_mcp_config=True,
+            setting_sources=[],  # no CLAUDE.md, no settings, no hooks from disk
+            system_prompt=PREAMBLE + "\n# Rules\n\n" + _rules(),
+            permission_mode=permission_mode or cfg["llm"]["permission_mode"],
+            max_turns=cfg["llm"]["max_turns"],
+            model=model,
+            env=env,
+            cwd=tempfile.mkdtemp(prefix="pulsar-triage-"),
+            stderr=(lambda line: log(f"cli: {line.rstrip()}")) if log else None,
+            # The gateway's page: "Prefer a model that does not think before it answers."
+            thinking={"type": "disabled"} if os.environ.get("LLMAO_KEY") and not cfg["llm"]["thinking"] else None,
+        )
+        prompt = (f"Triage this {'pull request' if item['kind'] == 'pr' else 'issue'}. Here is the overview; use the tools for "
+                  "anything else you need, then call submit_verdict.\n\n" + session.overview())
+        last = [None]
+
+        async def run():
+            async for message in query(prompt=prompt, options=options):
+                if isinstance(message, ResultMessage):
+                    out.update(turns=message.num_turns, cost_usd=message.total_cost_usd)
+                    if message.is_error:
+                        out["error"] = f"{message.subtype}: {str(message.result)[:200]}"
+                elif log:
+                    line = describe(message)
+                    if line != last[0]:  # progress ticks repeat; show each distinct line once in a row
+                        log(line)
+                    last[0] = line
+
         await asyncio.wait_for(run(), timeout)
     except asyncio.TimeoutError:
         out["error"] = f"timed out after {timeout}s"
-    except Exception as e:  # the run goes on with the hard signals only
+    except Exception as e:
         out["error"] = f"{type(e).__name__}: {str(e)[:200]}"
-    out["verdict"] = session.verdict
-    if session.verdict is None and not out["error"]:
+    if out["error"]:
+        return out
+    if session.verdict is None:
         out["error"] = "no verdict submitted" + (f" ({'; '.join(session.errors)})" if session.errors else "")
+    out["verdict"] = session.verdict
     return out

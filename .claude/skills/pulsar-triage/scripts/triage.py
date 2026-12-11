@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["claude-agent-sdk>=0.2.189"]
+# dependencies = ["claude-agent-sdk==0.2.189"]
 # ///
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements.  See the NOTICE file
@@ -52,7 +52,7 @@ def _targets(args, cfg) -> list[dict]:
         return out
     kinds = [k for k, on in (("pr", args.prs), ("issue", args.issues)) if on] or ["pr", "issue"]
     for kind in kinds:
-        out += collect.candidates(cfg["repo"], kind, args.limit, cfg, args.order)
+        out += collect.candidates(cfg["repo"], kind, cfg, args.order)
     return out
 
 
@@ -69,13 +69,29 @@ def _lite(item: dict, patches: bool) -> dict:
     return out
 
 
+def _is_committer(repo: str, t: dict) -> bool:
+    """Looked up only for organization members: everyone else cannot have write access."""
+    return t.get("association") in collect.WRITE_ASSOCIATIONS and bool(collect.is_committer(repo, t["author"]))
+
+
+# In a GitHub Actions run the log and the job summary are public.
+PUBLIC_OUTPUT = bool(os.environ.get("GITHUB_ACTIONS"))
+
+
+def _reason(p: dict) -> str:
+    return "see the item (reason withheld from this public page)" if p.get("private") and PUBLIC_OUTPUT else p["reason"]
+
+
 def cmd_list(args, cfg):
+    shown = {"pr": 0, "issue": 0}
     for t in _targets(args, cfg):
-        committer = t.get("association") in collect.WRITE_ASSOCIATIONS \
-            and collect.permission(cfg["repo"], t["author"]) in ("admin", "maintain", "write")
-        if committer and (t["kind"] == "issue" or any(x.startswith("triage/priority-") for x in t.get("labels", []))):
+        committer = _is_committer(cfg["repo"], t)
+        if committer and t["kind"] == "issue" and t["reason"] == "new":
             continue
-        if committer:
+        if shown[t["kind"]] >= args.limit:
+            continue
+        shown[t["kind"]] += 1
+        if committer and t["kind"] == "pr":
             t["reason"] = "rank"
         print(f"{t['kind']:5} #{t['number']:<6} {t['reason']:10} {t.get('association') or '':22} {t.get('author') or '':20} {t.get('title', '')[:70]}")
 
@@ -100,10 +116,10 @@ def _print_plan(plan: dict, done: list[str] | None, verbose: bool):
     for r in plan["requests"]:
         print(f"  request: {r['code']}")
     for p in plan["proposals"]:
-        print(f"  {'ENFORCED' if p['enforced'] else 'proposal'}: {p['action']}: {p['reason']}")
+        print(f"  {'ENFORCED' if p['enforced'] else 'proposal'}: {p['action']}: {_reason(p)}")
     for n in plan["notes"]:
         print(f"  note: {n}")
-    if plan["llm"] and plan["verdict"].get("note"):
+    if plan["llm"] and plan["verdict"].get("note") and not PUBLIC_OUTPUT:  # the model's words stay out of public logs
         print(f"  judge: {plan['verdict']['note']}")
     for a in (done if done is not None else actions.describe(plan)):
         print(f"  {'did' if done is not None else 'would'}: {a}")
@@ -123,6 +139,10 @@ def cmd_decide(args, cfg):
     item = collect.collect(cfg["repo"], kind, number, cfg)
     plan = decide.decide(item, cfg, verdict)
     done = actions.apply(cfg["repo"], plan, cfg) if args.apply else None
+    if not args.apply and not plan["skip"]:
+        why = actions.stale(cfg["repo"], plan)
+        if why:
+            print(f"note: an apply would be skipped: {why}")
     _print_plan(plan, done, True)
 
 
@@ -141,33 +161,41 @@ def _summary(results: list[dict], applied: bool) -> str:
     proposals = [(r["plan"], p) for r in rows for p in r["plan"]["proposals"] if not p["enforced"]]
     if proposals:
         lines += ["", "### Waiting for a maintainer", ""]
-        lines += [f"- [{pl['kind']} #{pl['number']}]({pl['url']}): **{p['action']}**: {p['reason']}" for pl, p in proposals]
+        lines += [f"- [{pl['kind']} #{pl['number']}]({pl['url']}): **{p['action']}**: {_reason(p)}" for pl, p in proposals]
     failed = [r for r in rows if r.get("llm_error")]
     if failed:
         lines += ["", "### Judged from hard signals only", ""]
         lines += [f"- #{r['plan']['number']}: {r['llm_error']}" for r in failed]
+    broken = [r for r in results if r.get("failed")]
+    if broken:
+        lines += ["", "### Failed", ""]
+        lines += [f"- #{r['plan']['number']}: {r['failed']}" for r in broken]
+    unread = [r for r in results if (r["plan"]["skip"] or "").startswith("could not be read")]
+    if unread:
+        lines += ["", "### Not triaged: incomplete data", ""]
+        lines += [f"- #{r['plan']['number']}: {r['plan']['skip']}" for r in unread]
     return "\n".join(lines) + "\n"
 
 
 def cmd_run(args, cfg):
     repo = cfg["repo"]
     use_llm = not args.no_llm
-    results, triaged, ranked = [], 0, 0
-    priority_labels = {cfg["labels"][k] for k in ("priority_high", "priority_medium", "priority_low")}
+    results, failures = [], 0
+    # The limit is per kind, and ranking committers' PRs has its own, so that neither crowds out the other.
+    triaged, ranked = {"pr": 0, "issue": 0}, 0
     for t in _targets(args, cfg):
-        if triaged >= args.limit:
-            break
-        # A committer's issue is skipped without reading it. A committer's pull request is only ranked: once it has
-        # a priority label it is left alone, and ranking has its own limit so that it does not crowd out triage.
-        committer = t.get("association") in collect.WRITE_ASSOCIATIONS \
-            and collect.permission(repo, t["author"]) in ("admin", "maintain", "write")
-        if committer and t["reason"] == "new":
-            if t["kind"] == "issue" or ranked >= args.limit or any(x in priority_labels for x in t.get("labels", [])):
-                continue
+        requested = t["reason"] == "requested"
+        if not requested and triaged[t["kind"]] >= args.limit:
+            continue
+        committer = _is_committer(repo, t)
+        # A committer's issue is not triaged, and a committer's pull request is only ranked.
+        if committer and not requested and (t["kind"] == "issue" and t["reason"] == "new" or t["kind"] == "pr" and ranked >= args.limit):
+            continue
         try:
             item = collect.collect(repo, t["kind"], t["number"], cfg)
         except Exception as e:  # one unreadable item does not stop the run
             print(f"{t['kind']} #{t['number']}: could not be read: {e}", file=sys.stderr)
+            failures += 1
             continue
         sig = decide.compute_signals(item, cfg)
         verdict, llm_error = None, None
@@ -179,25 +207,30 @@ def cmd_run(args, cfg):
             if args.verbose or llm_error:
                 print(f"  judge #{item['number']}: turns={res['turns']} calls={res['calls']} error={llm_error}", file=sys.stderr)
         plan = decide.decide(item, cfg, verdict, sig)
-        done = None
+        done, failed = None, None
         if args.apply and not plan["skip"]:
             try:
                 done = actions.apply(repo, plan, cfg)
             except Exception as e:
+                failed = f"apply failed part-way: {e}"
                 done = [f"FAILED: {e}"]
+                failures += 1
         _print_plan(plan, done, args.verbose)
-        results.append({"plan": plan, "done": done or [], "llm_error": llm_error})
+        results.append({"plan": plan, "done": done or [], "llm_error": llm_error, "failed": failed})
         if plan["rank_only"]:
             ranked += 1
         elif not plan["skip"]:
-            triaged += 1
+            triaged[t["kind"]] += 1
     summary = _summary(results, args.apply)
     for path in filter(None, [args.summary, os.environ.get("GITHUB_STEP_SUMMARY")]):
         with open(path, "a") as f:
             f.write(summary)
     if args.json:
         Path(args.json).write_text(json.dumps(results, indent=1))
-    print(f"\n{triaged} triaged, {ranked} committer PRs ranked ({'applied' if args.apply else 'dry run'}).")
+    print(f"\n{triaged['pr']} PRs and {triaged['issue']} issues triaged, {ranked} committer PRs ranked "
+          f"({'applied' if args.apply else 'dry run'})." + (f" {failures} failed." if failures else ""))
+    if failures:
+        sys.exit(1)
 
 
 def cmd_labels(args, cfg):

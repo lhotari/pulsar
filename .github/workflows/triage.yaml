@@ -59,15 +59,20 @@ concurrency:
   group: triage
   cancel-in-progress: false
 
+# Two jobs with the same steps and different permissions, so that a dry run never holds a token that can write.
 jobs:
-  triage:
-    if: github.repository == 'apache/pulsar'
+  dry-run:
+    if: >-
+      github.repository == 'apache/pulsar'
+      && !((github.event_name == 'schedule' && vars.TRIAGE_APPLY == 'true') || inputs.apply)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
-      issues: write
-      pull-requests: write
+      issues: read
+      pull-requests: read
+      checks: read
+      statuses: read
     steps:
       - name: Checkout the triage skill from the default branch
         uses: actions/checkout@v7
@@ -77,11 +82,45 @@ jobs:
           sparse-checkout: |
             .claude/skills/pulsar-triage
 
-      - name: Install uv
-        run: pipx install uv
+      - name: Self-test
+        run: python3 .claude/skills/pulsar-triage/scripts/test_triage.py
+
+      - name: Triage (dry run)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LLMAO_KEY: ${{ secrets.LLMAO_KEY }}
+          TRIAGE_ENFORCE_CLOSE: ${{ vars.TRIAGE_ENFORCE_CLOSE }}
+          TRIAGE_ENFORCE_REQUEST_CHANGES: ${{ vars.TRIAGE_ENFORCE_REQUEST_CHANGES }}
+          APPLY: 'false'
+          ONLY_PR: ${{ inputs.pr }}
+          ONLY_ISSUE: ${{ inputs.issue }}
+          LIMIT: ${{ inputs.limit || '10' }}
+          USE_LLM: ${{ github.event_name == 'schedule' || inputs.llm }}
+        run: .claude/skills/pulsar-triage/scripts/ci_run.sh
+
+  apply:
+    if: >-
+      github.repository == 'apache/pulsar'
+      && ((github.event_name == 'schedule' && vars.TRIAGE_APPLY == 'true') || inputs.apply)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      checks: read
+      statuses: read
+    steps:
+      - name: Checkout the triage skill from the default branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            .claude/skills/pulsar-triage
 
       - name: Self-test
-        run: .claude/skills/pulsar-triage/scripts/test_triage.py
+        run: python3 .claude/skills/pulsar-triage/scripts/test_triage.py
 
       - name: Triage
         env:
@@ -89,16 +128,9 @@ jobs:
           LLMAO_KEY: ${{ secrets.LLMAO_KEY }}
           TRIAGE_ENFORCE_CLOSE: ${{ vars.TRIAGE_ENFORCE_CLOSE }}
           TRIAGE_ENFORCE_REQUEST_CHANGES: ${{ vars.TRIAGE_ENFORCE_REQUEST_CHANGES }}
-          APPLY: ${{ github.event_name == 'schedule' && vars.TRIAGE_APPLY || inputs.apply }}
+          APPLY: 'true'
           ONLY_PR: ${{ inputs.pr }}
           ONLY_ISSUE: ${{ inputs.issue }}
           LIMIT: ${{ inputs.limit || '10' }}
           USE_LLM: ${{ github.event_name == 'schedule' || inputs.llm }}
-        run: |
-          if [[ ! "$LIMIT" =~ ^[0-9]+$ ]]; then LIMIT=10; fi
-          args=(run --limit "$LIMIT")
-          if [[ "$ONLY_PR" =~ ^[0-9]+$ ]]; then args+=(--pr "$ONLY_PR"); fi
-          if [[ "$ONLY_ISSUE" =~ ^[0-9]+$ ]]; then args+=(--issue "$ONLY_ISSUE"); fi
-          if [[ "$USE_LLM" != "true" || -z "$LLMAO_KEY" ]]; then args+=(--no-llm); fi
-          if [[ "$APPLY" == "true" ]]; then args+=(--apply); fi
-          .claude/skills/pulsar-triage/scripts/triage.py "${args[@]}"
+        run: .claude/skills/pulsar-triage/scripts/ci_run.sh

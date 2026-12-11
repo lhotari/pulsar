@@ -17,6 +17,9 @@
 """Reads from GitHub: which items need triage, and everything the rules need to know about one item.
 
 Read-only. Nothing from a PR is checked out, built or run: the diff is read through the API as text.
+
+Whatever cannot be read completely is recorded in the item's `incomplete` list. decide.py then leaves the item
+alone instead of deciding on partial data.
 """
 
 from __future__ import annotations
@@ -29,55 +32,60 @@ from . import signals as S
 
 MARKER = "pulsar-triage:v1"
 _MARKER_RE = re.compile(rf"<!--\s*{re.escape(MARKER)}\s*(\{{.*?\}})\s*-->", re.S)
+# Organization members are not necessarily committers of this repository: used only to decide whose permission
+# is worth looking up.
 WRITE_ASSOCIATIONS = ("MEMBER", "OWNER", "COLLABORATOR")
+WRITE_PERMISSIONS = ("admin", "write")
 
 _COMMENT = "author{login __typename} authorAssociation body createdAt"
+_AUTHOR = """author{ login __typename ... on User { createdAt name company bio followers{totalCount}
+    repositories(privacy:PUBLIC, ownerAffiliations:OWNER){totalCount}
+    contributionsCollection{ totalCommitContributions totalPullRequestContributions totalIssueContributions
+      totalPullRequestReviewContributions totalRepositoriesWithContributedPullRequests totalRepositoriesWithContributedCommits } } }"""
+_LABEL_EVENTS = "... on LabeledEvent{createdAt label{name} actor{login}} ... on UnlabeledEvent{createdAt label{name} actor{login}}"
+_PR_REF = "number state isDraft createdAt author{login} repository{nameWithOwner}"
 
+# `last:` everywhere: on a long discussion the recent part is the one that decides (answers, agreements, the
+# bot's own marker).
 _PR_QUERY = """
-query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){
+query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ isPrivate pullRequest(number:$number){
   number url title body state isDraft createdAt updatedAt authorAssociation additions deletions changedFiles
   baseRefName headRefOid headRepository{nameWithOwner}
-  author{ login __typename ... on User { createdAt name company bio followers{totalCount}
-    repositories(privacy:PUBLIC, ownerAffiliations:OWNER){totalCount}
-    contributionsCollection{ totalCommitContributions totalPullRequestContributions totalIssueContributions
-      totalPullRequestReviewContributions totalRepositoriesWithContributedPullRequests totalRepositoriesWithContributedCommits } } }
-  labels(first:40){nodes{name}}
-  closingIssuesReferences(first:5){nodes{number}}
-  comments(first:60){nodes{ %(c)s }}
-  reviews(first:40){nodes{ author{login __typename} authorAssociation state body createdAt }}
-  reviewThreads(first:60){nodes{ isResolved isOutdated comments(first:12){nodes{ %(c)s }} }}
+  %(a)s
+  labels(first:60){nodes{name}}
+  closingIssuesReferences(first:10){totalCount nodes{number repository{nameWithOwner}}}
+  comments(last:60){totalCount nodes{ %(c)s }}
+  reviews(last:40){nodes{ databaseId author{login __typename} authorAssociation state body createdAt }}
+  reviewThreads(last:60){nodes{ isResolved isOutdated comments(last:12){nodes{ %(c)s }} }}
   commits(last:1){nodes{commit{committedDate statusCheckRollup{state}}}}
-  timelineItems(last:40,itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){nodes{ __typename
-    ... on LabeledEvent{createdAt label{name} actor{login}} ... on UnlabeledEvent{createdAt label{name} actor{login}} }}
-}}}""" % {"c": _COMMENT}
+  timelineItems(last:100,itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){nodes{ __typename %(l)s }}
+}}}""" % {"c": _COMMENT, "a": _AUTHOR, "l": _LABEL_EVENTS}
 
 _ISSUE_QUERY = """
-query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ issue(number:$number){
+query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ isPrivate issue(number:$number){
   number url title body state createdAt updatedAt authorAssociation
-  author{ login __typename ... on User { createdAt name company bio followers{totalCount}
-    repositories(privacy:PUBLIC, ownerAffiliations:OWNER){totalCount}
-    contributionsCollection{ totalCommitContributions totalPullRequestContributions totalIssueContributions
-      totalPullRequestReviewContributions totalRepositoriesWithContributedPullRequests totalRepositoriesWithContributedCommits } } }
-  labels(first:40){nodes{name}}
+  %(a)s
+  labels(first:60){nodes{name}}
   assignees(first:5){nodes{login}}
-  comments(first:60){nodes{ %(c)s }}
-  timelineItems(last:60,itemTypes:[CROSS_REFERENCED_EVENT,CONNECTED_EVENT,LABELED_EVENT,UNLABELED_EVENT]){nodes{ __typename
-    ... on CrossReferencedEvent{ source{ ... on PullRequest{ number state isDraft createdAt author{login} repository{nameWithOwner} } } }
-    ... on ConnectedEvent{ subject{ ... on PullRequest{ number state isDraft createdAt author{login} repository{nameWithOwner} } } }
-    ... on LabeledEvent{createdAt label{name} actor{login}} ... on UnlabeledEvent{createdAt label{name} actor{login}} }}
-}}}""" % {"c": _COMMENT}
+  comments(last:60){totalCount nodes{ %(c)s }}
+  timelineItems(last:100,itemTypes:[CROSS_REFERENCED_EVENT,CONNECTED_EVENT,DISCONNECTED_EVENT,LABELED_EVENT,UNLABELED_EVENT]){nodes{ __typename
+    ... on CrossReferencedEvent{ willCloseTarget source{ ... on PullRequest{ %(p)s } } }
+    ... on ConnectedEvent{ subject{ ... on PullRequest{ %(p)s } } }
+    ... on DisconnectedEvent{ subject{ ... on PullRequest{ %(p)s } } }
+    %(l)s }}
+}}}""" % {"c": _COMMENT, "a": _AUTHOR, "l": _LABEL_EVENTS, "p": _PR_REF}
 
 _SEARCH_QUERY = """
 query($q:String!,$n:Int!){ search(query:$q,type:ISSUE,first:$n){ nodes{ __typename
   ... on PullRequest{ number title isDraft createdAt authorAssociation lastEditedAt editor{login} author{login __typename}
-    labels(first:40){nodes{name}}
-    timelineItems(last:30,itemTypes:[LABELED_EVENT,ISSUE_COMMENT,PULL_REQUEST_COMMIT,PULL_REQUEST_REVIEW,HEAD_REF_FORCE_PUSHED_EVENT]){nodes{ __typename
+    labels(first:60){nodes{name}}
+    timelineItems(last:100,itemTypes:[LABELED_EVENT,ISSUE_COMMENT,PULL_REQUEST_COMMIT,PULL_REQUEST_REVIEW,HEAD_REF_FORCE_PUSHED_EVENT]){nodes{ __typename
       ... on LabeledEvent{createdAt label{name}} ... on IssueComment{createdAt author{login}}
       ... on PullRequestCommit{commit{committedDate}} ... on PullRequestReview{createdAt author{login}}
       ... on HeadRefForcePushedEvent{createdAt} }} }
   ... on Issue{ number title createdAt authorAssociation lastEditedAt editor{login} author{login __typename}
-    labels(first:40){nodes{name}}
-    timelineItems(last:30,itemTypes:[LABELED_EVENT,ISSUE_COMMENT]){nodes{ __typename
+    labels(first:60){nodes{name}}
+    timelineItems(last:100,itemTypes:[LABELED_EVENT,ISSUE_COMMENT]){nodes{ __typename
       ... on LabeledEvent{createdAt label{name}} ... on IssueComment{createdAt author{login}} }} }
 }}}"""
 
@@ -92,7 +100,7 @@ def _is_bot(node) -> bool:
 
 
 def _comment(c: dict) -> dict:
-    return {"author": _login(c), "association": c.get("authorAssociation"), "is_bot": _is_bot(c),
+    return {"author": _login(c), "association": c.get("authorAssociation"), "is_bot": _is_bot(c), "is_committer": False,
             "body": c.get("body") or "", "created_at": c.get("createdAt")}
 
 
@@ -122,32 +130,63 @@ def _profile(author: dict | None) -> dict | None:
 _cache: dict = {}
 
 
+def parse_bypass_users(asf_yaml: str) -> set[str]:
+    """The logins under `bypass_users:` in .asf.yaml, lower-cased."""
+    users: set[str] = set()
+    lines = asf_yaml.splitlines()
+    for i, line in enumerate(lines):
+        if not re.match(r"^\s*bypass_users:\s*(#.*)?$", line):
+            continue
+        for entry in lines[i + 1:]:
+            m = re.match(r"^\s*-\s*['\"]?([\w.-]+)['\"]?\s*(#.*)?$", entry)
+            if m:
+                users.add(m.group(1).lower())
+            elif entry.strip() and not entry.strip().startswith("#"):
+                break
+    return users
+
+
 def bypass_users(repo: str) -> set[str]:
     """Logins in `bypass_users` of .asf.yaml on the default branch (never the PR's copy)."""
     key = ("bypass", repo)
     if key not in _cache:
-        users: set[str] = set()
         try:
-            text = gh.rest("GET", f"repos/{repo}/contents/.asf.yaml", accept="application/vnd.github.raw", raw=True)
-            m = re.search(r"^(\s*)bypass_users:\s*\n((?:\1\s+-\s*\S+\s*\n?)+)", text, re.M)
-            if m:
-                users = {u.lower() for u in re.findall(r"-\s*([\w.-]+)", m.group(2))}
-        except gh.GitHubError:
-            pass
-        _cache[key] = users
+            _cache[key] = parse_bypass_users(
+                gh.rest("GET", f"repos/{repo}/contents/.asf.yaml", accept="application/vnd.github.raw", raw=True))
+        except gh.GitHubError as e:
+            _cache[key] = set() if e.status == 404 else None
     return _cache[key]
 
 
 def permission(repo: str, login: str) -> str | None:
-    """The author's permission on the repository (admin/maintain/write/triage/read), or None when unknown."""
+    """The author's base permission on the repository (admin, write, read, none), or None when it cannot be read.
+
+    The base `permission` is used, not `role_name`: a custom role name says nothing about write access.
+    """
     key = ("perm", repo, login.lower())
     if key not in _cache:
         try:
-            r = gh.rest("GET", f"repos/{repo}/collaborators/{login}/permission")
-            _cache[key] = (r.get("user") or {}).get("role_name") or r.get("permission")
-        except gh.GitHubError:
-            _cache[key] = None
+            _cache[key] = gh.rest("GET", f"repos/{repo}/collaborators/{login}/permission").get("permission")
+        except gh.GitHubError as e:
+            _cache[key] = "none" if e.status == 404 else None
     return _cache[key]
+
+
+def is_committer(repo: str, login: str) -> bool | None:
+    p = permission(repo, login)
+    return None if p is None else p in WRITE_PERMISSIONS
+
+
+def bot_logins(cfg: dict) -> set[str]:
+    """The identities whose comments carry the triage marker: the configured bot and whoever runs this."""
+    if "bots" not in _cache:
+        logins = {x.lower() for x in cfg["bot_logins"]}
+        try:
+            logins.add(gh.graphql("query{viewer{login}}")["viewer"]["login"].lower().removesuffix("[bot]"))
+        except gh.GitHubError:
+            pass
+        _cache["bots"] = logins
+    return _cache["bots"]
 
 
 def author_info(repo: str, node: dict) -> dict:
@@ -157,12 +196,16 @@ def author_info(repo: str, node: dict) -> dict:
     key = ("author", repo, login.lower())
     if key not in _cache:
         info = {"login": login, "is_bot": is_bot, "permission": None, "is_committer": None, "bypass_user": False,
-                "merged_prs": None, "open_prs": None, "issues_authored": None}
+                "merged_prs": None, "open_prs": None, "issues_authored": None, "unread": []}
         if not is_bot and login != "ghost":
             info["permission"] = permission(repo, login)
-            if info["permission"] is not None:
-                info["is_committer"] = info["permission"] in ("admin", "maintain", "write")
-            info["bypass_user"] = login.lower() in bypass_users(repo)
+            info["is_committer"] = is_committer(repo, login)
+            if info["is_committer"] is None:
+                info["unread"].append("the author's permission on the repository")
+            bypass = bypass_users(repo)
+            if bypass is None:
+                info["unread"].append("bypass_users in .asf.yaml")
+            info["bypass_user"] = login.lower() in (bypass or set())
             try:
                 d = gh.graphql(
                     "query($m:String!,$o:String!,$i:String!){ m:search(query:$m,type:ISSUE){issueCount}"
@@ -171,7 +214,7 @@ def author_info(repo: str, node: dict) -> dict:
                      "i": f"repo:{repo} is:issue author:{login}"})
                 info.update(merged_prs=d["m"]["issueCount"], open_prs=d["o"]["issueCount"], issues_authored=d["i"]["issueCount"])
             except gh.GitHubError:
-                pass
+                info["unread"].append("the author's history in the repository")
         _cache[key] = info
     out = dict(_cache[key])
     out["association"] = node.get("authorAssociation")
@@ -179,49 +222,93 @@ def author_info(repo: str, node: dict) -> dict:
     return out
 
 
+def _mark_committers(repo: str, comments: list[dict]) -> None:
+    """Set `is_committer` on comments by people with write access. Looked up only for organization members."""
+    for c in comments:
+        if not c["is_bot"] and c["association"] in WRITE_ASSOCIATIONS:
+            c["is_committer"] = bool(is_committer(repo, c["author"]))
+
+
 # ---------------------------------------------------------------- items
 
 
-def find_marker(comments: list[dict], committers_only: bool = True) -> dict | None:
-    """The state the bot left in its last comment. A marker in a contributor's comment is ignored."""
-    for c in reversed(comments):
-        m = _MARKER_RE.search(c["body"])
-        if not m:
+def _label_facts(repo: str, labels: list[str], events: list[dict], cfg: dict) -> dict:
+    """Who put on the labels that steer the tool. A label counts by who added it last."""
+    L = cfg["labels"]
+
+    def added_by(name):
+        if name not in labels:
+            return None
+        return next((e["actor"] for e in reversed(events) if e["label"] == name and e["added"]), None)
+
+    retriage, need_info = added_by(L["retriage"]), added_by(L["need_info"])
+    return {
+        # Re-triage is a committer's request. When the event is out of the timeline window the label is honoured:
+        # only people with triage rights can label at all.
+        "retriage_requested": L["retriage"] in labels and (retriage is None or bool(is_committer(repo, retriage))),
+        "need_info_by_bot": bool(need_info) and need_info.lower().removesuffix("[bot]") in bot_logins(cfg),
+    }
+
+
+def find_marker(comments: list[dict], bots: set[str]) -> dict | None:
+    """The state the bot left in its latest comment or review.
+
+    Only a comment by the bot itself counts, and in it the LAST marker: the genuine one is appended at the end,
+    so text that got into the body earlier cannot take its place. A malformed marker is ignored.
+    """
+    for c in sorted(comments, key=lambda c: c["created_at"] or "", reverse=True):
+        if c["author"].lower().removesuffix("[bot]") not in bots:
             continue
-        if committers_only and not (c["is_bot"] or c["association"] in WRITE_ASSOCIATIONS):
+        found = _MARKER_RE.findall(c["body"])
+        if not found:
             continue
         try:
-            return {**json.loads(m.group(1)), "at": c["created_at"]}
+            state = json.loads(found[-1])
         except ValueError:
             continue
+        requests = state.get("requests") if isinstance(state, dict) else None
+        if not isinstance(requests, list) or not all(isinstance(x, str) for x in requests):
+            continue
+        return {"requests": requests, "round": state["round"] if isinstance(state.get("round"), int) else 1,
+                "head": str(state.get("head", ""))[:40], "at": c["created_at"]}
     return None
 
 
 def _linked_issue(repo: str, number: int) -> dict | None:
+    """An issue of this repository with the open PRs that would close it. None when there is no such issue.
+    Raises GitHubError when it cannot be read."""
     owner, name = repo.split("/")
-    try:
-        i = gh.graphql(_ISSUE_QUERY, {"owner": owner, "name": name, "number": number})["repository"]["issue"]
-    except gh.GitHubError:
-        return None
+    i = gh.graphql(_ISSUE_QUERY, {"owner": owner, "name": name, "number": number})["repository"]["issue"]
     if not i:
         return None
+    # Only PRs that would close the issue count as work on it: a mention is not a claim.
     prs: dict[int, dict] = {}
     for n in i["timelineItems"]["nodes"]:
+        t = n.get("__typename")
         p = n.get("source") or n.get("subject") or {}
-        if p.get("number") and p.get("state") == "OPEN" and (p.get("repository") or {}).get("nameWithOwner") == repo:
+        if not p.get("number") or (p.get("repository") or {}).get("nameWithOwner") != repo:
+            continue
+        if t == "DisconnectedEvent":
+            prs.pop(p["number"], None)
+        elif p.get("state") == "OPEN" and (t == "ConnectedEvent" or n.get("willCloseTarget")):
             prs[p["number"]] = {"number": p["number"], "author": _login(p), "created_at": p["createdAt"], "is_draft": p["isDraft"]}
+    comments = [_comment(c) for c in i["comments"]["nodes"]]
+    _mark_committers(repo, comments)
     return {
         "number": i["number"], "url": i["url"], "title": i["title"], "body": i["body"] or "", "state": i["state"],
         "author": _login(i), "created_at": i["createdAt"], "labels": [x["name"] for x in i["labels"]["nodes"]],
         "assignees": [a["login"] for a in i["assignees"]["nodes"]],
         "willing_to_submit_pr": S.willing_to_submit_pr(i["body"]),
         "open_prs": sorted(prs.values(), key=lambda p: p["number"]),
-        "comments": [_comment(c) for c in i["comments"]["nodes"]],
+        "comments": comments,
     }
 
 
 def verify_fork_ci(claims: list[dict], head_sha: str) -> list[dict]:
-    """Does the fork PR or workflow run the author points at exist, is it for this head, and did it pass?"""
+    """Does the fork PR or workflow run the author points at exist, is it for this head, and did it pass?
+
+    `conclusion` is "success" only when at least one run succeeded and none failed; all-skipped is "none".
+    """
     out = []
     for c in claims[:4]:
         r = {"url": c["url"], "kind": c["kind"], "exists": False, "for_this_head": None, "conclusion": None}
@@ -233,11 +320,12 @@ def verify_fork_ci(claims: list[dict], head_sha: str) -> list[dict]:
             else:
                 pr = gh.rest("GET", f"repos/{c['repo']}/pulls/{c['id']}")
                 sha = pr["head"]["sha"]
-                runs = gh.rest("GET", f"repos/{c['repo']}/actions/runs?head_sha={sha}&per_page=30").get("workflow_runs", [])
+                runs = gh.rest("GET", f"repos/{c['repo']}/actions/runs?head_sha={sha}&per_page=50").get("workflow_runs", [])
                 concl = [x.get("conclusion") or x.get("status") for x in runs]
+                done = [x for x in concl if x != "skipped"]
                 r.update(exists=True, for_this_head=sha == head_sha, runs=len(runs),
-                         conclusion=("none" if not concl else "failure" if "failure" in concl
-                                     else "success" if all(x in ("success", "skipped") for x in concl) else "in_progress"))
+                         conclusion=("none" if not done else "failure" if any(x in ("failure", "timed_out", "cancelled") for x in done)
+                                     else "success" if all(x == "success" for x in done) else "in_progress"))
         except gh.GitHubError as e:
             r["error"] = "not found" if e.status == 404 else f"HTTP {e.status}"
         out.append(r)
@@ -257,53 +345,87 @@ def regression_prs(repo: str, numbers: list[int]) -> list[dict]:
     return out
 
 
+MAX_LINKED_ISSUES = 5
+
+
 def collect_pr(repo: str, number: int, cfg: dict) -> dict:
     owner, name = repo.split("/")
-    p = gh.graphql(_PR_QUERY, {"owner": owner, "name": name, "number": number})["repository"]["pullRequest"]
+    # The check rollup needs permissions a token may not have; without it the failing-CI rule is simply off.
+    data = gh.graphql(_PR_QUERY, {"owner": owner, "name": name, "number": number}, tolerate=("statusCheckRollup",))["repository"]
+    p = data["pullRequest"]
     if not p:
         raise gh.GitHubError(404, f"no pull request #{number} in {repo}")
-    files = [{"path": f["filename"], "status": f["status"], "additions": f["additions"], "deletions": f["deletions"],
-              "patch": f.get("patch") or ""}
-             for f in gh.rest_all(f"repos/{repo}/pulls/{number}/files", cfg["limits"]["files"])]
+    limit = cfg["limits"]["files"]
+    raw_files = gh.rest_all(f"repos/{repo}/pulls/{number}/files", limit)
+    files = [{"path": f["filename"], "previous_path": f.get("previous_filename"), "status": f["status"],
+              "additions": f["additions"], "deletions": f["deletions"], "patch": f.get("patch") or ""} for f in raw_files]
     comments = [_comment(c) for c in p["comments"]["nodes"]]
-    reviews = [{**_comment(r), "state": r["state"]} for r in p["reviews"]["nodes"]]
+    reviews = [{**_comment(r), "state": r["state"], "id": r.get("databaseId")} for r in p["reviews"]["nodes"]]
     threads = [{"is_resolved": t["isResolved"], "is_outdated": t["isOutdated"],
                 "comments": [_comment(c) for c in t["comments"]["nodes"]]} for t in p["reviewThreads"]["nodes"]]
+    _mark_committers(repo, comments + reviews)
     author = author_info(repo, p)
-    issue_numbers = sorted({n["number"] for n in p["closingIssuesReferences"]["nodes"]} | set(S.referenced_issues(p["body"], repo)))
+    incomplete = list(author["unread"])
+    if p["changedFiles"] > len(files):
+        incomplete.append(f"the changed files ({len(files)} of {p['changedFiles']} read)")
+    # Only issues of this repository: a closing reference to another repository's issue has a number that means
+    # something else here.
+    closing = p["closingIssuesReferences"]
+    issue_numbers = sorted({n["number"] for n in closing["nodes"] if n["repository"]["nameWithOwner"] == repo}
+                           | set(S.referenced_issues(p["body"], repo)))
+    if len(issue_numbers) > MAX_LINKED_ISSUES or closing["totalCount"] > len(closing["nodes"]):
+        incomplete.append(f"the linked issues (more than {MAX_LINKED_ISSUES})")
+    linked = []
+    for n in issue_numbers[:MAX_LINKED_ISSUES]:
+        try:
+            issue = _linked_issue(repo, n)
+        except gh.GitHubError:
+            incomplete.append(f"linked issue #{n}")
+            continue
+        if issue:
+            linked.append(issue)
     last = (p["commits"]["nodes"] or [{}])[-1].get("commit") or {}
     own_texts = [p["body"] or ""] + [c["body"] for c in comments + reviews if c["author"] == author["login"]]
-    linked = [i for i in (_linked_issue(repo, n) for n in issue_numbers[:3]) if i]
     blamed = S.regression_refs([p["title"], p["body"] or ""] + [i["title"] + "\n" + i["body"] for i in linked],
                                exclude={number, *issue_numbers})
+    bots = bot_logins(cfg)
+    labels, events = [x["name"] for x in p["labels"]["nodes"]], _label_events(p["timelineItems"]["nodes"])
     return {
-        "kind": "pr", "repo": repo, "number": p["number"], "url": p["url"], "title": p["title"], "body": p["body"] or "",
-        "state": p["state"], "is_draft": p["isDraft"], "created_at": p["createdAt"], "updated_at": p["updatedAt"],
-        "base": p["baseRefName"], "head_sha": p["headRefOid"], "head_repo": (p.get("headRepository") or {}).get("nameWithOwner"),
+        "kind": "pr", "repo": repo, "private": data["isPrivate"], "number": p["number"], "url": p["url"], "title": p["title"],
+        "body": p["body"] or "", "state": p["state"], "is_draft": p["isDraft"], "created_at": p["createdAt"],
+        "updated_at": p["updatedAt"], "base": p["baseRefName"], "head_sha": p["headRefOid"],
+        "head_repo": (p.get("headRepository") or {}).get("nameWithOwner"),
         "additions": p["additions"], "deletions": p["deletions"], "changed_files": p["changedFiles"],
-        "labels": [x["name"] for x in p["labels"]["nodes"]], "author": author, "files": files,
+        "labels": labels, "author": author, "files": files,
         "last_commit_at": last.get("committedDate"), "ci_state": (last.get("statusCheckRollup") or {}).get("state"),
         "comments": comments, "reviews": reviews, "review_threads": threads,
-        "label_events": _label_events(p["timelineItems"]["nodes"]),
+        "label_events": events, **_label_facts(repo, labels, events, cfg),
         "linked_issues": linked, "regression_prs": regression_prs(repo, blamed),
         "fork_ci": verify_fork_ci(S.fork_ci_claims(own_texts, author["login"]), p["headRefOid"]),
-        "mentions_personal_ci": S.mentions_personal_ci(own_texts),
-        "previous": find_marker(comments),
+        "previous": find_marker(comments + reviews, bots),
+        # The bot's own blocking reviews that are still in force: dismissed once their reason is gone.
+        "bot_blocking_reviews": [r["id"] for r in reviews if r["state"] == "CHANGES_REQUESTED" and r["id"]
+                                 and r["author"].lower().removesuffix("[bot]") in bots and _MARKER_RE.search(r["body"])],
+        "incomplete": incomplete,
     }
 
 
 def collect_issue(repo: str, number: int, cfg: dict) -> dict:
     owner, name = repo.split("/")
-    i = gh.graphql(_ISSUE_QUERY, {"owner": owner, "name": name, "number": number})["repository"]["issue"]
+    data = gh.graphql(_ISSUE_QUERY, {"owner": owner, "name": name, "number": number})["repository"]
+    i = data["issue"]
     if not i:
         raise gh.GitHubError(404, f"no issue #{number} in {repo}")
     comments = [_comment(c) for c in i["comments"]["nodes"]]
+    author = author_info(repo, i)
+    labels, events = [x["name"] for x in i["labels"]["nodes"]], _label_events(i["timelineItems"]["nodes"])
     return {
-        "kind": "issue", "repo": repo, "number": i["number"], "url": i["url"], "title": i["title"], "body": i["body"] or "",
-        "state": i["state"], "created_at": i["createdAt"], "updated_at": i["updatedAt"],
-        "labels": [x["name"] for x in i["labels"]["nodes"]], "author": author_info(repo, i),
+        "kind": "issue", "repo": repo, "private": data["isPrivate"], "number": i["number"], "url": i["url"], "title": i["title"],
+        "body": i["body"] or "", "state": i["state"], "created_at": i["createdAt"], "updated_at": i["updatedAt"],
+        "labels": labels, "author": author,
         "assignees": [a["login"] for a in i["assignees"]["nodes"]], "comments": comments,
-        "label_events": _label_events(i["timelineItems"]["nodes"]), "previous": find_marker(comments),
+        "label_events": events, **_label_facts(repo, labels, events, cfg), "previous": find_marker(comments, bot_logins(cfg)),
+        "incomplete": list(author["unread"]),
     }
 
 
@@ -330,18 +452,21 @@ def _author_acted_since(node: dict, since: str) -> bool:
     return False
 
 
-def candidates(repo: str, kind: str, limit: int, cfg: dict, order: str = "updated-desc") -> list[dict]:
-    """Open items to triage now, in this order: re-triage requested by a committer, the author responded to a
-    request, never triaged. Three searches in all, whatever the number of open items. Returns more than `limit`
-    entries, since the caller skips committers' items without counting them."""
+def candidates(repo: str, kind: str, cfg: dict, order: str = "updated-desc") -> list[dict]:
+    """Open items to look at now, in this order: re-triage requested by a committer, the author responded to a
+    request, never triaged. Three searches in all, whatever the number of open items; the caller applies the limits.
+
+    A committer's pull request that is already ranked carries a priority label and no state label; the third
+    search leaves those out so that they cannot fill its page.
+    """
     L = cfg["labels"]
     typ = "is:pr draft:false" if kind == "pr" else "is:issue"
     base = f"repo:{repo} {typ} is:open"
-    states = " ".join(f'-label:"{L[k]}"' for k in ("passed", "waiting", "maintainer"))
+    done = " ".join(f'-label:"{L[k]}"' for k in ("passed", "waiting", "maintainer", "priority_high", "priority_medium", "priority_low"))
     searches = [
-        ("retriage", f'{base} label:"{L["retriage"]}" sort:updated-desc', 30),
-        ("responded", f'{base} label:"{L["waiting"]}" sort:updated-desc', 50),
-        ("new", f"{base} {states} sort:{order}", 100),
+        ("retriage", f'{base} label:"{L["retriage"]}" sort:updated-desc', 50),
+        ("responded", f'{base} label:"{L["waiting"]}" sort:updated-desc', 100),
+        ("new", f"{base} {done} sort:{order}", 100),
     ]
     out, seen = [], set()
     for reason, q, n in searches:
@@ -351,7 +476,8 @@ def candidates(repo: str, kind: str, limit: int, cfg: dict, order: str = "update
             if reason == "responded":
                 labeled = [x["createdAt"] for x in node["timelineItems"]["nodes"]
                            if x.get("__typename") == "LabeledEvent" and x["label"]["name"] == L["waiting"]]
-                if not labeled or not _author_acted_since(node, max(labeled)):
+                # The label event fell out of the timeline window: a lot happened since, so look again.
+                if labeled and not _author_acted_since(node, max(labeled)):
                     continue
             if reason == "new" and S.days_since(node["createdAt"]) * 1440 < cfg["thresholds"]["min_age_minutes"]:
                 continue

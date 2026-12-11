@@ -90,8 +90,14 @@ def rest_all(path: str, limit: int = 300) -> list:
     return out[:limit]
 
 
-def graphql(query: str, variables: dict | None = None) -> dict:
+def graphql(query: str, variables: dict | None = None, tolerate: tuple[str, ...] = ()) -> dict:
+    """Run a query. Any error fails the call, so that a partial answer is never mistaken for a complete one.
+
+    `tolerate` names fields whose errors are accepted (the field is then null in the result), for data that a
+    token may lack permission for and that the caller treats as optional.
+    """
     res = json.loads(_request("POST", f"{API}/graphql", {"query": query, "variables": variables or {}}))
-    if res.get("errors") and not res.get("data"):
-        raise GitHubError(200, json.dumps(res["errors"])[:400])
+    errors = [e for e in res.get("errors") or [] if not (e.get("path") and e["path"][-1] in tolerate)]
+    if errors or not res.get("data"):
+        raise GitHubError(200, json.dumps(errors or res)[:400])
     return res["data"]

@@ -88,16 +88,20 @@ def compute_signals(item: dict, cfg: dict) -> dict:
     sig = {"account": S.account_signals(item["author"], t), "security_wording": S.security_wording("\n".join(texts))}
     if item["kind"] == "pr":
         paths = [f["path"] for f in item["files"]]
+        # A rename away from a protected path is a change to it as well.
+        touched = paths + [f["previous_path"] for f in item["files"] if f.get("previous_path")]
         sig.update(
             title_problem=S.title_problem(item["title"]),
             template=S.pr_template_check(item["body"]),
-            restricted=S.restricted_files(paths),
+            restricted=S.restricted_files(touched),
             scan_hits=S.scan_files(item["files"]),
             ownership=S.issue_ownership(item, t),
             unanswered=S.unanswered(item, t),
             large=item["additions"] + item["deletions"] >= t["large_change_lines"] or item["changed_files"] >= t["large_change_files"],
             has_tests=any("/src/test/" in p or p.startswith("tests/") for p in paths),
-            fork_ci_ok=any(c["exists"] and c.get("conclusion") == "success" for c in item["fork_ci"]),
+            # Evidence only when it is for the commit under review.
+            fork_ci_ok=any(c["exists"] and c.get("conclusion") == "success" and c.get("for_this_head") for c in item["fork_ci"]),
+            fork_ci_stale=bool(item["fork_ci"]) and all(c["exists"] and c.get("for_this_head") is False for c in item["fork_ci"]),
             fork_ci_missing=[c for c in item["fork_ci"] if not c["exists"] and c.get("error") == "not found"],
         )
     else:
@@ -111,10 +115,13 @@ def skip_reason(item: dict) -> str | None:
         return "not open"
     if a["is_bot"]:
         return "bot author"
-    if a["is_committer"] and item["kind"] == "issue":
-        return "author is a committer"
     if item["kind"] == "pr" and item.get("is_draft"):
         return "draft"
+    # Nothing is decided on partial data: a failed lookup must not turn into a label or a comment.
+    if item.get("incomplete"):
+        return "could not be read completely: " + "; ".join(item["incomplete"])
+    if a["is_committer"] and item["kind"] == "issue":
+        return "author is a committer"
     return None
 
 
@@ -158,7 +165,7 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
             "skip": skip_reason(item), "state": None, "flags": [], "value": [], "priority": None, "requests": [],
             "proposals": [], "notes": [], "labels_add": [], "labels_remove": [], "comment": None, "review": None,
             "close": False, "llm": verdict is not None, "verdict": v, "head_sha": item.get("head_sha"),
-            "rank_only": False}
+            "updated_at": item.get("updated_at"), "rank_only": False, "dismiss_reviews": [], "refresh_waiting": False}
     if plan["skip"]:
         return plan
     if rank_only(item):
@@ -168,29 +175,30 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
             plan["notes"].append(note)
         plan.update(rank_only=True, llm=False, priority=_priority(score), score=score)
         want = {L[f"priority_{plan['priority']}"]}
-        mine = {L["priority_high"], L["priority_medium"], L["priority_low"], L["retriage"]}
+        # Everything else of ours goes, including what an earlier run added while the permission was unreadable.
+        mine = {L[k] for k in L if k != "need_info"}
         have = set(item["labels"])
         plan["labels_add"] = sorted(want - have)
         plan["labels_remove"] = sorted((have & mine) - want)
+        plan["dismiss_reviews"] = list(item.get("bot_blocking_reviews") or [])
         return plan
     author = item["author"]["login"]
     prev = item.get("previous") or {}
     prev_codes = set(prev.get("requests", []))
-    retriage = L["retriage"] in item["labels"]
+    retriage = bool(item.get("retriage_requested", L["retriage"] in item["labels"]))
+    judged = verdict is not None and sure
     account = sig["account"]
     requests, flags, proposals, notes = plan["requests"], plan["flags"], plan["proposals"], plan["notes"]
     silent = False  # nothing is said in public
     score = 0
 
-    if item["author"]["is_committer"] is None:
-        notes.append("the author's permission could not be read; close and request-changes rules are not applied")
     can_block = item["author"]["is_committer"] is False
 
     # 1. Security: no public statement of any kind. A maintainer routes it (SECURITY.md).
     if sig["security_wording"] or v["security_sensitive"]:
         silent = True
-        proposals.append({"action": "maintainer", "reason": "reads like a security report or a security fix: handle per SECURITY.md, "
-                          "do not discuss in public"})
+        proposals.append({"action": "maintainer", "private": True,
+                          "reason": "reads like a security report or a security fix: handle per SECURITY.md, do not discuss in public"})
 
     if kind == "pr":
         r = sig["restricted"]
@@ -198,14 +206,14 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
         if (r["ci"] or r["asf"]) and can_block:
             flags.append("restricted")
             requests.append({"code": "restricted-files", "files": r["ci"] + r["asf"]})
-            proposals.append({"action": "request_changes", "reason": f"changes {', '.join(r['ci'] + r['asf'])}"})
+            proposals.append({"action": "request_changes", "reason": "changes " + ", ".join(T.code(p) for p in r["ci"] + r["asf"])})
         if sig["scan_hits"]:
             if "restricted" not in flags:
                 flags.append("restricted")
-            hits = "; ".join(f"{h['rule']} in {h['path']}" for h in sig["scan_hits"][:5])
+            hits = "; ".join(f"{h['rule']} in {T.code(h['path'])}" for h in sig["scan_hits"][:5])
             proposals.append({"action": "maintainer", "reason": f"high-risk shapes in the diff, look before approving CI: {hits}"})
         elif r["build"]:
-            notes.append("changes build or script files: " + ", ".join(b["path"] for b in r["build"][:6]))
+            notes.append("changes build or script files: " + ", ".join(T.code(b["path"]) for b in r["build"][:6]))
 
         # 3. Issue ownership and overlapping work (CONTRIBUTING.md, AI coding agents, checks 2 and 3).
         for o in sig["ownership"]:
@@ -214,14 +222,25 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
                     notes.append(f"issue #{o['issue']} is the author's own; other open PRs for it: "
                                  + ", ".join(f"#{n}" for n in o["competing"]))
             elif o["kind"] in ("author-has-pr", "author-willing") and can_block:
-                if v["coordinated_with_issue_author"] and sure:
+                owner = f"issue #{o['issue']} belongs to @{o['issue_author']} " \
+                    + (f"(open PR #{o['other_pr']})" if o.get("other_pr") else "(willing to submit a PR)")
+                # The objection is lifted only by the judge's reading AND a comment from the issue's author or a
+                # committer that could carry the agreement. One issue's agreement does not cover another issue.
+                if judged and v["coordinated_with_issue_author"] and o["owner_engaged"]:
                     notes.append(f"issue #{o['issue']} has an owner, but the discussion shows this PR was agreed")
+                    continue
+                # Nobody read the discussion, or the reading is unsure or unsupported: a maintainer decides, and
+                # nothing is said in public or closed.
+                if not judged or v["coordinated_with_issue_author"]:
+                    why = "the discussion was not read for an agreement" if verdict is None else \
+                        "the judge is unsure whether this PR was agreed" if not sure else \
+                        "the judge saw an agreement, but there is no comment from the issue's author or a committer to support it"
+                    proposals.append({"action": "maintainer", "reason": f"{owner}; {why}"})
                     continue
                 flags.append("duplicate")
                 code = "duplicate-author-has-pr" if o["kind"] == "author-has-pr" else "duplicate-author-willing"
                 requests.append({"code": code, "issue": o["issue"], "issue_author": o["issue_author"], "other_pr": o.get("other_pr")})
-                proposals.append({"action": "close", "reason": f"issue #{o['issue']} belongs to @{o['issue_author']} "
-                                  + (f"(open PR #{o['other_pr']})" if o.get("other_pr") else "(willing to submit a PR)")})
+                proposals.append({"action": "close", "reason": owner})
             elif o["kind"] == "earlier-pr" and not account["trusted"]:
                 flags.append("duplicate")
                 requests.append({"code": "duplicate-earlier-pr", "issue": o["issue"], "other_pr": o["other_pr"]})
@@ -234,7 +253,7 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
         soft = []
         if v["low_effort"] == "strong" and sure:
             soft.append("the description and the replies do not show that a person reviewed the change")
-        if v["ignores_review_questions"] and sig["unanswered"]["count"]:
+        if v["ignores_review_questions"] and sure and sig["unanswered"]["count"]:
             soft.append("review questions are unanswered while the code keeps changing")
         if (reasons or soft) and not account["trusted"]:
             answered = v["confirmed_oversight"] and sure and "accountability" in prev_codes
@@ -243,7 +262,7 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
             else:
                 flags.append("accountability")
                 requests.append({"code": "accountability", "reasons": reasons + soft})
-            score -= 2
+                score -= 2
         elif soft:
             notes.append("soft accountability signals on a trusted author: " + "; ".join(soft))
 
@@ -257,15 +276,17 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
             requests.append({"code": "title", "problem": sig["title_problem"]})
 
         # 6. Review feedback and testing.
-        if sig["unanswered"]["count"] and (sig["unanswered"]["ignored_while_pushing"] or v["ignores_review_questions"]):
+        if sig["unanswered"]["count"] and (sig["unanswered"]["ignored_while_pushing"] or (v["ignores_review_questions"] and sure)):
             requests.append({"code": "unanswered", "count": sig["unanswered"]["count"]})
         if not sig["fork_ci_ok"] and not account["trusted"]:
             why = None
             if v["untested"] and sure:
                 why = "It looks like the change has not been built and tested yet."
-            elif sig["large"] or (v["complex_change"] and sure):
+            elif (sig["large"] or (v["complex_change"] and sure)) and not sig["fork_ci_stale"]:
                 why = "This is a large or complex change."
-            elif item.get("ci_state") == "FAILURE" and not item["mentions_personal_ci"]:
+            elif sig["fork_ci_stale"] and (sig["large"] or item.get("ci_state") == "FAILURE"):
+                why = "The linked Personal CI run is for an earlier commit of this PR."
+            elif item.get("ci_state") == "FAILURE" and not item["fork_ci"]:
                 why = "CI fails on the current head."
             if why:
                 requests.append({"code": "personal-ci", "why": why})
@@ -285,7 +306,7 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
         elif tpl["kind"] in ("bug", "enhancement") and tpl["missing"]:
             requests.append({"code": "need-info", "missing": [f"**{m}**" for m in tpl["missing"]]})
         elif tpl["kind"] == "bug":
-            if not tpl["has_version"] or "version" in v["needs_info"]:
+            if not tpl["has_version"] or ("version" in v["needs_info"] and sure):
                 requests.append({"code": "version"})
             extra = [x for x in v["needs_info"] if x != "version"]
             if extra and sure:
@@ -331,17 +352,25 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
 
     codes = sorted({r["code"] for r in requests})
     new_codes = set(codes) - prev_codes
+    still_blocked = bool(item.get("bot_blocking_reviews")) and "restricted-files" in codes
     if requests and not silent and (new_codes or retriage or not prev):
-        body_state = {"head": item.get("head_sha", "")[:12], "requests": codes, "round": int(prev.get("round", 0)) + 1}
+        body_state = {"head": (item.get("head_sha") or "")[:12], "requests": codes, "round": prev.get("round", 0) + 1}
         text = T.compose(author, kind, requests, body_state, retriage=retriage and bool(prev), closing=closing,
                          awaiting_maintainer=bool(open_proposals) and not closing)
-        if blocking:
+        # One blocking review is enough: while the bot's earlier one stands, news goes into a comment.
+        if blocking and not still_blocked:
             plan["review"] = {"event": "REQUEST_CHANGES", "body": text}
         else:
             plan["comment"] = text
     elif requests and not silent:
         notes.append("the open requests were already posted; no new comment")
+        # The author responded and the same points are still open. Re-adding the label moves its date, so that the
+        # item is looked at again only after the author's next response, not on every run.
+        plan["refresh_waiting"] = plan["state"] == "waiting" and L["waiting"] in item["labels"]
     plan["close"] = closing
+    # The bot's own blocking review goes once its reason is gone; it must not outlive the fix.
+    if not still_blocked:
+        plan["dismiss_reviews"] = list(item.get("bot_blocking_reviews") or [])
 
     # Labels: one state, the flags, the value. Everything else of ours is removed.
     want = {L[plan["state"]]} | {L[f] for f in flags} | {L[x] for x in plan["value"]}
@@ -349,7 +378,8 @@ def decide(item: dict, cfg: dict, verdict: dict | None = None, sig: dict | None 
         want.add(L[f"priority_{plan['priority']}"])
     if kind == "issue" and any(r["code"] in ("need-info", "version") for r in requests):
         want.add(L["need_info"])
-    ours = {L[k] for k in L if k != "need_info"}
+    # need-info is the project's own label: it is taken off only when this tool put it on.
+    ours = {L[k] for k in L if k != "need_info" or item.get("need_info_by_bot")}
     have = set(item["labels"])
     plan["labels_add"] = sorted(want - have)
     plan["labels_remove"] = sorted((have & ours) - want)

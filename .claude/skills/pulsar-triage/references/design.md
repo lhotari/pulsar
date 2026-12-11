@@ -74,26 +74,32 @@ The worst a successful injection can do is flip soft fields of its own item, whi
 
 ## Rules
 
-Skipped without a label: bots, drafts, closed items, committers' issues, and items younger than an hour. When
-the permission cannot be read, the close and request-changes rules are off.
+Skipped without a label: bots, drafts, closed items, committers' issues, and items younger than an hour (an item
+named with `--pr` or `--issue` is triaged whatever its age).
+
+Nothing is decided on partial data. An item is skipped, and listed under "Not triaged: incomplete data" in the
+summary, when the author's permission, their history or `bypass_users` cannot be read, when a linked issue cannot
+be read, when the PR links more than 5 issues, or when it changes more files than were read (300). A GraphQL
+response with errors fails the read instead of being used in part.
 
 A committer's pull request (write permission on the repository) is **ranked only**: it gets a
 `triage/priority-*` label from the hard signals and nothing else. None of the rules below apply to it, the judge
 is not run on it, and no comment is posted. Once it has a priority label it is left alone; `triage/retriage`
-ranks it again.
+ranks it again. Labels and a blocking review left by a run that took the committer for a contributor are
+removed.
 
 | # | Rule (source) | Hard signal | Model adds | Outcome |
 |---|---|---|---|---|
 | 1 | Security is not discussed in public (`SECURITY.md`) | CVE / vulnerability wording | `security_sensitive` | `needs-maintainer`, no comment, no other label |
 | 2 | Only committers change CI and `.asf.yaml` | files under `.github/workflows`, `.github/actions`, `.asf.yaml` | | `restricted-files`, request to open an issue instead; **request changes** (proposal until enforced) |
 | 2b | Malicious build or script changes | tripwires in added lines (download piped to a shell, secret exfiltration, `pull_request_target`, hidden unicode, process execution in build files, binaries) | | `restricted-files`, `needs-maintainer`; details only in the run summary |
-| 3 | Issue ownership (`CONTRIBUTING.md`, AI coding agents, checks 2 and 3) | the linked issue's reporter ticked "I'm willing to submit a PR!" and has an open PR, or has none yet and the issue is younger than 30 days | `coordinated_with_issue_author` lifts it | `duplicate-work`, comment; **close** (proposal until enforced) |
-| 3b | Overlapping work | an earlier open PR by someone else for the same issue | | `duplicate-work`, asked to coordinate or explain the difference |
+| 3 | Issue ownership (`CONTRIBUTING.md`, AI coding agents, checks 2 and 3) | the linked issue (of this repository) has a reporter who ticked "I'm willing to submit a PR!" and has an open PR that closes it, or has none yet and the issue is younger than 30 days. Not when the issue is assigned to the PR author | `coordinated_with_issue_author` lifts it, per issue, and only together with a comment by the reporter or a committer that could carry the agreement | `duplicate-work`, comment; **close** (proposal until enforced). Without a confident verdict (no judge, a failed run, low confidence) or with an unsupported one: `needs-maintainer` only, no comment, never closed |
+| 3b | Overlapping work | an earlier open PR by someone else that closes the same issue (a mention is not a claim) | | `duplicate-work`, asked to coordinate or explain the difference |
 | 3c | The reporter's own PR | PR author = issue author | | valid; other open PRs for the issue are listed in the summary; raises the rank |
-| 4 | A human is accountable (`AGENTS.md`; dev@ thread on the open-PR limit) | no public activity on the profile, or contributions to 30+ public repositories in 12 months; a Personal CI link that does not exist. Not applied to `bypass_users` or authors with 5+ merged PRs here | `low_effort: strong`, `ignores_review_questions` | `accountability`, the policy quoted verbatim, asked to confirm oversight in their own words. Cleared on re-triage by `confirmed_oversight` |
+| 4 | A human is accountable (`AGENTS.md`; dev@ thread on the open-PR limit) | almost no public activity on the profile (fewer than 5 public contributions in 12 months), or contributions to 30+ public repositories in 12 months; a Personal CI link that does not exist. Not applied to `bypass_users` or authors with 5+ merged PRs here | `low_effort: strong`, `ignores_review_questions` (ignored at low confidence) | `accountability`, the policy quoted verbatim, asked to confirm oversight in their own words. Cleared on re-triage by `confirmed_oversight` |
 | 5 | PR template and title | Motivation / Modifications missing or empty; semantic title | | request |
 | 6 | Answer review feedback | open threads where a reviewer spoke last 3+ days ago | `ignores_review_questions` | request |
-| 7 | Test before review (Personal CI) | 400+ changed lines or 15+ files, or CI failing, with no verified green fork run | `untested`, `complex_change` | request to use Personal CI |
+| 7 | Test before review (Personal CI) | 400+ changed lines or 15+ files, or CI failing, with no verified fork run: one that exists, is for the current head, and has a success and no failure (all-skipped does not count) | `untested`, `complex_change` | request to use Personal CI |
 | 8 | Issue forms | required sections missing or `_No response_`; no version | `needs_info`, `is_support_question` | `need-info` (existing label), request |
 
 Value, for ranking only: `triage/from-user` when the judge finds strong evidence of real usage (or some, on the
@@ -121,18 +127,32 @@ a person confirms".
 
 Selection costs three searches per kind and run, however many items are open:
 
-1. `label:triage/retriage`: a committer asked.
+1. `label:triage/retriage`: a committer asked. The label counts only when a committer added it; otherwise it
+   is taken off.
 2. `label:triage/waiting-for-author` where the author commented, reviewed, pushed or edited the description
-   after the label was added (read from the timeline in the same query).
-3. Open, non-draft, without a state label: never triaged. Committers' pull requests in this set that already
-   have a priority label are passed over. Ranking committers' PRs has its own `--limit`, so it does not use up
-   the triage budget.
+   after the label was added (read from the timeline in the same query). When the same requests are still
+   open, no comment is repeated and the label is removed and added again: its date moves, so the item comes
+   back after the author's next response and not on every run.
+3. Open, non-draft, without a state label or a priority label: never triaged, and not a committer's PR that
+   is already ranked.
+
+`--limit` counts pull requests and issues separately, and ranking committers' PRs has its own count, so none
+of them uses up another's budget.
 
 A committer can also just remove the state label; the item is then untriaged again.
 
 The bot leaves a hidden marker in its comment (`<!-- pulsar-triage:v1 {"requests":[…],"round":n} -->`). On
 the next round it posts again only when there is a request the author has not been told about, or when a
-committer asked for the round. A marker in a non-committer's comment is ignored.
+committer asked for the round. The marker is read only from comments and reviews by the bot's own account
+(`bot_logins` in the configuration, plus the account that runs the script), the last marker in the comment wins,
+and a malformed one is ignored. File paths go into comments as code spans they cannot break out of, and free
+text from a title is not echoed.
+
+Before anything is written the item is read again: the plan is dropped when the item was closed, converted to
+draft, got a new head, or changed in any other way (`updated_at`) since it was collected. Writes go in the order
+comment, close, labels, so a failure half-way leaves the item without its new state label and the next run
+picks it up; a failed write makes the run exit non-zero. A "request changes" review is tied to the head it was
+made for, is not repeated while it stands, and is dismissed by the tool once the restricted changes are gone.
 
 ## Staged rollout
 
@@ -145,21 +165,28 @@ variable `TRIAGE_APPLY` is `true`. Suggested order: dry runs and reading summari
 ## Workflow
 
 `.github/workflows/triage.yaml`: every 6 hours and on manual dispatch (single PR or issue, limit, dry run by
-default). It checks out only the skill directory from the default branch, with `contents: read`,
-`issues: write`, `pull-requests: write`. It is not triggered by pull request events and never uses
-`pull_request_target`.
+default). It checks out only the skill directory from the default branch. It is not triggered by pull request
+events and never uses `pull_request_target`. There are two jobs with the same steps: `dry-run` has a read-only
+token, and `apply` (`issues: write`, `pull-requests: write`) runs only when applying. An input that is not a
+number fails the run instead of being dropped, so a mistyped PR number cannot turn into a run over the whole
+queue. Without the judge the run uses `python3` and installs nothing; with it, `uv` installs the pinned
+`claude-agent-sdk` (its transitive dependencies are not pinned).
+
+In a GitHub Actions run the log and the job summary are public: the reason of a security proposal and the judge's
+free-text note are left out there, and shown only in local runs.
 
 The judge talks to the ASF LLM gateway (`https://llm.apache.org`, model `gemma4-26b`) with the key in the
 `LLMAO_KEY` secret; without the secret the run uses the hard signals only. Open points with the gateway:
 
 - Its terms say keys are personal and CI use is not documented. A script key for the project has to be
   requested from the gateway maintainers before the secret is set.
-- Every prompt is logged there for about 90 days. The judge sends only public GitHub content.
+- Every prompt is logged there for about 90 days. The judge sends only public GitHub content: with `LLMAO_KEY`
+  set it refuses to run on a private repository (`--repo`).
 - The gateway serves small open-weight models. Two settings beyond the gateway's Claude Code page are needed
   for the tool loop to work with `gemma4-26b`: extended thinking is disabled (otherwise the model thinks for
   minutes before its first tool call) and tool search is off (`ENABLE_TOOL_SEARCH=false`, so the tools are in the
   prompt). If the judge fails or times out, the run degrades to hard signals for that item and says so in the
-  summary.
+  summary; a verdict submitted before the failure is discarded.
 
 ## Template changes proposed with this work
 

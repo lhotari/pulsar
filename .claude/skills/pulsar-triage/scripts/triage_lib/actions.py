@@ -17,7 +17,8 @@
 """Applies a plan to GitHub. The only module that writes.
 
 The set of actions is closed: add/remove the skill's own labels, post one templated comment, submit one
-"request changes" review, close. Each is gated by config (`enforce`) and nothing is written without --apply.
+"request changes" review, dismiss the tool's own earlier review, close. Each is gated by config (`enforce`) and
+nothing is written without --apply.
 """
 
 from __future__ import annotations
@@ -32,54 +33,86 @@ def describe(plan: dict) -> list[str]:
     out = []
     if plan["skip"]:
         return out
-    if plan["labels_add"]:
-        out.append("add labels: " + ", ".join(plan["labels_add"]))
-    if plan["labels_remove"]:
-        out.append("remove labels: " + ", ".join(plan["labels_remove"]))
     if plan["review"]:
         out.append("submit a REQUEST_CHANGES review")
     if plan["comment"]:
         out.append("post a comment")
     if plan["close"]:
         out.append("close")
+    if plan["labels_remove"]:
+        out.append("remove labels: " + ", ".join(plan["labels_remove"]))
+    if plan["labels_add"]:
+        out.append("add labels: " + ", ".join(plan["labels_add"]))
+    if plan["dismiss_reviews"]:
+        out.append("dismiss the tool's earlier blocking review")
     return out
 
 
+def stale(repo: str, plan: dict) -> str | None:
+    """Why the plan no longer fits the item, or None. Read-only.
+
+    The plan was made from one reading of the item. Anything that happened since (a push, an edited description,
+    a new comment that may be the agreement the plan missed, a label, a conversion to draft) drops the plan: the
+    item is still untriaged or still selected, so the next run decides again from the new state.
+    """
+    n = plan["number"]
+    current = gh.rest("GET", f"repos/{repo}/{'pulls' if plan['kind'] == 'pr' else 'issues'}/{n}")
+    if current["state"] != "open":
+        return "no longer open"
+    if plan["kind"] == "pr":
+        if current["head"]["sha"] != plan["head_sha"]:
+            return "the head moved since the plan was made"
+        if current.get("draft"):
+            return "converted to draft since the plan was made"
+    if plan.get("updated_at") and current["updated_at"] != plan["updated_at"]:
+        return "changed since the plan was made"
+    return None
+
+
 def apply(repo: str, plan: dict, cfg: dict) -> list[str]:
-    """Carry out the plan. Returns what was done. The item is re-read first: a plan for a head that moved, or for
-    an item that was closed meanwhile, is dropped rather than applied to something it was not made for."""
+    """Carry out the plan. Returns what was done; raises when a write fails.
+
+    The order keeps a failure half-way from leaving a wrong public state: the comment first (its marker stops a
+    repeat), then the close, and the labels last. A run that fails before the labels leaves the item without its
+    new state label, so the next run picks it up again.
+    """
     if plan["skip"]:
         return []
+    why = stale(repo, plan)
+    if why:
+        return [f"skipped: {why}"]
     n, enforce, done = plan["number"], cfg["enforce"], []
-    current = gh.rest("GET", f"repos/{repo}/issues/{n}")
-    if current["state"] != "open":
-        return ["skipped: no longer open"]
-    if plan["kind"] == "pr" and plan.get("head_sha"):
-        if gh.rest("GET", f"repos/{repo}/pulls/{n}")["head"]["sha"] != plan["head_sha"]:
-            return ["skipped: the head moved since the plan was made"]
     allowed = set(cfg["labels"].values())
     if enforce["comment"] and plan["review"] and enforce["request_changes"]:
-        gh.rest("POST", f"repos/{repo}/pulls/{n}/reviews", {"event": "REQUEST_CHANGES", "body": plan["review"]["body"]})
+        gh.rest("POST", f"repos/{repo}/pulls/{n}/reviews",
+                {"event": "REQUEST_CHANGES", "body": plan["review"]["body"], "commit_id": plan["head_sha"]})
         done.append("requested changes")
     elif enforce["comment"] and (plan["comment"] or plan["review"]):
         gh.rest("POST", f"repos/{repo}/issues/{n}/comments", {"body": plan["comment"] or plan["review"]["body"]})
         done.append("commented")
-    if enforce["label"]:
-        add = [x for x in plan["labels_add"] if x in allowed]
-        if add:
-            gh.rest("POST", f"repos/{repo}/issues/{n}/labels", {"labels": add})
-            done.append("added " + ", ".join(add))
-        for name in plan["labels_remove"]:
-            if name in allowed:
-                try:
-                    gh.rest("DELETE", f"repos/{repo}/issues/{n}/labels/{quote(name, safe='')}")
-                    done.append(f"removed {name}")
-                except gh.GitHubError as e:
-                    if e.status != 404:
-                        raise
     if plan["close"] and enforce["close"]:
         gh.rest("PATCH", f"repos/{repo}/issues/{n}", {"state": "closed", "state_reason": "not_planned"})
         done.append("closed")
+    if enforce["label"]:
+        remove = [x for x in plan["labels_remove"] if x in allowed]
+        add = [x for x in plan["labels_add"] if x in allowed]
+        waiting = cfg["labels"]["waiting"]
+        if plan["refresh_waiting"]:
+            remove, add = remove + [waiting], add + [waiting]
+        for name in remove:
+            try:
+                gh.rest("DELETE", f"repos/{repo}/issues/{n}/labels/{quote(name, safe='')}")
+                done.append(f"removed {name}")
+            except gh.GitHubError as e:
+                if e.status != 404:
+                    raise
+        if add:
+            gh.rest("POST", f"repos/{repo}/issues/{n}/labels", {"labels": add})
+            done.append("added " + ", ".join(add))
+    for review_id in plan["dismiss_reviews"]:
+        gh.rest("PUT", f"repos/{repo}/pulls/{n}/reviews/{review_id}/dismissals",
+                {"message": "The reason for this automated review no longer applies.", "event": "DISMISS"})
+        done.append("dismissed the tool's earlier blocking review")
     return done
 
 

@@ -24,6 +24,7 @@ putting words into the project's mouth.
 from __future__ import annotations
 
 import json
+import re
 
 from .collect import MARKER
 
@@ -48,8 +49,14 @@ FOOTER = ("_This comment was written by an automated triage tool and may contain
           "If you think the tool got it wrong, say so in a comment and a maintainer will check._")
 
 
+def code(text) -> str:
+    """Contributor-controlled text (a file path) as an inline code span that it cannot get out of: nothing in it
+    can end the span, start a mention, a link or an HTML comment, or break the line."""
+    return "`" + (re.sub(r"[`<>\x00-\x1f\x7f]", "", str(text))[:200] or " ") + "`"
+
+
 def _files(paths: list[str]) -> str:
-    shown = ", ".join(f"`{p}`" for p in paths[:6])
+    shown = ", ".join(code(p) for p in paths[:6])
     return shown + (f" and {len(paths) - 6} more" if len(paths) > 6 else "")
 
 

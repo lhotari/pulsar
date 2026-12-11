@@ -63,7 +63,7 @@ def title_problem(title: str) -> str | None:
     if type_ not in TITLE_TYPES:
         return f"`[{type_}]` is not one of the types ({', '.join(f'`{t}`' for t in TITLE_TYPES)})"
     if scope is not None and any(s.strip() not in TITLE_SCOPES for s in scope.split(",")):
-        return f"`[{scope}]` is not one of the components"
+        return "the second bracket is not one of the components"  # the scope is not echoed: it is free text
     if not subject.strip():
         return "the summary after the prefix is empty"
     return None
@@ -136,19 +136,17 @@ def referenced_issues(body, repo: str = "apache/pulsar") -> list[int]:
     return sorted({int(m.group(1)) for m in pat.finditer(strip_comments(body))})
 
 
-_REGRESSION = re.compile(
-    r"\b(?:regression|regressed|caused by|introduced (?:by|in|with)|broken? (?:by|in)|since)\b[^.\n]{0,80}?"
-    r"(?:#|/pull/)(\d+)", re.I)
-
-
-def regression_refs(texts: list[str], exclude: set[int] | None = None) -> list[int]:
+def regression_refs(texts: list[str], exclude: set[int] | None = None, repo: str = "apache/pulsar") -> list[int]:
     """Numbers the text blames for a regression ("regression from #N", "caused by #N", "since #N", ...).
 
-    Only candidates: collect.py keeps those that are merged pull requests.
+    Only candidates: collect.py keeps those that are merged pull requests. "Regression tests for #N" is not blame.
     """
+    pat = re.compile(
+        r"\b(?:regression(?!\s+tests?\b)|regressed|caused by|introduced (?:by|in|with)|broken? (?:by|in)|since)\b[^.\n]{0,80}?"
+        rf"(?:#|https://github\.com/{re.escape(repo)}/pull/)(\d+)", re.I)
     found: list[int] = []
     for t in texts:
-        for m in _REGRESSION.finditer(strip_comments(t)):
+        for m in pat.finditer(strip_comments(t)):
             n = int(m.group(1))
             if n not in found and n not in (exclude or set()):
                 found.append(n)
@@ -160,7 +158,9 @@ def regression_refs(texts: list[str], exclude: set[int] | None = None) -> list[i
 
 def willing_to_submit_pr(body) -> bool:
     """The issue author ticked "I'm willing to submit a PR!"."""
-    return bool(re.search(r"-\s*\[[xX]\]\s*I'm willing to submit a PR!", str(body or "")))
+    # Not inside a code block or a quote: an example of a ticked box is not an offer.
+    text = re.sub(r"```.*?```|~~~.*?~~~", "", strip_comments(body), flags=re.S)
+    return bool(re.search(r"^\s{0,3}[-*]\s*\[[xX]\]\s*I'm willing to submit a PR!", text, re.M))
 
 
 ISSUE_FORMS = {
@@ -169,8 +169,20 @@ ISSUE_FORMS = {
 }
 
 
-def _empty(s: str | None) -> bool:
-    return not s or bool(re.fullmatch(r"_No response_", s.strip(), re.I)) or len(re.sub(r"\s", "", s)) < 10
+def _empty(s: str | None, shortest: int = 10) -> bool:
+    return not s or bool(re.fullmatch(r"_No response_", s.strip(), re.I)) or len(re.sub(r"\s", "", s)) < shortest
+
+
+# A number after one of these is the version of something else.
+_OTHER_VERSION = re.compile(
+    r"\b(?:ubuntu|debian|centos|rhel|rocky|alpine|fedora|macos|mac os|windows|linux|kernel|java|jdk|jre|openjdk|temurin|"
+    r"kubernetes|k8s|docker|helm|python|golang|go|node|bookkeeper|zookeeper)\s*(?:version\s*)?[:=]?\s*v?\d+(?:\.\d+)*", re.I)
+
+
+def has_pulsar_version(env: str) -> bool:
+    """A release, a branch or a commit, once the versions of the OS, the JDK and the like are set aside."""
+    rest = _OTHER_VERSION.sub(" ", env or "")
+    return bool(re.search(r"\b\d+\.\d+(\.\d+)?\b|\bmaster\b|\bbranch-\d|\b[0-9a-f]{7,40}\b", rest, re.I))
 
 
 def issue_template_check(body, labels: list[str]) -> dict:
@@ -189,14 +201,14 @@ def issue_template_check(body, labels: list[str]) -> dict:
         kind = "unknown"
     required = ISSUE_FORMS.get(kind, [])
     missing = [h for h in required
-               if section(body, h) is None or (h != "Search before reporting" and _empty(section(body, h)))]
+               if section(body, h) is None or (h != "Search before reporting"
+                                               and _empty(section(body, h), 3 if h == "User environment" else 10))]
     env = section(body, "User environment") or ""
     return {
         "kind": kind,
         "used_form": bool(required) and any(section(body, h) is not None for h in required),
         "missing": missing,
-        # A release, a branch or a commit.
-        "has_version": bool(re.search(r"\b\d+\.\d+(\.\d+)?\b|\bmaster\b|\bbranch-\d|\b[0-9a-f]{7,40}\b", env, re.I)),
+        "has_version": has_pulsar_version(env),
         "has_logs": not _empty(section(body, "Error messages")) or bool(re.search(r"```.{80,}?```", str(body or ""), re.S)),
         "willing_to_submit_pr": willing_to_submit_pr(body),
     }
@@ -336,16 +348,28 @@ def issue_ownership(pr: dict, t: dict) -> list[dict]:
       author-has-pr   the issue author ticked "willing to submit a PR" and has an open PR for it
       author-willing  the issue author ticked it, has no PR yet, and the issue is younger than the grace period
       earlier-pr      someone else opened a PR for the issue before this one
-      free            nothing in the way
+      free            nothing in the way (also when the issue is assigned to the PR author)
+
+    `owner_engaged`: the issue's author, or a committer, said something that could be an agreement: a comment on
+    the PR, or a comment on the issue that names the PR or its author. Only then can the judge's reading of the
+    discussion ("this was agreed") lift an ownership objection.
     """
     me = pr["author"]["login"]
     out = []
     for i in pr.get("linked_issues", []):
-        others = [p for p in i.get("open_prs", []) if p["number"] != pr["number"]]
-        base = {"issue": i["number"], "issue_author": i["author"], "willing": i["willing_to_submit_pr"]}
+        # Only other people's PRs: the author's own earlier PR is not competing work.
+        others = [p for p in i.get("open_prs", []) if p["number"] != pr["number"] and p["author"] != me]
+        refs = re.compile(rf"@{re.escape(me)}\b|#{pr['number']}\b|/pull/{pr['number']}\b", re.I)
+        engaged = any(c["author"] == i["author"] and not c.get("is_bot")
+                      for c in pr.get("comments", []) + pr.get("reviews", [])) \
+            or any((c["author"] == i["author"] or c.get("is_committer")) and refs.search(c.get("body") or "")
+                   for c in i.get("comments", []))
+        base = {"issue": i["number"], "issue_author": i["author"], "willing": i["willing_to_submit_pr"], "owner_engaged": engaged}
         by_issue_author = next((p for p in others if p["author"] == i["author"]), None)
         if i["author"] == me:
-            out.append({**base, "kind": "own", "competing": [p["number"] for p in others if p["author"] != me]})
+            out.append({**base, "kind": "own", "competing": [p["number"] for p in others]})
+        elif me in i.get("assignees", []):
+            out.append({**base, "kind": "free", "assigned": True})
         elif i["willing_to_submit_pr"] and by_issue_author:
             out.append({**base, "kind": "author-has-pr", "other_pr": by_issue_author["number"]})
         elif i["willing_to_submit_pr"] and days_since(i["created_at"]) < t["issue_author_grace_days"]:
@@ -392,7 +416,3 @@ def fork_ci_claims(texts: list[str], author: str) -> list[dict]:
             seen[m.group(0).lower()] = {"kind": "pull" if m.group(2) == "pull" else "run", "repo": m.group(1),
                                         "id": int(m.group(3)), "url": m.group(0)}
     return list(seen.values())
-
-
-def mentions_personal_ci(texts: list[str]) -> bool:
-    return any(re.search(r"personal[- ]ci", t or "", re.I) for t in texts)
