@@ -19,7 +19,6 @@
 package org.apache.pulsar.tests.performance.launcher;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -28,13 +27,17 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 
 /** The stats of the topics that the brokers have loaded: the published messages, and each subscription's stats. */
 final class BrokerMetrics {
-    private static final Duration TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration RESPONSE_TIMEOUT = Duration.ofSeconds(10);
     private static final String BACKLOG = "pulsar_subscription_back_log";
     private static final String MESSAGES_IN = "pulsar_in_messages_total";
     private static final String MESSAGES_OUT = "pulsar_out_messages_total";
@@ -109,22 +112,38 @@ final class BrokerMetrics {
     }
 
     static HttpClient httpClient() {
-        return HttpClient.newBuilder().connectTimeout(TIMEOUT).version(HttpClient.Version.HTTP_1_1)
+        return HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).version(HttpClient.Version.HTTP_1_1)
                 .followRedirects(HttpClient.Redirect.NORMAL).build();
     }
 
-    /** Adds the metrics of the broker with the HTTP service, which generates them for the request. */
+    /**
+     * Adds the metrics of the broker with the HTTP service, which generates them for the request. Fails, without
+     * adding any, when the broker hasn't sent the whole response within the timeout.
+     */
     void read(HttpClient http, String brokerHttpUrl) throws IOException, InterruptedException {
-        HttpResponse<Stream<String>> response = http.send(
-                HttpRequest.newBuilder(URI.create(brokerHttpUrl.replaceFirst("/$", "") + "/metrics/")).timeout(TIMEOUT)
-                        .build(), HttpResponse.BodyHandlers.ofLines());
-        try (Stream<String> lines = response.body()) {
-            if (response.statusCode() != 200) {
-                throw new IOException("HTTP status " + response.statusCode());
-            }
-            lines.forEach(this::add);
-        } catch (UncheckedIOException e) {
-            throw e.getCause();
+        read(http, brokerHttpUrl, RESPONSE_TIMEOUT);
+    }
+
+    void read(HttpClient http, String brokerHttpUrl, Duration timeout) throws IOException, InterruptedException {
+        // The request's own timeout would end with the response's headers
+        CompletableFuture<HttpResponse<String>> request = http.sendAsync(
+                HttpRequest.newBuilder(URI.create(brokerHttpUrl.replaceFirst("/$", "") + "/metrics/")).build(),
+                HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response;
+        try {
+            response = request.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (ExecutionException e) {
+            throw new IOException("The metrics request to " + brokerHttpUrl + " failed", e.getCause());
+        } catch (TimeoutException e) {
+            throw new IOException("No complete metrics from " + brokerHttpUrl + " within " + timeout.toMillis()
+                    + " ms", e);
+        } finally {
+            // Ends the request when it hasn't completed
+            request.cancel(true);
         }
+        if (response.statusCode() != 200) {
+            throw new IOException("HTTP status " + response.statusCode());
+        }
+        response.body().lines().forEach(this::add);
     }
 }

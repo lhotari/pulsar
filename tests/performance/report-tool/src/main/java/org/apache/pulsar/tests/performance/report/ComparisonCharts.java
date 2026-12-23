@@ -27,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import org.HdrHistogram.Histogram;
 import org.HdrHistogram.HistogramIterationValue;
@@ -95,6 +96,10 @@ public final class ComparisonCharts implements Callable<Integer> {
      */
     record RunData(String label, String footer, double gatewaysFinishedSeconds, double consumersFinishedSeconds,
                    double[] seconds, double[] published, double[] consumed, double[] backlog, List<Curve> latencies) {
+        /** Whether the run sampled its topic stats, which the throughput and backlog charts need. */
+        boolean sampled() {
+            return seconds.length > 0;
+        }
     }
 
     /** A named line of a latency chart: percentile axis positions and latencies in milliseconds. */
@@ -120,6 +125,12 @@ public final class ComparisonCharts implements Callable<Integer> {
         for (Path chart : render(a, b, output, labelsInFileNames)) {
             System.out.println(chart);
         }
+        for (RunData run : List.of(a, b)) {
+            if (!run.sampled()) {
+                System.out.println("Left out the throughput and backlog charts: the run " + run.footer() + " has no "
+                        + RunReport.TOPIC_STATS_FILE);
+            }
+        }
         return 0;
     }
 
@@ -134,18 +145,16 @@ public final class ComparisonCharts implements Callable<Integer> {
         long start = producer.path("measurementStartEpochMs").asLong();
         double finished = (producer.path("measurementEndEpochMs").asLong() - start) / 1000.0;
         Path stats = run.resolve(RunReport.TOPIC_STATS_FILE);
-        if (!Files.isRegularFile(stats)) {
-            throw new IllegalArgumentException(run + " has no " + RunReport.TOPIC_STATS_FILE + " to compare; a scenario"
-                    + " with topicStats.source: none doesn't sample them");
-        }
-        RunReport.Samples samples = RunReport.readSamples(stats);
+        // A scenario with topicStats.source: none has none
+        RunReport.Samples samples = Files.isRegularFile(stats) ? RunReport.readSamples(stats)
+                : new RunReport.Samples(new long[0], new double[0], Map.of(), Map.of());
         double[] seconds = new double[samples.epochMillis().length];
         for (int round = 0; round < seconds.length; round++) {
             seconds[round] = (samples.epochMillis()[round] - start) / 1000.0;
         }
         String name = label != null ? label : run.getParent().getFileName().toString();
         return new RunData(name, name + " " + run.getFileName(), finished, consumersFinished(run, start), seconds,
-                samples.published(), samples.total(samples.dispatched()), samples.total(samples.backlog()),
+                samples.published(), samples.totalDispatched(), samples.totalBacklog(),
                 latencies(run));
     }
 
@@ -175,7 +184,8 @@ public final class ComparisonCharts implements Callable<Integer> {
     }
 
     /**
-     * Writes the charts.
+     * Writes the charts: the latency charts, and those of the throughput and the backlog when both runs sampled their
+     * topic stats.
      *
      * @param labelsInFileNames whether the file names include {@code -<baselineLabel>-vs-<comparisonLabel>}
      * @return the charts written: each chart's combined form followed by its separate form
@@ -205,14 +215,16 @@ public final class ComparisonCharts implements Callable<Integer> {
                 new Marker(Side.B, Event.GATEWAYS_FINISHED, b.gatewaysFinishedSeconds()),
                 new Marker(Side.B, Event.CONSUMERS_FINISHED, b.consumersFinishedSeconds()));
         List<Path> written = new ArrayList<>();
-        write(written, output, THROUGHPUT + labels, new Chart("Throughput",
-                "Messages per second, sampled from the topic stats", time,
-                TimeSeriesRenderer.axisMaximum(max(throughput, time) * 1.05), false, 0, throughput, markers),
-                a, b, footer);
-        write(written, output, BACKLOG + labels, new Chart("Backlog",
-                "Entries in the backlog, sampled from the topic stats", time,
-                TimeSeriesRenderer.axisMaximum(max(backlog, time) * 1.05), false, 0, backlog, markers),
-                a, b, footer);
+        if (a.sampled() && b.sampled()) {
+            write(written, output, THROUGHPUT + labels, new Chart("Throughput",
+                    "Messages per second, sampled from the topic stats", time,
+                    TimeSeriesRenderer.axisMaximum(max(throughput, time) * 1.05), false, 0, throughput, markers),
+                    a, b, footer);
+            write(written, output, BACKLOG + labels, new Chart("Backlog",
+                    "Entries in the backlog, sampled from the topic stats", time,
+                    TimeSeriesRenderer.axisMaximum(max(backlog, time) * 1.05), false, 0, backlog, markers),
+                    a, b, footer);
+        }
         write(written, output, LATENCY + labels, new Chart("Latency by percentile", "Latency (ms)", percentiles,
                 latencyMax, false, 0, latency, List.of()), a, b, footer);
         write(written, output, LATENCY_LOG + labels, new Chart("Latency by percentile",

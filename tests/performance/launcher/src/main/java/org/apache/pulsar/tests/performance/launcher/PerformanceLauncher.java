@@ -313,6 +313,7 @@ public class PerformanceLauncher implements Callable<Integer> {
         }
         TopicStatsSettings topicStatsSettings = TopicStatsSettings.read(resolved.path("topicStats"),
                 workload.path("topics").path("scalable").isObject());
+        boolean metricsSource = TopicStatsSettings.METRICS.equals(topicStatsSettings.source());
         topicStatsSettings.check(remote != null, IotScenario.Applications.LATEST_STATE_MODE.equals(
                 workload.path("applications").path("mode").asText()));
         if (offloadSettings != null) {
@@ -681,7 +682,7 @@ public class PerformanceLauncher implements Callable<Integer> {
             if (layouts != null) {
                 recordConsumers(cluster, adminToken, layouts, iotScenario);
             }
-            if (TopicStatsSettings.METRICS.equals(topicStatsSettings.source())) {
+            if (metricsSource) {
                 metricsStatsSampler = startMetricsStatsSampler(cluster, adminToken, iotScenario, layouts,
                         topicStatsSettings.intervalSeconds(), runOutput);
             } else if (TopicStatsSettings.ADMIN.equals(topicStatsSettings.source())) {
@@ -817,9 +818,11 @@ public class PerformanceLauncher implements Callable<Integer> {
                 // Taken, so that a failure below doesn't record them again
                 ScalableTopicLayouts recorded = layouts;
                 layouts = null;
-                writeMessagesPerPartition(cluster, recorded.segmentNames(), runOutput);
+                if (metricsSource) {
+                    writeMessagesPerPartition(cluster, recorded.segmentNames(), runOutput);
+                }
                 recorded.verifyUnchanged();
-            } else if (iotScenario.topics().partitioned()) {
+            } else if (metricsSource && iotScenario.topics().partitioned()) {
                 writeMessagesPerPartition(cluster, partitionNames(iotScenario), runOutput);
             }
             status("Every application has received every message; verifying the device sequences");
@@ -1204,6 +1207,11 @@ public class PerformanceLauncher implements Callable<Integer> {
                 try {
                     admin.topics().createPartitionedTopic(topic, scenario.topics().partitions());
                 } catch (PulsarAdminException.ConflictException e) {
+                    if (IotScenario.Producer.SEGMENT_RANGES.equals(scenario.gateways().producer().keyRouting())) {
+                        // As a scalable topic's run does: the messages of an earlier run would count in the results
+                        throw new IllegalStateException("The topic " + topic + " exists already. A run that compares"
+                                + " with a scalable topic needs a new one", e);
+                    }
                     // a cluster that a previous run left has the topic, which must have the same partitions
                     int partitions = admin.topics().getPartitionedTopicMetadata(topic).partitions;
                     if (partitions != scenario.topics().partitions()) {
