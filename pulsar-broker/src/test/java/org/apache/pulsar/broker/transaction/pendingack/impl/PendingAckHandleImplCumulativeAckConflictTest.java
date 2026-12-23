@@ -47,11 +47,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.commons.lang3.tuple.MutablePair;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.metadata.TxnEvent;
 import org.apache.pulsar.broker.transaction.metadata.TxnHeader;
@@ -367,8 +369,8 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
     }
 
     /**
-     * The log also has the acks that were rejected. The replay restores one if it doesn't restore the ack that it was
-     * in conflict with, because the mark-delete position has passed that one.
+     * The logs of older versions also have the acks that were rejected. The replay restores one if it doesn't restore
+     * the ack that it was in conflict with, because the mark-delete position has passed that one.
      */
     @Test
     public void testReplayOfCumulativeCommitMarkDropsRejectedAckOfOtherTransaction() throws Exception {
@@ -442,7 +444,162 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         verify(subscription).redeliverUnacknowledgedMessages(any(), eq(List.of(m1)));
     }
 
-    /** The replay restores a rejected ack if the ack that it was in conflict with was committed in the meantime. */
+    @Test
+    public void testAckIsReservedWhileItsRecordIsWritten() throws Exception {
+        LogStore log = new LogStore();
+        replaceHandle(log);
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+
+        log.hold = true;
+        CompletableFuture<Void> individualAck =
+                handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(m1, 1)));
+        CompletableFuture<Void> cumulativeAck = handle.cumulativeAcknowledgeMessage(txn1, List.of(m0));
+        log.awaitHeld(2);
+
+        // The dispatcher skips the messages in the pending ack state
+        assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(m1);
+        assertConflict(handle.individualAcknowledgeMessage(txn2, List.of(MutablePair.of(m1, 1))));
+        assertConflict(handle.cumulativeAcknowledgeMessage(txn2, List.of(m1)));
+        assertThat(individualAck).isNotDone();
+        assertThat(cumulativeAck).isNotDone();
+
+        log.release();
+        individualAck.get(10, TimeUnit.SECONDS);
+        cumulativeAck.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testAckOfPartOfMessageThatOtherTransactionAcknowledged() throws Exception {
+        replaceHandle(new LogStore());
+        handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(PositionFactory.create(3, 1), 1)))
+                .get(10, TimeUnit.SECONDS);
+
+        assertConflict(handle.individualAcknowledgeMessage(txn2, List.of(
+                MutablePair.of(AckSetStateUtil.createPositionWithAckSet(3, 1, new long[] {0b10}), 2))));
+    }
+
+    @Test
+    public void testAcksQueuedDuringFailedReplayAreRejected() throws Exception {
+        CompletableFuture<PendingAckHandleImpl> replaying = new CompletableFuture<>();
+        LogStore log = new LogStore() {
+            @Override
+            public void replayAsync(PendingAckHandleImpl handle, ExecutorService executor) {
+                replaying.complete(handle);
+            }
+        };
+        handle.closeAsync().get(10, TimeUnit.SECONDS);
+        when(provider.newPendingAckStore(subscription)).thenReturn(CompletableFuture.completedFuture(log));
+        handle = new PendingAckHandleImpl(subscription);
+        PendingAckHandleImpl replayingHandle = replaying.get(10, TimeUnit.SECONDS);
+        CompletableFuture<Void> cumulativeAck =
+                handle.cumulativeAcknowledgeMessage(txn1, List.of(PositionFactory.create(3, 0)));
+        CompletableFuture<Void> individualAck = handle.individualAcknowledgeMessage(txn1,
+                List.of(MutablePair.of(PositionFactory.create(3, 1), 1)));
+        CompletableFuture<Void> invalidAck = handle.individualAcknowledgeMessage(txn1, null);
+        List<CompletableFuture<Boolean>> lockHeld =
+                Stream.of(cumulativeAck, individualAck, invalidAck, handle.pendingAckHandleFuture())
+                        .map(future -> future.handle((__, e) -> Thread.holdsLock(replayingHandle))).toList();
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+
+        // Reported on this thread, as a store's own thread would
+        new MLPendingAckReplyCallBack(replayingHandle).replayFailed(new IllegalStateException("injected"));
+
+        for (CompletableFuture<Boolean> callback : lockHeld) {
+            assertThat(callback.get(10, TimeUnit.SECONDS)).as("completed under the lock of the handle").isFalse();
+        }
+        for (CompletableFuture<Void> ack : List.of(cumulativeAck, individualAck)) {
+            assertThatThrownBy(() -> ack.get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ServiceUnitNotReadyException.class);
+        }
+        assertThat(log.records).isEmpty();
+    }
+
+    /** The transaction that the rejected acks were in conflict with is aborted, so nothing of either is left. */
+    @Test
+    public void testRejectedAckIsNotRestored() throws Exception {
+        LogStore log = new LogStore();
+        replaceHandle(log);
+        when(subscription.getType()).thenReturn(SubType.Exclusive);
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+        handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(m1, 1))).get(10, TimeUnit.SECONDS);
+        handle.cumulativeAcknowledgeMessage(txn1, List.of(m0)).get(10, TimeUnit.SECONDS);
+
+        assertConflict(handle.individualAcknowledgeMessage(txn2, List.of(MutablePair.of(m1, 1))));
+        assertConflict(handle.cumulativeAcknowledgeMessage(txn2, List.of(m1)));
+        assertThat(log.records).as("records of the accepted acks").hasSize(2);
+        handle.abortTxn(txn1, null, 0).get(10, TimeUnit.SECONDS);
+        replaceHandle(log);
+
+        // The second transaction is still open
+        TxnID txn3 = new TxnID(3, 0);
+        handle.individualAcknowledgeMessage(txn3, List.of(MutablePair.of(m1, 1))).get(10, TimeUnit.SECONDS);
+        handle.cumulativeAcknowledgeMessage(txn3, List.of(m0)).get(10, TimeUnit.SECONDS);
+    }
+
+    /**
+     * The broker stops before the cursor has written the last commit. The replay skips the first ack, which the
+     * mark-delete position has passed. A record of the rejected ack would take its place, and the last one be dropped.
+     */
+    @Test
+    public void testReplayAppliesCommittedAckAfterRejectedOne() throws Exception {
+        LogStore log = new LogStore();
+        replaceHandle(log);
+        Position m0 = PositionFactory.create(3, 0);
+        Position m2 = PositionFactory.create(3, 2);
+        TxnID txn3 = new TxnID(3, 0);
+        handle.cumulativeAcknowledgeMessage(txn1, List.of(m0)).get(10, TimeUnit.SECONDS);
+        CompletableFuture<Void> cursorWrite = new CompletableFuture<>();
+        when(subscription.acknowledgeMessageAsync(eq(List.of(m0)), any(), any())).thenReturn(cursorWrite);
+        CompletableFuture<Void> commit = handle.commitTxn(txn1, Map.of(), 0);
+        verify(subscription, timeout(10_000)).acknowledgeMessageAsync(eq(List.of(m0)), any(), any());
+        // The commit mark of the first ack is written already, so the replay doesn't drop a record that comes now
+        assertConflict(handle.cumulativeAcknowledgeMessage(txn2, List.of(PositionFactory.create(3, 1))));
+        cursorWrite.complete(null);
+        commit.get(10, TimeUnit.SECONDS);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(m0);
+        handle.cumulativeAcknowledgeMessage(txn3, List.of(m2)).get(10, TimeUnit.SECONDS);
+        handle.commitTxn(txn3, Map.of(), 0).get(10, TimeUnit.SECONDS);
+        verify(subscription, times(1)).acknowledgeMessageAsync(eq(List.of(m2)), eq(AckType.Cumulative), any());
+
+        replaceHandle(log);
+
+        verify(subscription, times(2)).acknowledgeMessageAsync(eq(List.of(m2)), eq(AckType.Cumulative), any());
+    }
+
+    /** It isn't known whether the record exists, so the acks stay reserved until the end of the transaction. */
+    @Test
+    public void testAbortReleasesAcksWhoseRecordsFailed() throws Exception {
+        LogStore log = new LogStore();
+        replaceHandle(log);
+        when(subscription.getType()).thenReturn(SubType.Exclusive);
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+
+        log.hold = true;
+        CompletableFuture<Void> individualAck =
+                handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(m1, 1)));
+        CompletableFuture<Void> cumulativeAck = handle.cumulativeAcknowledgeMessage(txn1, List.of(m0));
+        log.awaitHeld(2);
+        log.fail(new ManagedLedgerException("injected"));
+        for (CompletableFuture<Void> ack : List.of(individualAck, cumulativeAck)) {
+            assertThatThrownBy(() -> ack.get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerException.class);
+        }
+        assertConflict(handle.individualAcknowledgeMessage(txn2, List.of(MutablePair.of(m1, 1))));
+        assertConflict(handle.cumulativeAcknowledgeMessage(txn2, List.of(m0)));
+
+        handle.abortTxn(txn1, null, 0).get(10, TimeUnit.SECONDS);
+
+        handle.individualAcknowledgeMessage(txn2, List.of(MutablePair.of(m1, 1))).get(10, TimeUnit.SECONDS);
+        handle.cumulativeAcknowledgeMessage(txn2, List.of(m0)).get(10, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Older versions wrote records of rejected acks. The replay restores a rejected ack if the ack that it was in
+     * conflict with was committed in the meantime.
+     */
     @Test
     public void testReplayReleasesRejectedAckOfAbortedTransaction() throws Exception {
         LogStore log = new LogStore();
@@ -455,8 +612,8 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         handle.cumulativeAcknowledgeMessage(txn1, List.of(m0)).get(10, TimeUnit.SECONDS);
         CompletableFuture<Void> commit = handle.commitTxn(txn1, Map.of(), 0);
         verify(subscription, timeout(10_000)).acknowledgeMessageAsync(eq(List.of(m0)), any(), any());
-        assertThatThrownBy(() -> handle.cumulativeAcknowledgeMessage(txn2, List.of(m1)).get(10, TimeUnit.SECONDS))
-                .hasCauseInstanceOf(TransactionConflictException.class);
+        assertConflict(handle.cumulativeAcknowledgeMessage(txn2, List.of(m1)));
+        log.appendCumulativeAck(txn2, m1).get(10, TimeUnit.SECONDS);
         cursorWrite.complete(null);
         commit.get(10, TimeUnit.SECONDS);
         handle.abortTxn(txn2, null, 0).get(10, TimeUnit.SECONDS);
@@ -507,6 +664,13 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
             held.forEach(write -> write.complete(null));
         }
 
+        /** Fails the writes, without their records in the log. */
+        void fail(Throwable error) {
+            hold = false;
+            records.subList(records.size() - held.size(), records.size()).clear();
+            held.forEach(write -> write.completeExceptionally(error));
+        }
+
         @Override
         public void replayAsync(PendingAckHandleImpl handle, ExecutorService executor) {
             executor.execute(() -> {
@@ -541,6 +705,11 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         public CompletableFuture<Void> closeAsync() {
             return CompletableFuture.completedFuture(null);
         }
+    }
+
+    private static void assertConflict(CompletableFuture<Void> ack) {
+        assertThatThrownBy(() -> ack.get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TransactionConflictException.class);
     }
 
     private void replaceHandle(PendingAckStore ackStore) throws Exception {

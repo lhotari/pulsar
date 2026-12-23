@@ -276,94 +276,93 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             return;
         }
 
-        this.pendingAckStoreFuture.thenCompose(pendingAckStore ->
-                pendingAckStore.appendIndividualAck(txnID, positions).thenAcceptAsync(v -> {
-                    synchronized (PendingAckHandleImpl.this) {
-                        for (MutablePair<Position, Integer> positionIntegerMutablePair : positions) {
-                                log.debug()
-                                        .attr("position", positionIntegerMutablePair.left)
-                                        .attr("txnId", txnID)
-                                        .log("individualAcknowledgeMessage");
-                                                        Position position = positionIntegerMutablePair.left;
+        completeOnPinnedExecutor(readyStore().thenCompose(pendingAckStore -> {
+            synchronized (PendingAckHandleImpl.this) {
+                String conflict = findIndividualAckConflict(txnID, positions);
+                if (conflict != null) {
+                    log.error(conflict);
+                    return CompletableFuture.failedFuture(new TransactionConflictException(conflict));
+                }
+                handleIndividualAck(txnID, positions);
+            }
+            return pendingAckStore.appendIndividualAck(txnID, positions);
+        }), completableFuture);
+    }
 
-                            // If try to ack message already acked by committed transaction or
-                            // normal acknowledge,throw exception.
-                            if (persistentSubscription.getCursor().isMessageDeleted(position)) {
-                                String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
-                                        + " try to ack message:" + position + " already acked before.";
-                                log.error(errorMsg);
-                                completableFuture
-                                        .completeExceptionally(new TransactionConflictException(errorMsg));
-                                return;
-                            }
+    /**
+     * Fails unless the handle is ready. The acks that are queued during the replay also run if the replay fails, on
+     * the thread that reports it, and must not be reserved then. All others run on the pinned executor.
+     */
+    private CompletableFuture<PendingAckStore> readyStore() {
+        return this.pendingAckStoreFuture.thenCompose(pendingAckStore -> checkIfReady()
+                ? CompletableFuture.completedFuture(pendingAckStore)
+                : CompletableFuture.failedFuture(new ServiceUnitNotReadyException("PendingAckHandle isn't ready!")));
+    }
 
-                            long[] positionAckSet = getAckSetArrayOrNull(position);
-                            if (positionAckSet != null) {
-                                //in order to jude the bit set is over lap, so set the covering
-                                // the batch size bit to 1,should know the two
-                                // bit set don't have the same point is 0
-                                BitSetRecyclable bitSetRecyclable =
-                                        BitSetRecyclable.valueOf(positionAckSet);
-                                if (positionIntegerMutablePair.right > bitSetRecyclable.size()) {
-                                    bitSetRecyclable.set(positionIntegerMutablePair.right);
-                                }
-                                bitSetRecyclable.set(positionIntegerMutablePair.right, bitSetRecyclable.size());
-                                long[] ackSetOverlap = bitSetRecyclable.toLongArray();
-                                bitSetRecyclable.recycle();
-                                if (isAckSetOverlap(ackSetOverlap, persistentSubscription.getCursor()
-                                                .getBatchPositionAckSet(position))) {
-                                    String errorMsg = "[" + topicName + "][" + subName + "] Transaction:"
-                                            + txnID + " try to ack message:"
-                                            + position + " already acked before.";
-                                    log.error(errorMsg);
-                                    completableFuture
-                                            .completeExceptionally(new TransactionConflictException(errorMsg));
-                                    return;
-                                }
-
-                                if (individualAckPositions != null
-                                        && individualAckPositions.containsKey(position)
-                                        && isAckSetOverlap(getAckSetArrayOrNull(individualAckPositions
-                                        .get(position).getLeft()), ackSetOverlap)) {
-                                    String errorMsg = "[" + topicName + "][" + subName + "] Transaction:"
-                                            + txnID + " try to ack batch message:"
-                                            + position + " in pending ack status.";
-                                    log.error(errorMsg);
-                                    completableFuture
-                                            .completeExceptionally(new TransactionConflictException(errorMsg));
-                                    return;
-                                }
-                            } else {
-                                if (individualAckPositions != null
-                                        && individualAckPositions.containsKey(position)) {
-                                    String errorMsg = "[" + topicName + "][" + subName + "] Transaction:"
-                                            + txnID + " try to ack message:"
-                                            + position + " in pending ack status.";
-                                    log.error(errorMsg);
-                                    completableFuture
-                                            .completeExceptionally(new TransactionConflictException(errorMsg));
-                                    return;
-                                }
-                            }
-                        }
-
-                        handleIndividualAck(txnID, positions);
-                        completableFuture.complete(null);
-                    }
-                }, internalPinnedExecutor).exceptionallyAsync(e -> {
-                    synchronized (PendingAckHandleImpl.this) {
-                        // we also modify the in memory state when append fail,
-                        // because we don't know the persistent state, when were replay it,
-                        // it will produce the wrong operation. so we append fail,
-                        // we should wait tc time out or client abort this transaction.
-                        handleIndividualAck(txnID, positions);
-                        completableFuture.completeExceptionally(e.getCause());
-                    }
-                    return null;
-                }, internalPinnedExecutor)).exceptionally(e -> {
-            completableFuture.completeExceptionally(e);
+    /**
+     * Completes the future of an ack after its record was written. The ack is reserved before that: it is checked and
+     * added to the state in one step, and then its record is written. A rejected ack has no record, the records and the
+     * marks are in the order of the decisions, and no other ack can get in between.
+     *
+     * <p>If the write fails, the ack stays reserved, since it isn't known whether the record exists. The end of the
+     * transaction releases it.
+     */
+    private void completeOnPinnedExecutor(CompletableFuture<Void> written, CompletableFuture<Void> ackFuture) {
+        written.whenCompleteAsync((__, e) -> {
+            if (e != null) {
+                ackFuture.completeExceptionally(FutureUtil.unwrapCompletionException(e));
+            } else {
+                ackFuture.complete(null);
+            }
+        }, internalPinnedExecutor).exceptionally(e -> {
+            // The executor may have rejected the task
+            ackFuture.completeExceptionally(FutureUtil.unwrapCompletionException(e));
             return null;
         });
+    }
+
+    /**
+     * Returns why the acks can't be accepted: a message is acknowledged already, by a committed transaction or without
+     * one, or it is in the pending ack state. Returns null if there is no conflict.
+     */
+    private String findIndividualAckConflict(TxnID txnID, List<MutablePair<Position, Integer>> positions) {
+        for (MutablePair<Position, Integer> ack : positions) {
+            Position position = ack.left;
+            log.debug()
+                    .attr("position", position)
+                    .attr("txnId", txnID)
+                    .log("individualAcknowledgeMessage");
+            String errorPrefix = "[" + topicName + "][" + subName + "] Transaction:" + txnID + " try to ack ";
+            if (persistentSubscription.getCursor().isMessageDeleted(position)) {
+                return errorPrefix + "message:" + position + " already acked before.";
+            }
+            MutablePair<Position, Integer> pending =
+                    individualAckPositions != null ? individualAckPositions.get(position) : null;
+            long[] positionAckSet = getAckSetArrayOrNull(position);
+            if (positionAckSet == null) {
+                if (pending != null) {
+                    return errorPrefix + "message:" + position + " in pending ack status.";
+                }
+                continue;
+            }
+            // The bits above the batch size are set, so that they don't count as an overlap
+            BitSetRecyclable bitSetRecyclable = BitSetRecyclable.valueOf(positionAckSet);
+            if (ack.right > bitSetRecyclable.size()) {
+                bitSetRecyclable.set(ack.right);
+            }
+            bitSetRecyclable.set(ack.right, bitSetRecyclable.size());
+            long[] ackSetOverlap = bitSetRecyclable.toLongArray();
+            bitSetRecyclable.recycle();
+            if (isAckSetOverlap(ackSetOverlap,
+                    persistentSubscription.getCursor().getBatchPositionAckSet(position))) {
+                return errorPrefix + "message:" + position + " already acked before.";
+            }
+            long[] pendingAckSet = pending != null ? getAckSetArrayOrNull(pending.getLeft()) : null;
+            if (pending != null && (pendingAckSet == null || isAckSetOverlap(pendingAckSet, ackSetOverlap))) {
+                return errorPrefix + "batch message:" + position + " in pending ack status.";
+            }
+        }
+        return null;
     }
 
     @Override
@@ -425,38 +424,27 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
         Position position = positions.get(0);
 
-        this.pendingAckStoreFuture.thenCompose(pendingAckStore ->
-                pendingAckStore.appendCumulativeAck(txnID, position).thenAcceptAsync(v -> {
-                        log.debug()
-                                .attr("txnId", txnID)
-                                .attr("position", position)
-                                .log("cumulativeAcknowledgeMessage");
-                    applyAppendedCumulativeAck(pendingAckStore, txnID, position, completableFuture, true);
-                }, internalPinnedExecutor).exceptionallyAsync(e -> {
-                    //we also modify the in memory state when append fail, because we don't know the persistent
-                    // state, when wereplay it, it will produce the wrong operation. so we append fail, we should
-                    // wait tc time out or client abort this transaction.
-                    handleCumulativeAck(txnID, position);
-                    completableFuture.completeExceptionally(e.getCause());
-                    return null;
-                }, internalPinnedExecutor)
-        ).exceptionally(e -> {
-            completableFuture.completeExceptionally(e);
-            return null;
-        });
+        completeOnPinnedExecutor(readyStore().thenCompose(pendingAckStore ->
+                reserveCumulativeAck(pendingAckStore, txnID, position, true).thenCompose(__ ->
+                        pendingAckStore.appendCumulativeAck(txnID, position))), completableFuture);
     }
 
-    private void applyAppendedCumulativeAck(PendingAckStore pendingAckStore, TxnID txnID, Position position,
-                                            CompletableFuture<Void> completableFuture,
-                                            boolean applyOtherTxnIfTerminal) {
+    /**
+     * Completes on the pinned executor, so that the caller can append the record before anything else happens there.
+     */
+    private CompletableFuture<Void> reserveCumulativeAck(PendingAckStore pendingAckStore, TxnID txnID,
+                                                         Position position, boolean applyOtherTxnIfTerminal) {
+        log.debug()
+                .attr("txnId", txnID)
+                .attr("position", position)
+                .log("cumulativeAcknowledgeMessage");
         if (position.compareTo(persistentSubscription.getCursor().getMarkDeletedPosition()) <= 0) {
             String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
                     + " try to cumulative ack position: " + position + " within range of cursor's "
                     + "markDeletePosition: "
                     + persistentSubscription.getCursor().getMarkDeletedPosition();
             log.error(errorMsg);
-            completableFuture.completeExceptionally(new TransactionConflictException(errorMsg));
-            return;
+            return CompletableFuture.failedFuture(new TransactionConflictException(errorMsg));
         }
 
         if (cumulativeAckOfTransaction != null && (!cumulativeAckOfTransaction.getKey().equals(txnID)
@@ -465,31 +453,25 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             if (applyOtherTxnIfTerminal && !otherTxnID.equals(txnID)) {
                 // The other transaction may already be committed or aborted, with the outcome not applied here
                 // yet: apply it first, then check again.
-                pendingAckStore.applyIfTerminal(otherTxnID).whenCompleteAsync((__, e) -> {
+                return pendingAckStore.applyIfTerminal(otherTxnID).handleAsync((__, e) -> {
                     if (e != null) {
                         log.warn()
                                 .attr("txnId", otherTxnID)
                                 .exception(e)
                                 .log("Failed to apply the outcome of the transaction holding the cumulative ack");
                     }
-                    try {
-                        applyAppendedCumulativeAck(pendingAckStore, txnID, position, completableFuture, false);
-                    } catch (Throwable t) {
-                        completableFuture.completeExceptionally(t);
-                    }
-                }, internalPinnedExecutor);
-                return;
+                    return reserveCumulativeAck(pendingAckStore, txnID, position, false);
+                }, internalPinnedExecutor).thenCompose(reserved -> reserved);
             }
             String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
                     + " try to cumulative batch ack position: " + position + " within range of current "
                     + "currentPosition: " + cumulativeAckOfTransaction.getValue();
             log.error(errorMsg);
-            completableFuture.completeExceptionally(new TransactionConflictException(errorMsg));
-            return;
+            return CompletableFuture.failedFuture(new TransactionConflictException(errorMsg));
         }
 
         handleCumulativeAck(txnID, position);
-        completableFuture.complete(null);
+        return CompletableFuture.completedFuture(null);
     }
 
     @Override
@@ -665,8 +647,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             CompletableFuture<Void> marksAppended = hasCumulativeAck
                     ? pendingAckStore.appendAbortMark(txnId, AckType.Cumulative)
                     : CompletableFuture.completedFuture(null);
-            // The mark is also written without any acks: the store may have the record of an ack that was rejected,
-            // which a replay could restore.
+            // The mark is also written without any acks: older versions wrote records of rejected acks too, and a
+            // replay could restore one.
             if (!hasCumulativeAck || hasIndividualAcks) {
                 marksAppended = marksAppended.thenCompose(__ ->
                         pendingAckStore.appendAbortMark(txnId, AckType.Individual));
@@ -690,8 +672,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     }
 
     /**
-     * Releases both kinds of acks, also a kind that the transaction didn't have when the abort started: the record of
-     * an ack may have been in progress, and is then completed before the mark.
+     * Releases both kinds of acks, also a kind that the transaction didn't have when the abort started: an ack may have
+     * been accepted while the marks were written.
      *
      * <p>The subscription and its dispatcher must not be called while holding the lock of this handle. The dispatcher
      * holds its own lock when it acknowledges a message that it skips, for example an aborted one, and that ack takes

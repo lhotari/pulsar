@@ -115,25 +115,32 @@ public class PendingAckHandleImplThreadingTest {
     }
 
     @Test
-    public void testAppendCompletedOnAnotherThreadIsAppliedOnPinnedExecutor() throws Exception {
+    public void testAckIsReservedAndCompletedOnPinnedExecutor() throws Exception {
         CompletableFuture<Void> appended = new CompletableFuture<>();
         when(store.appendIndividualAck(any(), anyList())).thenReturn(appended);
         TxnID txnID = new TxnID(1, 1);
-        CompletableFuture<Void> ackFuture = handle.individualAcknowledgeMessage(txnID, positions(5, 1));
-        verify(store, timeout(10000)).appendIndividualAck(eq(txnID), anyList());
-
+        CompletableFuture<Void> ackFuture;
         CountDownLatch release = blockPinnedExecutor();
+        try {
+            ackFuture = handle.individualAcknowledgeMessage(txnID, positions(5, 1));
+            assertThat(handle.getStats(false).ongoingTxnSize)
+                    .as("The ack must not be reserved on the caller's thread").isEqualTo(0);
+        } finally {
+            release.countDown();
+        }
+        verify(store, timeout(10000)).appendIndividualAck(eq(txnID), anyList());
+        assertThat(handle.getStats(false).ongoingTxnSize)
+                .as("The ack must be reserved before its record is written").isEqualTo(1);
+
+        release = blockPinnedExecutor();
         try {
             // Completed here, as the store's own thread would.
             appended.complete(null);
-            assertThat(handle.getStats(false).ongoingTxnSize)
-                    .as("The ack must not be applied on the store's thread").isEqualTo(0);
-            assertThat(ackFuture).isNotDone();
+            assertThat(ackFuture).as("The ack must not be completed on the store's thread").isNotDone();
         } finally {
             release.countDown();
         }
         ackFuture.get(10, TimeUnit.SECONDS);
-        assertThat(handle.getStats(false).ongoingTxnSize).isEqualTo(1);
     }
 
     @Test
@@ -316,6 +323,37 @@ public class PendingAckHandleImplThreadingTest {
 
         verify(subscription).acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any());
         assertThat(handle.getStats(false).ongoingTxnSize).isEqualTo(0);
+    }
+
+    /** The callbacks of an ack belong to the consumer and the connection. */
+    @Test
+    public void testAckIsCompletedWithoutHoldingLock() throws Exception {
+        TxnID txnID = new TxnID(1, 6);
+        TxnID failingTxnID = new TxnID(1, 7);
+        when(store.appendIndividualAck(eq(txnID), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendIndividualAck(eq(failingTxnID), anyList()))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("injected")));
+
+        List<CompletableFuture<Void>> acks;
+        List<CompletableFuture<Void>> callbacks;
+        CountDownLatch release = blockPinnedExecutor();
+        try {
+            // Accepted, failed to be written, and rejected
+            acks = List.of(handle.individualAcknowledgeMessage(txnID, positions(5, 6)),
+                    handle.individualAcknowledgeMessage(failingTxnID, positions(5, 7)),
+                    handle.individualAcknowledgeMessage(failingTxnID, positions(5, 6)));
+            // Registered before the acks are completed, so that they run on the thread that completes them
+            callbacks = acks.stream().map(ack -> ack.handle((__, e) -> assertLockNotHeld())).toList();
+        } finally {
+            release.countDown();
+        }
+
+        for (CompletableFuture<Void> callback : callbacks) {
+            callback.get(10, TimeUnit.SECONDS);
+        }
+        assertThat(acks.get(0)).isCompleted();
+        assertThat(acks.get(1)).isCompletedExceptionally();
+        assertThat(acks.get(2)).isCompletedExceptionally();
     }
 
     private Void assertLockNotHeld() {

@@ -498,7 +498,9 @@ public class PendingAckPersistentTest extends TransactionTestBase {
     @Test
     public void cumulativePendingAckReplayTest() throws Exception {
         int messageCount = 1000;
-        getPulsarServiceList().get(0).getConfig().setTransactionPendingAckLogIndexMinLag(4 * messageCount + 2);
+        // The log has the acks and the mark of the aborted transaction, then those of the committed one. With this lag,
+        // it can be trimmed up to the last ack. Rejected acks have no records.
+        getPulsarServiceList().get(0).getConfig().setTransactionPendingAckLogIndexMinLag(2 * messageCount + 1);
         getPulsarServiceList().get(0).getConfiguration().setManagedLedgerDefaultMarkDeleteRateLimit(10);
         String subName = "cumulative-test";
         // Each transactional ack is an add to the pending ack log: don't make every add sleep 1 ms
@@ -585,10 +587,9 @@ public class PendingAckPersistentTest extends TransactionTestBase {
 
         ManagedCursor managedCursor = (ManagedCursor) field.get(pendingAckStoreCompletableFuture.get());
 
-        // in order to check out the pending ack cursor is clear whether or not.
-        Awaitility.await()
-                .until(() -> (managedCursor.getMarkDeletedPosition())
-                        .compareTo(managedCursor.getManagedLedger().getLastConfirmedEntry()) == 0);
+        // in order to check out the pending ack cursor is clear whether or not. The mark of the commit stays.
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(1, managedCursor.getNumberOfEntriesInBacklog(true)));
     }
 
     @Test
