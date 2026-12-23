@@ -1954,6 +1954,31 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    /** An earlier layout brings a sealed segment back, which refuses the message each time. */
+    @Test(dataProvider = "booleans")
+    public void aMessageRefusedAgainByASegmentThatIsBackDoesNotWaitWithoutEnd(boolean laterLayoutComes) {
+        create(L0);
+        var a1 = send(KEY_A, "a1");
+        applyLayout(L1, L0);
+        applyLayout(L0, L1);
+        complete(0, new TopicTerminatedException("sealed"));
+        assertThat(values(0)).containsExactly("a1", "a1");
+        complete(0, new TopicTerminatedException("sealed"));
+        assertThat(producer.waitingSendCount()).isEqualTo(1);
+        assertThat(a1).isNotDone();
+        if (laterLayoutComes) {
+            applyLayout(L1, L0);
+            assertThat(values(1)).containsExactly("a1");
+            completeAll();
+            assertThat(a1).isCompleted();
+        } else {
+            producer.checkRetirement(0, 10);
+            assertThat(a1).isCompletedExceptionally();
+        }
+        assertThat(producer.flushAsync()).isDone();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
     /** The queue is being worked off when its segment is dropped and comes back, and waits when it's dropped again. */
     @Test
     public void aQueueOfASegmentThatIsDroppedAgainDoesNotWaitForItsRegistration() {

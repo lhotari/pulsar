@@ -643,8 +643,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
          */
         volatile boolean dropped;
         /**
-         * Whether a layout has dropped the segment while it was retiring. Not reset if the segment comes back: the refused
-         * messages have got a layout to be routed by. If the segment refuses them again, they wait anew.
+         * Whether a layout has dropped the segment while it was retiring. Not reset if the segment comes back: the
+         * refused messages have got a layout to be routed by. If the segment refuses them again, a new retirement
+         * starts, with its own checks.
          */
         boolean replaced;
         /** Whether the warning about sends with an unknown outcome was logged. */
