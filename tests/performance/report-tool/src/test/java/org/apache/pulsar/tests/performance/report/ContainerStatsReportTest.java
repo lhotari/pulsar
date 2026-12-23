@@ -69,15 +69,17 @@ public class ContainerStatsReportTest {
                         + "12000,90.0,3.0,2.0,600.0,60.0\n");
         StringBuilder report = new StringBuilder();
 
-        ContainerStatsReport.append(report, run, 10_000, 12_000, 1_000_000);
+        ContainerStatsReport.append(report, run, 10_000, 12_000, 12_500, 1_000_000);
 
         assertThat(report.toString())
                 .contains("## Containers")
                 .contains("the Docker engine host's CPUs were 85.0 % busy and 2.0 % waiting for I/O on average; "
                         + "disk nvme0n1 read 1 MB/s and wrote 500 MB/s, busy 50.0 %")
-                // 3 CPUs on average for 2 s, over one million messages
-                .contains("| broker-0 | 3.00 | 6.0 | 2,000 | 200 | 20 | 10 |")
-                .contains("| **All containers** | 4.00 | 8.0 | 2,500 | 210 | 22 | 11 |")
+                // 3 CPUs on average for 2 s, over one million messages, and 9 CPUs for the 0.5 s to the last receipt
+                .contains("| broker-0 | 3.00 | 6.0 | 10.5 | 2,000 | 200 | 20 | 10 |")
+                // bookie-0 has no row after the measurement, as a container that exited
+                .contains("| bookie-0 | 1.00 | 2.0 | 2.0 | 500")
+                .contains("| **All containers** | 4.00 | 8.0 | 12.5 | 2,500 | 210 | 22 | 11 |")
                 // 6 G cycles in 3 s of CPU per second; 10 G instructions; 5 M LLC misses of 20 M references
                 .contains("| broker-0 | 2.00 | 1.67 | 0.50 | 25.0 | 4.00 | 1.00 |")
                 // bookie-0's host has no CPU counters, so its efficiency columns are empty
@@ -89,12 +91,30 @@ public class ContainerStatsReportTest {
                 .isEqualTo(1.667);
         assertThat(summary.path("containers").path("bookie-0").has("instructionsPerCycle")).isFalse();
         assertThat(summary.path("allContainers").path("cpuSecondsPerMillionMessages").asDouble()).isEqualTo(8.0);
+        assertThat(summary.path("allContainers").path("cpuSecondsPerMillionMessagesUntilLastReceipt").asDouble())
+                .isEqualTo(12.5);
+    }
+
+    @Test
+    public void leavesTheCpuUseUntilTheLastReceiptOutWhenItIsUnknown() throws IOException {
+        Files.writeString(run.resolve(RunReport.CONTAINER_STATS_FILE), RunReport.CONTAINER_STATS_HEADER + "\n"
+                + "11000,broker-0,2.000,1000.0,100.0\n12000,broker-0,4.000,3000.0,300.0\n");
+        // the sampling ended before the last receipt, and no receipt was recorded
+        for (long lastReceipt : new long[] {20_000, 0}) {
+            StringBuilder report = new StringBuilder();
+            ContainerStatsReport.append(report, run, 10_000, 12_000, lastReceipt, 1_000_000);
+            assertThat(report.toString()).contains("| broker-0 | 3.00 | 6.0 |  | 2,000 | 200 |");
+            JsonNode broker = new ObjectMapper().readTree(run.resolve(RunReport.CONTAINER_SUMMARY_FILE).toFile())
+                    .at("/containers/broker-0");
+            assertThat(broker.has("cpuSecondsPerMillionMessages")).isTrue();
+            assertThat(broker.has("cpuSecondsPerMillionMessagesUntilLastReceipt")).isFalse();
+        }
     }
 
     @Test
     public void appendsNothingWithoutTheFiles() throws IOException {
         StringBuilder report = new StringBuilder();
-        ContainerStatsReport.append(report, run, 0, 1_000, 1);
+        ContainerStatsReport.append(report, run, 0, 1_000, 1_000, 1);
         assertThat(report).isEmpty();
         assertThat(run.resolve(RunReport.CONTAINER_SUMMARY_FILE)).doesNotExist();
     }

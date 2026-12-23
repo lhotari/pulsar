@@ -73,6 +73,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.tests.integration.containers.BrokerContainer;
 import org.apache.pulsar.tests.integration.containers.CSContainer;
 import org.apache.pulsar.tests.integration.containers.PulsarContainer;
@@ -310,6 +311,10 @@ public class PerformanceLauncher implements Callable<Integer> {
         if (workload.path("topics").path("scalable").isObject() && (remote != null || offloadSettings != null)) {
             throw new IllegalArgumentException("topics.scalable doesn't support cluster.remote or offload");
         }
+        TopicStatsSettings topicStatsSettings = TopicStatsSettings.read(resolved.path("topicStats"),
+                workload.path("topics").path("scalable").isObject());
+        topicStatsSettings.check(remote != null, IotScenario.Applications.LATEST_STATE_MODE.equals(
+                workload.path("applications").path("mode").asText()));
         if (offloadSettings != null) {
             offloadSettings.checkTopics(workload.path("topics").path("prefix").textValue());
         }
@@ -545,8 +550,8 @@ public class PerformanceLauncher implements Callable<Integer> {
         GenericContainer<?> consumer = null;
         GenericContainer<?> producer = null;
         TopicStatsSampler topicStatsSampler = null;
-        // With scalable topics, instead of the topic stats sampler
-        SegmentStatsSampler segmentStatsSampler = null;
+        // With topicStats.source: metrics, instead of the topic stats sampler
+        MetricsStatsSampler metricsStatsSampler = null;
         ScalableTopicLayouts layouts = null;
         TopicStatsSampler remoteTopicStatsSampler = null;
         ProgressMonitor progress = null;
@@ -673,9 +678,13 @@ public class PerformanceLauncher implements Callable<Integer> {
                 status(String.format(Locale.ROOT, "Started the remote applications in %.0f s",
                         (System.nanoTime() - remoteApplicationsStart) / 1e9));
             }
-            if (iotScenario.scalable()) {
-                segmentStatsSampler = startSegmentStatsSampler(cluster, adminToken, iotScenario, runOutput);
-            } else {
+            if (layouts != null) {
+                recordConsumers(cluster, adminToken, layouts, iotScenario);
+            }
+            if (TopicStatsSettings.METRICS.equals(topicStatsSettings.source())) {
+                metricsStatsSampler = startMetricsStatsSampler(cluster, adminToken, iotScenario, layouts,
+                        topicStatsSettings.intervalSeconds(), runOutput);
+            } else if (TopicStatsSettings.ADMIN.equals(topicStatsSettings.source())) {
                 topicStatsSampler = startTopicStatsSampler(cluster, adminToken, iotScenario, runOutput,
                         remoteCluster != null, TopicStatsSampler.FILE_NAME);
             }
@@ -691,11 +700,11 @@ public class PerformanceLauncher implements Callable<Integer> {
                         offloadSettings != null, runOutput, coordinationDirectory, runId, PerformanceLauncher::status);
             }
             TopicStatsSampler backlogSource = topicStatsSampler;
-            SegmentStatsSampler segmentBacklogSource = segmentStatsSampler;
+            MetricsStatsSampler metricsBacklogSource = metricsStatsSampler;
             progress = new ProgressMonitor(loader.mapper(), System.out,
                     workload.path("payload").path("size").intValue(),
                     applications, () -> backlogSource != null ? backlogSource.latestBacklog()
-                    : segmentBacklogSource != null ? segmentBacklogSource.latestBacklog() : null);
+                    : metricsBacklogSource != null ? metricsBacklogSource.latestBacklog() : null);
             GenericContainer<?> runningConsumer = consumer;
             progress.follow(APPLICATIONS_DIRECTORY, controlUrl(consumer), runningConsumer::isRunning);
             if (remoteConsumer != null) {
@@ -808,7 +817,10 @@ public class PerformanceLauncher implements Callable<Integer> {
                 // Taken, so that a failure below doesn't record them again
                 ScalableTopicLayouts recorded = layouts;
                 layouts = null;
+                writeMessagesPerPartition(cluster, recorded.segmentNames(), runOutput);
                 recorded.verifyUnchanged();
+            } else if (iotScenario.topics().partitioned()) {
+                writeMessagesPerPartition(cluster, partitionNames(iotScenario), runOutput);
             }
             status("Every application has received every message; verifying the device sequences");
             verifyStates(runOutput, runOutput.resolve(APPLICATIONS_DIRECTORY), workload, applications);
@@ -853,7 +865,7 @@ public class PerformanceLauncher implements Callable<Integer> {
             ProgressMonitor progressToClose = progress;
             TopicStatsSampler topicStatsToClose = topicStatsSampler;
             TopicStatsSampler remoteTopicStatsToClose = remoteTopicStatsSampler;
-            SegmentStatsSampler segmentStatsToClose = segmentStatsSampler;
+            MetricsStatsSampler metricsStatsToClose = metricsStatsSampler;
             Thread gateToStop = measurementGate;
             JoinPreparation joinPreparationToClose = joinPreparation;
             shutDown("stopping the join preparation", () -> {
@@ -880,9 +892,9 @@ public class PerformanceLauncher implements Callable<Integer> {
                     topicStatsToClose.close();
                 }
             });
-            shutDown("closing the segment stats sampler", () -> {
-                if (segmentStatsToClose != null) {
-                    segmentStatsToClose.close();
+            shutDown("closing the metrics stats sampler", () -> {
+                if (metricsStatsToClose != null) {
+                    metricsStatsToClose.close();
                 }
             });
             shutDown("closing the remote topic stats sampler", () -> {
@@ -1356,16 +1368,64 @@ public class PerformanceLauncher implements Callable<Integer> {
     }
 
     /** Starts sampling the stats of the scalable topics' segments, without which the run goes on, as the others'. */
-    private static SegmentStatsSampler startSegmentStatsSampler(PulsarCluster cluster, String adminToken,
-                                                                IotScenario scenario, Path runOutput) {
+    private static MetricsStatsSampler startMetricsStatsSampler(PulsarCluster cluster, String adminToken,
+                                                                IotScenario scenario, ScalableTopicLayouts layouts,
+                                                                int intervalSeconds, Path runOutput) {
         try {
-            return SegmentStatsSampler.start(cluster.getBrokers().stream().map(BrokerContainer::getHttpServiceUrl)
-                            .toList(), adminToken, scenario.topicNames(),
+            MetricsStatsSampler.Names currentNames = null;
+            if (scenario.scalable() && scenario.topics().scalable().autoScale()) {
+                String url = cluster.getHttpServiceUrl();
+                currentNames = topic -> {
+                    try (PulsarAdmin admin = JwtSettings.adminBuilder(url, adminToken)
+                            .connectionTimeout(5, TimeUnit.SECONDS).readTimeout(5, TimeUnit.SECONDS).build()) {
+                        return ScalableTopicLayouts.layout(topic, admin.scalableTopics().getMetadata(topic)).names();
+                    }
+                };
+            }
+            MetricsStatsSampler sampler = new MetricsStatsSampler(brokerHttpUrls(cluster), intervalSeconds,
+                    layouts != null ? layouts.segmentNames() : partitionNames(scenario), currentNames,
                     IntStream.range(0, scenario.applicationCount()).mapToObj(scenario::subscriptionName).toList(),
                     runOutput);
+            sampler.start();
+            return sampler;
         } catch (Exception e) {
-            System.out.println("Segment stats sampling is off for this run: " + e);
+            System.out.println("Topic stats sampling is off for this run: " + e);
             return null;
+        }
+    }
+
+    private static List<String> brokerHttpUrls(PulsarCluster cluster) {
+        return cluster.getBrokers().stream().map(BrokerContainer::getHttpServiceUrl).toList();
+    }
+
+    /** Each topic's partitions, or the topic itself when it isn't partitioned. */
+    static Map<String, List<String>> partitionNames(IotScenario scenario) {
+        Map<String, List<String>> names = new LinkedHashMap<>();
+        for (String topic : scenario.topicNames()) {
+            names.put(topic, scenario.topics().partitioned()
+                    ? IntStream.range(0, scenario.topics().partitions())
+                    .mapToObj(partition -> TopicName.get(topic).getPartition(partition).toString()).toList()
+                    : List.of(topic));
+        }
+        return names;
+    }
+
+    // Diagnostics: the run, whose deliveries are checked, doesn't fail with them
+    private static void writeMessagesPerPartition(PulsarCluster cluster, Map<String, List<String>> names,
+                                                  Path runOutput) throws InterruptedException {
+        try {
+            MetricsStatsSampler.writeMessagesPerPartition(brokerHttpUrls(cluster), names, runOutput);
+        } catch (IOException | RuntimeException e) {
+            status("Couldn't read the messages of each partition: " + e);
+        }
+    }
+
+    private static void recordConsumers(PulsarCluster cluster, String adminToken, ScalableTopicLayouts layouts,
+                                        IotScenario scenario) throws InterruptedException {
+        try (PulsarAdmin admin = JwtSettings.adminBuilder(cluster.getHttpServiceUrl(), adminToken).build()) {
+            layouts.recordConsumers(admin, scenario.applicationCount(), scenario.podsPerApplication());
+        } catch (IOException | PulsarAdminException e) {
+            status("Couldn't read the consumers' segments: " + e);
         }
     }
 

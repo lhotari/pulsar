@@ -34,12 +34,15 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.LongSummaryStatistics;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -75,6 +78,11 @@ public final class RunReport {
             "epochMillis,topic,subscription,msgBacklog,msgInCounter,msgOutCounter,msgInReplay";
     /** With scalable topics, each topic's epoch and segments before and after the workloads. */
     public static final String SCALABLE_TOPICS_FILE = "scalable-topics.json";
+    /** The messages published to each partition of the partitioned topics, or segment of the scalable ones. */
+    public static final String MESSAGES_PER_PARTITION_FILE = "messages-per-partition.csv";
+    public static final String MESSAGES_PER_PARTITION_HEADER = "topic,partition,messages";
+    /** With the topic stats sampled from the brokers' metrics, how often and what the requests took. */
+    public static final String TOPIC_STATS_SAMPLING_FILE = "topic-stats-sampling.json";
     /**
      * With offloading, each topic's ledgers and how many of them the brokers had offloaded, when the late applications
      * joined (phase {@code join}) and at the run's end (phase {@code end}).
@@ -164,6 +172,7 @@ public final class RunReport {
             REPLICATION_STATS_FILE, REMOTE_APPLICATIONS_DIRECTORY + "/" + CONTAINER_LOG,
             REMOTE_APPLICATIONS_DIRECTORY + "/" + CLIENT_LOG);
     // Less than any sampled value
+    private static final String SEGMENT_DOMAIN = "segment://";
     private static final long MISSING_STAT = Long.MIN_VALUE;
     private static final String MEASUREMENT_RECORDING_SUFFIX = ".measurement.jfr";
     private static final DateTimeFormatter FOOTER_START = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -356,10 +365,32 @@ public final class RunReport {
      *               before they were
      */
     record Samples(long[] epochMillis, double[] published, Map<String, double[]> dispatched,
-                   Map<String, double[]> backlog, Map<String, double[]> replay) {
+                   Map<String, double[]> backlog, Map<String, double[]> replay, Map<String, Integer> firstRounds) {
         Samples(long[] epochMillis, double[] published, Map<String, double[]> dispatched,
                 Map<String, double[]> backlog) {
-            this(epochMillis, published, dispatched, backlog, Map.of());
+            this(epochMillis, published, dispatched, backlog, Map.of(), Map.of());
+        }
+
+        /**
+         * The sum of all subscriptions' values, unknown, NaN, in a round where one of them is unknown. A subscription
+         * counts from the first round that has it, since it doesn't exist before.
+         */
+        double[] total(Map<String, double[]> bySubscription) {
+            double[] total = nanArray(epochMillis.length);
+            for (int round = 0; round < total.length; round++) {
+                double sum = 0;
+                boolean any = false;
+                for (Map.Entry<String, double[]> values : bySubscription.entrySet()) {
+                    if (round >= firstRounds.getOrDefault(values.getKey(), 0)) {
+                        sum += values.getValue()[round];
+                        any = true;
+                    }
+                }
+                if (any) {
+                    total[round] = sum;
+                }
+            }
+            return total;
         }
     }
 
@@ -407,6 +438,7 @@ public final class RunReport {
         appendLatency(report, runDirectory, run, consumerHistograms, measurementStart);
         appendRemoteApplications(report, runDirectory, run.workload(), mapper);
         appendScalableTopics(report, runDirectory, mapper);
+        appendMessagesPerPartition(report, runDirectory);
         if (samples != null) {
             appendTopicStats(report, runDirectory, samples, measurementStart, measurementEnd,
                     run.cooldowns(), chartFooter(run.info(), run.finished()));
@@ -416,7 +448,7 @@ public final class RunReport {
                     chartFooter(run.info(), run.finished()));
         }
         ContainerStatsReport.append(report, runDirectory, measurementStart, measurementEnd,
-                producer.path("measurementMessages").asLong());
+                lastMeasuredReceipt(consumers), producer.path("measurementMessages").asLong());
         appendMetrics(report, runDirectory, mapper);
         appendHeapDumps(report, runDirectory);
         appendFiles(report, runDirectory, run.workload());
@@ -897,12 +929,17 @@ public final class RunReport {
         }
     }
 
+    /** When the slowest application received its last measured message, or 0 when none recorded it. */
+    private static long lastMeasuredReceipt(List<JsonNode> consumers) {
+        return consumers.stream().mapToLong(consumer -> consumer.path("lastMeasurementMessageReceivedEpochMs")
+                .asLong()).max().orElse(0);
+    }
+
     private static void appendThroughput(StringBuilder report, JsonNode producer, List<JsonNode> consumers) {
         long measured = producer.path("measurementMessages").asLong();
         long start = producer.path("measurementStartEpochMs").asLong();
         long end = producer.path("measurementEndEpochMs").asLong();
-        long lastReceived = consumers.stream().mapToLong(c -> c.path("lastMeasurementMessageReceivedEpochMs")
-                .asLong()).max().orElse(end);
+        long lastReceived = consumers.isEmpty() ? end : lastMeasuredReceipt(consumers);
         report.append("\n## Throughput\n\n| Measure | Value |\n|---|---:|\n")
                 .append(row("Gateways' throughput", String.format(Locale.ROOT, "%,.0f msg/s",
                         producer.path("messagesPerSecond").asDouble())))
@@ -1313,21 +1350,93 @@ public final class RunReport {
                     .append(layoutColumns(topic.path("before"))).append(" | ")
                     .append(layoutColumns(topic.path("after"))).append(" |\n");
         }
+        report.append("\nEach consumer's segments, by ID, when the gateways started. Consumers share a segment when")
+                .append(" several have it: queue consumers have every segment, and stream consumers share one only")
+                .append(" when it has several entry buckets.\n\n| Topic | Subscription | Consumer | Segments |\n")
+                .append("|---|---|---|---|\n");
+        for (JsonNode topic : recorded.path("topics")) {
+            if (!topic.path("consumers").isObject()) {
+                report.append("| `").append(topic.path("topic").asText()).append("` | not recorded | | |\n");
+            }
+            topic.path("consumers").properties().forEach(subscription -> subscription.getValue().properties()
+                    .forEach(consumer -> {
+                        List<String> ids = new ArrayList<>();
+                        consumer.getValue().forEach(id -> ids.add(id.asText()));
+                        report.append("| `").append(topic.path("topic").asText()).append("` | `")
+                                .append(subscription.getKey()).append("` | `").append(consumer.getKey())
+                                .append("` | ").append(ids.size()).append(" (").append(String.join(", ", ids))
+                                .append(") |\n");
+                    }));
+        }
     }
 
-    // A layout's epoch and segments, such as "2 | 3 active (1, 2, 3), 1 sealed (0)"
+    /**
+     * How evenly the messages of each topic spread over its partitions or segments, from the counters that the
+     * launcher read after the run.
+     */
+    static void appendMessagesPerPartition(StringBuilder report, Path runDirectory) throws IOException {
+        Path file = runDirectory.resolve(MESSAGES_PER_PARTITION_FILE);
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        Map<String, List<Long>> messages = new LinkedHashMap<>();
+        for (String line : Files.readAllLines(file).stream().skip(1).toList()) {
+            String[] fields = line.split(",", -1);
+            messages.computeIfAbsent(fields[0], topic -> new ArrayList<>()).add(parseStat(fields[2]));
+        }
+        report.append("\n## Messages per partition\n\nThe messages, warmup included, that the gateways published to")
+                .append(" each partition of a partitioned topic, or segment of a scalable one, from the brokers'")
+                .append(" counters after the run ([all of them](").append(MESSAGES_PER_PARTITION_FILE)
+                .append(")). A counter starts over when a broker loads the topic again, and a segment that was split")
+                .append(" or merged has only the messages from before, and is missing, with its messages, once the")
+                .append(" broker has deleted it.\n\n| Topic | Partitions or segments |")
+                .append(" Messages | Minimum | Mean | Maximum | Maximum / mean |")
+                .append("\n|---|---:|---:|---:|---:|---:|---:|\n");
+        messages.forEach((topic, counts) -> {
+            report.append("| `").append(topic).append("` | ").append(counts.size()).append(" | ");
+            if (counts.contains(MISSING_STAT)) {
+                long unknown = counts.stream().filter(count -> count == MISSING_STAT).count();
+                report.append("unknown for ").append(unknown).append(" | | | | |\n");
+                return;
+            }
+            LongSummaryStatistics stats = counts.stream().mapToLong(Long::longValue).summaryStatistics();
+            report.append(String.format(Locale.ROOT, "%,d | %,d | %,.0f | %,d | %s |%n", stats.getSum(),
+                    stats.getMin(), stats.getAverage(), stats.getMax(), stats.getSum() == 0 ? ""
+                            : String.format(Locale.ROOT, "%.3f", stats.getMax() / stats.getAverage())));
+        });
+    }
+
+    // A layout's epoch and segments, such as "2 | 3 active (1, 2, 3), 1 sealed (0); entry buckets per segment: 1"
     private static String layoutColumns(JsonNode layout) {
         if (!layout.isObject()) {
             return "not recorded | not recorded";
         }
         Map<String, List<String>> segments = new TreeMap<>();
+        TreeSet<Integer> buckets = new TreeSet<>();
         for (JsonNode segment : layout.path("segments")) {
+            buckets.add(segment.path("entryBuckets").asInt());
             segments.computeIfAbsent(segment.path("state").asText().toLowerCase(Locale.ROOT),
                     state -> new ArrayList<>()).add(segment.path("segmentId").asText());
         }
         return layout.path("epoch").asLong() + " | " + segments.entrySet().stream()
                 .map(state -> state.getValue().size() + " " + state.getKey() + " ("
-                        + String.join(", ", state.getValue()) + ")").collect(Collectors.joining(", "));
+                        + String.join(", ", state.getValue()) + ")").collect(Collectors.joining(", "))
+                + "; entry buckets per segment: " + (buckets.first().equals(buckets.last()) ? buckets.first()
+                : buckets.first() + " to " + buckets.last());
+    }
+
+    // Where the topic stats come from, and what sampling the brokers' metrics took
+    private static String sampling(Path runDirectory) throws IOException {
+        Path file = runDirectory.resolve(TOPIC_STATS_SAMPLING_FILE);
+        if (!Files.isRegularFile(file)) {
+            return "the broker's topic stats once per second, or every topics / 100 seconds with more than 100 topics";
+        }
+        JsonNode sampling = new ObjectMapper().readTree(file.toFile());
+        return String.format(Locale.ROOT, "the brokers' Prometheus metrics %d s after the previous sample (%d samples"
+                        + " of %,d kB, which took %d ms on average and %d ms at most, %d failed requests)",
+                sampling.path("intervalSeconds").asInt(), sampling.path("samples").asInt(),
+                sampling.path("meanBytes").asLong() / 1000, sampling.path("meanMillis").asLong(),
+                sampling.path("maxMillis").asLong(), sampling.path("failures").asInt());
     }
 
     private static void appendTopicStats(StringBuilder report, Path runDirectory, Samples samples,
@@ -1349,8 +1458,8 @@ public final class RunReport {
                 totalDispatched[round] += rates[round];
             }
         }
-        report.append("\n## Backlog and rates\n\nSampled from the broker's topic stats once per second, or every"
-                + " topics / 100 seconds with more than 100 topics; the rates are the deltas of its message counters"
+        report.append("\n## Backlog and rates\n\nSampled from ").append(sampling(runDirectory))
+                .append("; the rates are the deltas of its message counters"
                 + " per second between samples, and a sampled maximum is not the exact peak between samples."
                 + " The backlogs are in entries, as the broker counts them: a batch counts once, however many"
                 + " messages it has. The rates are those of the whole seconds within the measurement (0 to ")
@@ -1358,8 +1467,8 @@ public final class RunReport {
                 .append(" s), leaving out its first and last second, where the gateways start and finish. The")
                 .append(" [sampled topic stats](").append(TOPIC_STATS_FILE).append(") are a CSV file.")
                 .append(Files.isRegularFile(runDirectory.resolve(SCALABLE_TOPICS_FILE))
-                        ? " A scalable topic's stats are those of its segments, sampled from the brokers' metrics once"
-                        + " per second; a sum that lacks a segment's stats is left out." : "")
+                        ? " A scalable topic's stats are those of its segments." : "")
+                .append(" A sum that lacks a topic's stats is left out.")
                 .append("\n\n")
                 .append("| Measure | Median | Minimum |\n|---|---:|---:|\n")
                 .append(rateRow("Published msg/s", samples.published(), seconds, finished))
@@ -1784,6 +1893,15 @@ public final class RunReport {
         Map<String, double[]> dispatched = new TreeMap<>();
         Map<String, double[]> backlog = new TreeMap<>();
         Map<String, double[]> replay = new TreeMap<>();
+        Map<String, Integer> firstRounds = new HashMap<>();
+        // The topics of each subscription that a round must have, or its sums would be partial
+        Map<String, Set<String>> expected = new HashMap<>();
+        Map<List<String>, Integer> lastRounds = new HashMap<>();
+        for (int round = 0; round < rounds; round++) {
+            for (List<String> key : subscriptions.get(epochs[round]).keySet()) {
+                lastRounds.put(key, round);
+            }
+        }
         for (int round = 0; round < rounds; round++) {
             Map<List<String>, long[]> current = subscriptions.get(epochs[round]);
             Map<String, Double> backlogs = new HashMap<>();
@@ -1795,6 +1913,27 @@ public final class RunReport {
                     replays.merge(subscription, statOrNaN(entry.getValue()[2]), Double::sum);
                 }
                 dispatched.computeIfAbsent(subscription, k -> nanArray(rounds));
+                firstRounds.putIfAbsent(subscription, round);
+                expected.computeIfAbsent(subscription, k -> new HashSet<>()).add(entry.getKey().get(0));
+            }
+            // A topic that this round couldn't sample makes the sums unknown. Only a segment goes away for good, once
+            // it's sealed and drained
+            for (Map.Entry<String, Set<String>> topics : expected.entrySet()) {
+                String subscription = topics.getKey();
+                for (Iterator<String> topic = topics.getValue().iterator(); topic.hasNext();) {
+                    List<String> key = List.of(topic.next(), subscription);
+                    if (current.containsKey(key)) {
+                        continue;
+                    }
+                    if (key.get(0).startsWith(SEGMENT_DOMAIN) && lastRounds.get(key) < round) {
+                        topic.remove();
+                    } else {
+                        backlogs.put(subscription, Double.NaN);
+                        if (hasReplay) {
+                            replays.put(subscription, Double.NaN);
+                        }
+                    }
+                }
             }
             for (Map.Entry<String, Double> sum : backlogs.entrySet()) {
                 backlog.computeIfAbsent(sum.getKey(), k -> nanArray(rounds))[round] = sum.getValue();
@@ -1811,17 +1950,27 @@ public final class RunReport {
             if (previousIn.keySet().equals(currentIn.keySet()) && !previousIn.containsValue(MISSING_STAT)
                     && !currentIn.containsValue(MISSING_STAT)) {
                 long delta = 0;
+                boolean restarted = false;
                 for (Map.Entry<String, Long> entry : currentIn.entrySet()) {
-                    delta += entry.getValue() - previousIn.get(entry.getKey());
+                    long topicDelta = entry.getValue() - previousIn.get(entry.getKey());
+                    // The counter restarted, for example after the topic was reloaded, which the other topics' deltas
+                    // would hide in the sum
+                    restarted |= topicDelta < 0;
+                    delta += topicDelta;
                 }
-                // A negative delta means a counter restarted, for example after a topic was reloaded.
-                published[round] = delta >= 0 ? delta / elapsed : Double.NaN;
+                published[round] = restarted ? Double.NaN : delta / elapsed;
             }
             // A subscription's rate is known when every one of its topics has a rate, so that a partial sum isn't
             // mistaken for a drop in the rate
             Map<List<String>, long[]> previous = subscriptions.get(epochs[round - 1]);
             Map<String, Double> rates = new HashMap<>();
             Set<String> incomplete = new HashSet<>();
+            // The messages of a topic that only the previous round has are missing from this round's sum
+            for (List<String> key : previous.keySet()) {
+                if (!current.containsKey(key)) {
+                    incomplete.add(key.get(1));
+                }
+            }
             for (Map.Entry<List<String>, long[]> entry : current.entrySet()) {
                 String subscription = entry.getKey().get(1);
                 long[] before = previous.get(entry.getKey());
@@ -1837,7 +1986,7 @@ public final class RunReport {
                 }
             }
         }
-        return new Samples(epochs, published, dispatched, backlog, replay);
+        return new Samples(epochs, published, dispatched, backlog, replay, firstRounds);
     }
 
     // An empty column is a value that the sampler couldn't read, which mustn't pass for 0

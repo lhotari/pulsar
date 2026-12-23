@@ -21,13 +21,13 @@ package org.apache.pulsar.tests.performance.launcher;
 import static org.assertj.core.api.Assertions.assertThat;
 import org.testng.annotations.Test;
 
-public class SegmentStatsSamplerTest {
+public class BrokerMetricsTest {
     private static final String SEGMENT = "segment://public/default/iot-0/0000-ffff-0";
     private static final String TOPIC_LABELS = "cluster=\"c\",namespace=\"public/default\",topic=\"" + SEGMENT + "\"";
 
     @Test
     public void readsASegmentsStatsFromTheBrokersMetrics() {
-        SegmentStatsSampler.Metrics metrics = new SegmentStatsSampler.Metrics();
+        BrokerMetrics metrics = new BrokerMetrics();
         metrics.add("# TYPE pulsar_in_messages_total counter");
         metrics.add("pulsar_in_messages_total{" + TOPIC_LABELS + "} 1200");
         metrics.add("pulsar_subscription_back_log{" + TOPIC_LABELS + ",subscription=\"app-0\"} 30");
@@ -40,11 +40,12 @@ public class SegmentStatsSamplerTest {
 
         assertThat(metrics.row(SEGMENT, "app-0")).isEqualTo(SEGMENT + ",app-0,30,1200,1150,2");
         assertThat(metrics.backlog(SEGMENT, "app-0")).isEqualTo(30);
+        assertThat(metrics.messagesIn(SEGMENT)).isEqualTo(1200);
     }
 
     @Test
     public void leavesWhatTheMetricsDoNotHaveEmpty() {
-        SegmentStatsSampler.Metrics metrics = new SegmentStatsSampler.Metrics();
+        BrokerMetrics metrics = new BrokerMetrics();
         metrics.add("pulsar_in_messages_total{" + TOPIC_LABELS + "} 0");
 
         // the segment is loaded without the subscription, and the other one isn't loaded
