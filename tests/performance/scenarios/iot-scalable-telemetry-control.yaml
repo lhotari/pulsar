@@ -1,0 +1,42 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The control of iot-scalable-telemetry.yaml: the same telemetry on partitioned topics of 16 partitions with Shared
+# subscriptions, through the v4 client. Both scenarios run under equal conditions: string keys, which are the V5
+# client's only ones, and the same number of Pulsar clients with threads of their own, which the gateways and the pods
+# share, since V5 clients can't share threads. iot-scalable-telemetry.yaml extends it and changes only the topics' type
+# and the client. Compare runs with as many partitions here as segments there, with
+# --set workloads.iotTelemetry.topics.partitions=<n>.
+extends: iot-telemetry-partitioned.yaml
+workloads:
+  iotTelemetry:
+    devices:
+      keyType: string
+    gateways:
+      clientCount: 5
+      producer:
+        ioThreads: 4
+        listenerThreads: 4
+    applications:
+      subscriptionType: Shared
+      clientCount: 10
+      client:
+        ioThreads: 4
+        listenerThreads: 4
+        # A V5 consumer has a full receiver queue for each segment, however many it has. The v4 client's default, 50,000
+        # for all of a topic's partitions, leaves less than that to each of more than 50 partitions.
+        maxTotalReceiverQueueSize: 1000000
