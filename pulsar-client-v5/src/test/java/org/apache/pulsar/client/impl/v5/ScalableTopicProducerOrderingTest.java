@@ -1522,6 +1522,31 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    /** The v4 transaction is still open then, as the abort waits until an ack is issued. */
+    @Test
+    public void aHeldSendIsNotHandedOverAfterAnAbort() {
+        create(L0);
+        var test = new TestTransaction();
+        assertThat(test.txn.registerTopic(segmentTopic(1))).succeedsWithin(10, TimeUnit.SECONDS);
+        send(KEY_A, "a");
+        applyLayout(L1, L0);
+        var b = send(KEY_A, "b", test);
+        var c = send(KEY_A, "c");
+        List<CompletableFuture<Void>> abort = new ArrayList<>();
+        test.txn.acknowledge(v4Txn -> {
+            abort.add(test.txn.async().abort());
+            complete(0, null);
+            return CompletableFuture.completedFuture(null);
+        });
+        awaitValues(1, "c");
+        assertThat(b).failsWithin(10, TimeUnit.SECONDS).withThrowableThat()
+                .havingCause().isInstanceOf(TransactionConflictException.class);
+        assertThat(abort.get(0)).succeedsWithin(10, TimeUnit.SECONDS);
+        completeAll();
+        assertThat(c).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
     private String segmentTopic(long segmentId) {
         return segmentIds.entrySet().stream().filter(entry -> entry.getValue() == segmentId)
                 .findFirst().orElseThrow().getKey();

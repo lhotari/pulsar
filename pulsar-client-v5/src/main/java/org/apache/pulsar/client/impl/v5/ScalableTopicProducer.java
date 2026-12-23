@@ -1085,7 +1085,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                         try {
                             var message = buildV4Message(producer, queuedSend);
                             // Last, as building the message can run user code and take a while.
-                            if (queuedSend.finished.get() || failIfUpToFailed(queuedSend)) {
+                            if (queuedSend.finished.get() || failIfUpToFailed(queuedSend)
+                                    || failIfAborted(queuedSend)) {
                                 return;
                             }
                             // take() claimed this dispatch. Do not serialize v4/user/crypto code
@@ -1157,14 +1158,25 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         if (registration == null || !registration.isCompletedExceptionally()) {
             return false;
         }
-        registration.whenComplete((__, failure) -> {
-            // The application may have sent messages again after an earlier failure that covers this one.
-            for (var failedSend : claimWithWaitingSends(send, failure, true)) {
-                settle(failedSend, null, failure);
-            }
-            failIfUpToFailed(send);
-        });
+        registration.whenComplete((__, failure) -> failForTransaction(send, failure));
         return true;
+    }
+
+    /** Fail a send whose transaction was aborted while it waited: the v4 transaction may still be open. */
+    private boolean failIfAborted(PendingSend<T> send) {
+        if (send.registeredTxn == null || !send.registeredTxn.isAborting()) {
+            return false;
+        }
+        failForTransaction(send, send.registeredTxn.notOpen());
+        return true;
+    }
+
+    private void failForTransaction(PendingSend<T> send, Throwable failure) {
+        // The application may have sent messages again after an earlier failure that covers this one.
+        for (var failedSend : claimWithWaitingSends(send, failure, true)) {
+            settle(failedSend, null, failure);
+        }
+        failIfUpToFailed(send);
     }
 
     private boolean isUpToFailed(PendingSend<T> send) {

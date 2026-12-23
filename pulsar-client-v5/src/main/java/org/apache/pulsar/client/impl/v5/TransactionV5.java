@@ -70,6 +70,8 @@ final class TransactionV5 implements Transaction {
     private boolean commitDecided;
     /** The last commit, which all callers share while it isn't done. A failed one can be followed by another. */
     private CompletableFuture<Void> commitAttempt;
+    /** The last abort, shared as the last commit is. */
+    private CompletableFuture<Void> abortAttempt;
     /** Completed when {@link #pendingOperations} gets to zero; set while a commit waits for that. */
     private CompletableFuture<Void> operationsSettled;
     /** Completed when {@link #pendingAcks} gets to zero; set while an abort waits for that. */
@@ -238,6 +240,13 @@ final class TransactionV5 implements Transaction {
                 "Transaction " + v4Transaction.getTxnID() + " is not open: " + state());
     }
 
+    /** Whether the application has aborted the transaction, which the v4 transaction may not know of yet. */
+    boolean isAborting() {
+        synchronized (lock) {
+            return aborting;
+        }
+    }
+
     private boolean isV4Open() {
         return v4Transaction.getState() == org.apache.pulsar.client.api.transaction.Transaction.State.OPEN;
     }
@@ -303,29 +312,53 @@ final class TransactionV5 implements Transaction {
     }
 
     private CompletableFuture<Void> abortAsync() {
-        boolean rejected = false;
+        CompletableFuture<Void> attempt;
         CompletableFuture<Void> acks = null;
+        boolean started = false;
         synchronized (lock) {
-            if (committing) {
+            if (committing && isV4Open()) {
                 // The v4 transaction doesn't know of the commit yet, and would take the abort.
-                rejected = isV4Open();
+                attempt = null;
+            } else if (abortAttempt != null && !abortAttempt.isDone()) {
+                attempt = abortAttempt;
             } else {
-                aborting = true;
-                if (pendingAcks > 0) {
-                    if (acksIssued == null) {
-                        acksIssued = new CompletableFuture<>();
+                started = true;
+                attempt = new CompletableFuture<>();
+                abortAttempt = attempt;
+                if (!committing) {
+                    aborting = true;
+                    if (pendingAcks > 0) {
+                        acks = new CompletableFuture<>();
+                        acksIssued = acks;
                     }
-                    acks = acksIssued;
                 }
             }
         }
-        if (rejected) {
+        if (attempt == null) {
             return CompletableFuture.failedFuture(notOpen());
         }
-        // An ack that is being issued isn't known to the v4 transaction yet, and could get to the broker after it.
-        // Sends aren't waited for: they can take long, and aren't handed over once the transaction isn't open.
-        return (acks == null ? v4Transaction.abort() : acks.thenComposeAsync(__ -> v4Transaction.abort()))
-                .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
+        if (started) {
+            if (acks == null) {
+                abortV4(attempt);
+            } else {
+                // The v4 transaction doesn't know of an ack that is being issued, which could get to the broker after
+                // the abort. Issuing it can block, so the timeout of the transaction ends the wait, as for a commit.
+                // Held sends aren't waited for: they can take long, and aren't handed over any more.
+                CompletableFuture.anyOf(acks, v4Transaction.terminalState())
+                        .whenCompleteAsync((__, ___) -> abortV4(attempt));
+            }
+        }
+        return attempt.exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
+    }
+
+    private void abortV4(CompletableFuture<Void> attempt) {
+        v4Transaction.abort().whenComplete((__, failure) -> {
+            if (failure == null) {
+                attempt.complete(null);
+            } else {
+                attempt.completeExceptionally(failure);
+            }
+        });
     }
 
     /**

@@ -38,6 +38,7 @@ import java.util.function.Supplier;
 import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientException.CoordinatorNotFoundException;
 import org.apache.pulsar.client.api.v5.PulsarClientException.TransactionConflictException;
 import org.apache.pulsar.client.api.v5.Transaction.State;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -169,21 +170,67 @@ public class TransactionV5Test {
         var test = new TestTransaction();
         test.txn.registerSend();
         List<CompletableFuture<Void>> abort = new ArrayList<>();
+        List<Object> states = new ArrayList<>();
         CompletableFuture<Void> ack = new CompletableFuture<>();
         test.txn.acknowledge(v4Txn -> {
             abort.add(callOnAnotherThread(test.txn.async()::abort));
-            assertThat(test.txn.state()).isEqualTo(State.ABORTING);
-            assertThat(v4Txn.getState())
-                    .isEqualTo(org.apache.pulsar.client.api.transaction.Transaction.State.OPEN);
+            states.add(test.txn.state());
+            states.add(v4Txn.getState());
             v4Txn.registerAckOp(ack);
             return ack;
         });
+        assertThat(states).containsExactly(State.ABORTING,
+                org.apache.pulsar.client.api.transaction.Transaction.State.OPEN);
         assertThat(abort.get(0)).isNotDone();
         verify(test.coordinator, never()).abortAsync(any());
         ack.complete(null);
         // Not for the send.
         assertThat(abort.get(0)).succeedsWithin(TIMEOUT);
         verify(test.coordinator).abortAsync(any());
+    }
+
+    /** The coordinator client can block the thread that issues the ack. */
+    @Test
+    public void theTimeoutOfTheTransactionEndsAnAbortThatWaitsForAnAck() {
+        var test = new TestTransaction();
+        List<Throwable> failures = new ArrayList<>();
+        test.txn.acknowledge(v4Txn -> {
+            var abort = callOnAnotherThread(test.txn.async()::abort);
+            test.timeOut();
+            failures.add(abort.orTimeout(5, TimeUnit.SECONDS).handle((__, failure) -> failure).join());
+            return CompletableFuture.completedFuture(null);
+        });
+        assertThat(failures).singleElement()
+                .satisfies(failure -> assertThat(FutureUtil.unwrapCompletionException(failure))
+                        .isInstanceOf(TransactionConflictException.class));
+        assertThat(test.txn.state()).isEqualTo(State.TIMED_OUT);
+        verify(test.coordinator, never()).abortAsync(any());
+    }
+
+    @Test
+    public void abortsShareOneAttemptThatCanBeRepeatedIfItFailed() {
+        var test = new TestTransaction();
+        test.abortResult = new CompletableFuture<>();
+        List<CompletableFuture<Void>> aborts = new ArrayList<>();
+        test.txn.acknowledge(v4Txn -> {
+            aborts.add(callOnAnotherThread(test.txn.async()::abort));
+            aborts.add(callOnAnotherThread(test.txn.async()::abort));
+            return CompletableFuture.completedFuture(null);
+        });
+        verify(test.coordinator, timeout(TIMEOUT.toMillis())).abortAsync(any());
+        aborts.add(test.txn.async().abort());
+        // No caller can end it for the others.
+        aborts.get(0).cancel(true);
+        assertThat(aborts.get(1)).isNotDone();
+        test.abortResult.completeExceptionally(new CoordinatorNotFoundException("not found"));
+        assertThat(aborts.get(1)).failsWithin(TIMEOUT);
+        assertThat(aborts.get(2)).failsWithin(TIMEOUT);
+        verify(test.coordinator, times(1)).abortAsync(any());
+
+        test.abortResult = CompletableFuture.completedFuture(null);
+        assertThat(test.txn.async().abort()).succeedsWithin(TIMEOUT);
+        assertThat(test.txn.state()).isEqualTo(State.ABORTED);
+        verify(test.coordinator, times(2)).abortAsync(any());
     }
 
     private static CompletableFuture<Void> callOnAnotherThread(Supplier<CompletableFuture<Void>> call) {
