@@ -63,6 +63,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import lombok.Getter;
 import lombok.Value;
 import org.apache.bookkeeper.client.BKException.BKNoSuchLedgerExistsException;
@@ -124,6 +125,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException.ConsumerBusyExcep
 import org.apache.pulsar.broker.service.BrokerServiceException.NamingException;
 import org.apache.pulsar.broker.service.BrokerServiceException.NotAllowedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.PersistenceException;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionAlreadyExistsException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionConflictUnloadException;
@@ -181,6 +183,7 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.KeySharedMeta;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.ProducerAccessMode;
 import org.apache.pulsar.common.api.proto.TxnAction;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
@@ -213,6 +216,7 @@ import org.apache.pulsar.common.protocol.Markers;
 import org.apache.pulsar.common.protocol.schema.SchemaData;
 import org.apache.pulsar.common.protocol.schema.SchemaStorage;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
+import org.apache.pulsar.common.scalable.ScalableTopicConstants;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.topics.TopicCompactionStrategy;
 import org.apache.pulsar.common.util.Codec;
@@ -318,8 +322,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     @Getter
     private volatile boolean isClosingOrDeleting = false;
 
-    // Guarded by this. The termination in progress, or the last one
-    private CompletableFuture<MessageId> terminationFuture;
+    // The termination in progress, or the last one. Changed with the monitor of this held. Volatile to read it with the
+    // write lock held, which must not wait for the monitor: a failed add takes the two in the opposite order.
+    private volatile CompletableFuture<MessageId> terminationFuture;
 
     private ScheduledFuture<?> fencedTopicMonitoringTask = null;
 
@@ -341,6 +346,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     private final ExecutorService orderedExecutor;
 
     private volatile CloseFutures closeFutures;
+
+    // Whether the deduplication state covers all messages of the terminated topic. Set with the write lock held.
+    private volatile boolean deduplicationStateFinal;
 
     // Once the ledger is deleted, failures can only retry cleanup; clients must never resume on this instance.
     private volatile boolean managedLedgerDeleted;
@@ -744,6 +752,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
+        if (deduplicationStateFinal && answerFromFinalDeduplicationState(publishContext, isMarkerMessage)) {
+            return;
+        }
 
         PublishTrace trace = publishContext.getPublishTrace();
         long dedupStart = PublishTrace.now(trace);
@@ -768,6 +779,125 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 decrementPendingWriteOpsAndCheck(isMarkerMessage);
 
         }
+    }
+
+    /**
+     * Answers a message that a producer sends to the terminated topic again: it is a duplicate if the topic has it, and
+     * otherwise the topic will never have it. Called after the checks that can reject a message, since a message that
+     * was rejected before a later one was stored must be rejected again, instead of counting as a duplicate.
+     *
+     * @return false if the message isn't one of a producer that gets such answers
+     */
+    private boolean answerFromFinalDeduplicationState(PublishContext publishContext, boolean isMarkerMessage) {
+        Producer producer = getPublisherToSettle(publishContext);
+        if (producer == null) {
+            return false;
+        }
+        if (!messageDeduplication.isEnabled()) {
+            // Deduplication is being switched off, or on again. The next attempt to add the producer sorts it out.
+            producer.disconnect();
+            publishContext.completed(new MessageDeduplication.MessageDupUnknownException(
+                    topic, publishContext.getProducerName()), -1, -1);
+        } else {
+            Long persisted = messageDeduplication.getHighestSequencedPersisted(publishContext.getProducerName());
+            if (persisted != null && publishContext.getSequenceId() <= persisted) {
+                publishContext.completed(null, -1, -1);
+            } else {
+                // The error goes first: a client that is told to close the producer ignores a later error, and would
+                // connect and send the message again
+                publishContext.completed(new TopicTerminatedException("Topic was already terminated"), -1, -1);
+                producer.disconnect();
+            }
+        }
+        decrementPendingWriteOpsAndCheck(isMarkerMessage);
+        return true;
+    }
+
+    /**
+     * The producer of a message, if it learns from the terminated topic which of its messages were stored.
+     */
+    private Producer getPublisherToSettle(PublishContext publishContext) {
+        String producerName = publishContext.getProducerName();
+        Producer producer = producerName != null ? producers.get(producerName) : null;
+        return producer != null && settlesOnTerminatedTopic(producer) ? producer : null;
+    }
+
+    /**
+     * Whether the producer can send its unanswered messages to the terminated topic again. Only the producers of
+     * scalable topics do so, since they send the messages that the topic doesn't have to another segment. Other clients
+     * would loop or hang if a terminated topic accepted them. Messages of a replicator have their own deduplication.
+     */
+    private boolean settlesOnTerminatedTopic(Producer producer) {
+        return isDeduplicationEnabled()
+                && !Producer.isRemoteOrShadow(producer.getProducerName(),
+                        brokerService.pulsar().getConfiguration().getReplicatorPrefix())
+                && (TopicName.get(topic).isSegment() || ScalableTopicConstants.V5_MANAGED_METADATA_VALUE.equals(
+                        producer.getMetadata().get(ScalableTopicConstants.V5_MANAGED_METADATA_KEY)));
+    }
+
+    @Override
+    protected boolean canHaveUnansweredMessages(Producer producer) {
+        // A producer that connects for the first time has sent nothing, and neither has one that never got the
+        // exclusive access that it asks for
+        return producer.getEpoch() > 0
+                && (producer.getAccessMode() == ProducerAccessMode.Shared || producer.getTopicEpoch().isPresent())
+                && settlesOnTerminatedTopic(producer);
+    }
+
+    /**
+     * Waits for the termination before the producer gets its place on a terminated topic, so that an attempt that is
+     * still waiting doesn't stand in the way of the producer's next one.
+     */
+    @Override
+    protected CompletableFuture<Optional<Long>> incrementTopicEpochIfNeeded(Producer producer,
+            CompletableFuture<Void> producerQueuedFuture) {
+        if (!isTerminated() || isMigrated() || isFenced || !canHaveUnansweredMessages(producer)) {
+            return super.incrementTopicEpochIfNeeded(producer, producerQueuedFuture);
+        }
+        if (!messageDeduplication.isEnabled()) {
+            FutureUtil.supplySafely(this::checkDeduplicationStatus).exceptionally(ex -> {
+                log.warn().exceptionMessage(ex).log("Failed to enable deduplication on the terminated topic");
+                return null;
+            });
+            return FutureUtil.failedFuture(new ServiceUnitNotReadyException("Deduplication isn't ready"));
+        }
+        if (deduplicationStateFinal) {
+            return super.incrementTopicEpochIfNeeded(producer, producerQueuedFuture);
+        }
+        return terminate().handle((__, ex) -> {
+            if (ex != null) {
+                return FutureUtil.<Optional<Long>>failedFuture(
+                        new ServiceUnitNotReadyException("Failed to terminate the topic", ex));
+            }
+            return super.incrementTopicEpochIfNeeded(producer, producerQueuedFuture);
+        }).thenCompose(Function.identity());
+    }
+
+    @Override
+    protected void checkAcceptedByTerminatedTopic(Producer producer) throws BrokerServiceException {
+        if (canHaveUnansweredMessages(producer)) {
+            if (!messageDeduplication.isEnabled() || !checkDeduplicationStateFinal()) {
+                throw new ServiceUnitNotReadyException("The topic is being terminated");
+            }
+            if (messageDeduplication.getHighestSequencedPersisted(producer.getProducerName()) != null) {
+                return;
+            }
+        }
+        super.checkAcceptedByTerminatedTopic(producer);
+    }
+
+    /**
+     * Whether the deduplication state covers all messages of the terminated topic. Called with the write lock held on a
+     * topic that isn't fenced. That nothing is pending is decided once, since the answers to messages that are sent
+     * again count as pending writes, too.
+     */
+    private boolean checkDeduplicationStateFinal() {
+        if (!deduplicationStateFinal) {
+            CompletableFuture<MessageId> terminated = terminationFuture;
+            deduplicationStateFinal = terminated != null && terminated.isDone()
+                    && !terminated.isCompletedExceptionally() && pendingWriteOps.get() == 0;
+        }
+        return deduplicationStateFinal;
     }
 
     public void updateSubscribeRateLimiter() {
@@ -928,6 +1058,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             callback.completed(new TopicFencedException(exception.getMessage()), -1, -1);
             decrementPendingWriteOpsAndCheck(isMarkerMessage);
         } else {
+            // A producer that can ask the terminated topic later must not take this error for the final answer
+            boolean settlesLater = exception instanceof ManagedLedgerTerminatedException
+                    && getPublisherToSettle(callback) != null;
             // fence topic when failed to write a message to BK
             fence();
             // close all producers
@@ -972,7 +1105,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .log("Failed to persist msg in store");
             }
 
-            if (exception instanceof ManagedLedgerTerminatedException && !isMigrated()) {
+            if (exception instanceof ManagedLedgerTerminatedException && !isMigrated() && !settlesLater) {
                 // Signal the producer that this topic is no longer available
                 callback.completed(new TopicTerminatedException(exception), -1, -1);
             } else {
@@ -4479,6 +4612,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
      */
     @Override
     public CompletableFuture<Void> checkBacklogQuotaExceeded(String producerName, BacklogQuotaType backlogQuotaType) {
+        if (isTerminated()) {
+            // No producer adds to the backlog any more
+            return CompletableFuture.completedFuture(null);
+        }
         BacklogQuota backlogQuota = getBacklogQuota(backlogQuotaType);
         if (backlogQuota != null) {
             BacklogQuota.RetentionPolicy retentionPolicy = backlogQuota.getPolicy();
@@ -5036,6 +5173,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             private void handleTerminated(Position lastPosition) {
                 MessageId messageId = new MessageIdImpl(lastPosition.getLedgerId(), lastPosition.getEntryId(), -1);
 
+                if (!isMigrated()) {
+                    failWaitingProducersOfTerminatedTopic();
+                }
                 if (ledger.isReopenRequired()) {
                     log.info().attr("messageId", messageId)
                             .log("Topic terminated with messages of failed publishes, closing it to load them");
@@ -5727,6 +5867,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                             String.format("Exceeds max allowed delivery delay of %s milliseconds",
                                     getDelayedDeliveryMaxDelayInMillis())), -1, -1);
             decrementPendingWriteOpsAndCheck(isMarkerMessage);
+            return;
+        }
+        if (deduplicationStateFinal && answerFromFinalDeduplicationState(publishContext, isMarkerMessage)) {
             return;
         }
 
