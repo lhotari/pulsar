@@ -546,8 +546,28 @@ public class ScalableStreamConsumerAckOwnershipTest {
         close.get(10, TimeUnit.SECONDS);
     }
 
-    /** A message that is redelivered has to be acked again before the segment is released. */
+    /** An ack that comes between the close and the end of the attachments isn't applied to a part of them. */
     @Test(timeOut = 60_000)
+    public void closeEndsTheAcksOfAllSegmentsAtOnce() throws Exception {
+        ScalableStreamConsumer<byte[]> impl = create(List.of(segment(TOPIC, 0), sharedSegment(TOPIC, 1)));
+        segmentConsumer(0).deliver(0);
+        segmentConsumer(1).deliver(0);
+        consumer.receive(SHORT);
+        var received = consumer.receive(SHORT);
+        AtomicInteger acksDuringClose = new AtomicInteger();
+        impl.afterClosedHook = () -> {
+            consumer.acknowledgeCumulative(received.id());
+            consumer.acknowledgeCumulative(received.id(), transaction());
+            acksDuringClose.incrementAndGet();
+        };
+        impl.closeAsync().get(10, TimeUnit.SECONDS);
+        assertEquals(acksDuringClose.get(), 1);
+        assertEquals(segmentConsumer(0).cumulativelyAcked, List.of());
+        assertEquals(segmentConsumer(1).acked, List.of());
+    }
+
+    /** A message that is redelivered has to be acked again before the segment is released. */
+        @Test(timeOut = 60_000)
     public void redeliveredMessageIsPartOfTheDrain() throws Exception {
         create(List.of(segment(TOPIC, 0), segment(TOPIC, 1)));
         SegmentConsumer released = segmentConsumer(0);
@@ -607,12 +627,9 @@ public class ScalableStreamConsumerAckOwnershipTest {
         assertEquals(segment.acked, List.of(position(0, 0)));
     }
 
-    /**
-     * A message was delivered twice, and the first delivery acked on its own. Acking the second one must not ack the
-     * message again, neither while the first ack is in flight nor in a later transaction: the broker would reject it.
-     */
-    @Test(timeOut = 60_000, dataProvider = "sameTransaction")
-    public void redeliveredMessageIsAckedOnceAcrossCalls(boolean sameTransaction) throws Exception {
+    /** A transaction that has acked one delivery of a message doesn't ack another one, whether the ack is in flight. */
+    @Test(timeOut = 60_000, dataProvider = "ackIsSettled")
+    public void redeliveredMessageIsAckedOnceAcrossCallsOfATransaction(boolean settled) throws Exception {
         create(List.of(sharedSegment(TOPIC, 0), segment(TOPIC, 1)));
         SegmentConsumer segment = segmentConsumer(0);
         segment.deliver(0);
@@ -621,49 +638,152 @@ public class ScalableStreamConsumerAckOwnershipTest {
         var first = consumer.receive(SHORT);
         var second = consumer.receive(SHORT);
         var last = consumer.receive(SHORT);
-        Transaction txn = transaction(1);
+        Transaction txn = transaction();
         CompletableFuture<Void> firstAck = new CompletableFuture<>();
         segment.ackResult = firstAck;
         consumer.acknowledgeCumulative(first.id(), txn);
         segment.ackResult = CompletableFuture.completedFuture(null);
-        if (!sameTransaction) {
+        if (settled) {
             firstAck.complete(null);
         }
-        consumer.acknowledgeCumulative(second.id(), sameTransaction ? txn : transaction(2));
+        consumer.acknowledgeCumulative(second.id(), txn);
         assertEquals(segment.acked, List.of(position(0, 0)));
-        consumer.acknowledgeCumulative(last.id(), sameTransaction ? txn : transaction(2));
+        consumer.acknowledgeCumulative(last.id(), txn);
         assertEquals(segment.acked, List.of(position(0, 0), position(0, 1)));
 
         assignmentListener.onAssignmentChange(List.of(segment(TOPIC, 1)), List.of());
         runDrainPolls();
-        assertEquals(segment.closed, !sameTransaction, "the release must wait for the first ack only");
+        assertEquals(segment.closed, settled, "the release must wait for the first ack only");
         firstAck.complete(null);
         runDrainPolls();
         assertTrue(segment.closed, "the release must end");
     }
 
-    @DataProvider
-    public Object[][] sameTransaction() {
-        return new Object[][]{{false}, {true}};
-    }
-
-    /** Both deliveries of a message stay ackable if the ack of the first one fails while the second one is acked. */
-    @Test(timeOut = 60_000)
-    public void failedAckOfARedeliveredMessageCanBeRetried() throws Exception {
+    /**
+     * Another transaction, or a plain ack that hasn't succeeded, may still leave the message unacked. A transaction
+     * that covers another delivery of it must not commit without an ack of its own: the broker decides about it.
+     */
+    @Test(timeOut = 60_000, dataProvider = "earlierAcks")
+    public void transactionAcksAMessageWhoseEarlierAckMayNotHold(boolean inTransaction, boolean settled)
+            throws Exception {
         create(List.of(sharedSegment(TOPIC, 0)));
         SegmentConsumer segment = segmentConsumer(0);
         segment.deliver(0);
         segment.deliver(0);
         var first = consumer.receive(SHORT);
         var second = consumer.receive(SHORT);
-        segment.ackResult = new CompletableFuture<>();
-        consumer.acknowledgeCumulative(first.id());
-        consumer.acknowledgeCumulative(second.id());
-        assertEquals(segment.acked, List.of(position(0, 0)));
-        segment.ackResult.completeExceptionally(new IllegalStateException("ack failed"));
-        segment.ackResult = CompletableFuture.completedFuture(null);
-        consumer.acknowledgeCumulative(second.id());
+        segment.ackResult = settled ? CompletableFuture.completedFuture(null) : new CompletableFuture<>();
+        if (inTransaction) {
+            consumer.acknowledgeCumulative(first.id(), transaction(1));
+        } else {
+            consumer.acknowledgeCumulative(first.id());
+        }
+        consumer.acknowledgeCumulative(second.id(), transaction(2));
         assertEquals(segment.acked, List.of(position(0, 0), position(0, 0)));
+    }
+
+    @DataProvider
+    public Object[][] earlierAcks() {
+        return new Object[][]{{true, false}, {true, true}, {false, false}};
+    }
+
+    /** The broker would reject the ack of a message that is acked, and the transaction would be aborted. */
+    @Test(timeOut = 60_000)
+    public void transactionDoesNotAckAMessageThatIsAcked() throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.deliver(0);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id());
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id(), transaction());
+        assertEquals(segment.acked, List.of(position(0, 0)));
+
+        // Redelivered after that, it needs an ack again: the first one may not have reached the broker.
+        segment.deliver(0);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id(), transaction());
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 0)));
+    }
+
+    @DataProvider
+    public Object[][] ackIsSettled() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** A failed ack that covered several deliveries of a message can be retried with the id of the first one. */
+    @Test(timeOut = 60_000)
+    public void failedAcksOfARedeliveredMessageCanBeRetriedWithTheEarlierId() throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.ackResult = CompletableFuture.failedFuture(new IllegalStateException("ack failed"));
+        var first = consumer.receive(SHORT);
+        consumer.acknowledgeCumulative(first.id());
+        segment.deliver(0);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id());
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 0)));
+
+        segment.ackResult = CompletableFuture.completedFuture(null);
+        consumer.acknowledgeCumulative(first.id());
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 0), position(0, 0)));
+    }
+
+    /**
+     * A message conflicts with another transaction's ack, whose abort redelivers it while the ack of a further message
+     * is still in flight. The redelivered message needs an ack of its own.
+     */
+    @Test(timeOut = 60_000, dataProvider = "conflictComesFirst")
+    public void messageRedeliveredAfterAConflictIsAckedAgain(boolean conflictComesFirst) throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.deliver(1);
+        consumer.receive(SHORT);
+        var last = consumer.receive(SHORT);
+        CompletableFuture<Void> conflicting = new CompletableFuture<>();
+        CompletableFuture<Void> other = new CompletableFuture<>();
+        segment.beforeAck = messageId -> segment.ackResult = messageId.equals(position(0, 0)) ? conflicting : other;
+        consumer.acknowledgeCumulative(last.id(), transaction(1));
+        var conflict = new TransactionConflictException("in pending ack status");
+        if (conflictComesFirst) {
+            conflicting.completeExceptionally(conflict);
+        }
+        segment.deliver(0);
+        var redelivered = consumer.receive(SHORT);
+        conflicting.completeExceptionally(conflict);
+        other.complete(null);
+
+        consumer.acknowledgeCumulative(redelivered.id(), transaction(2));
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 1), position(0, 0)));
+    }
+
+    @DataProvider
+    public Object[][] conflictComesFirst() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** The messages whose ack wasn't issued can be acked at once, while the acks issued before them are in flight. */
+    @Test(timeOut = 60_000)
+    public void acksThatWereNotIssuedCanBeRetriedAtOnce() throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.deliver(1);
+        segment.deliver(2);
+        consumer.receive(SHORT);
+        consumer.receive(SHORT);
+        var last = consumer.receive(SHORT);
+        Transaction txn = transaction();
+        segment.ackResult = new CompletableFuture<>();
+        segment.beforeAck = messageId -> {
+            if (messageId.equals(position(0, 1))) {
+                throw new IllegalStateException("ack not issued");
+            }
+        };
+        assertThrows(IllegalStateException.class, () -> consumer.acknowledgeCumulative(last.id(), txn));
+        assertEquals(segment.acked, List.of(position(0, 0)));
+        segment.beforeAck = messageId -> { };
+        consumer.acknowledgeCumulative(last.id(), txn);
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 1), position(0, 2)));
     }
 
     /** The broker would reject a message with a conflict again, and each transaction with it would be aborted. */

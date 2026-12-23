@@ -18,10 +18,13 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Set;
@@ -35,13 +38,18 @@ import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.Producer;
+import org.apache.pulsar.client.api.v5.PulsarClient;
+import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.StreamConsumerBuilder;
+import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.V5ClientBaseTest;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
+import org.apache.pulsar.common.stats.PositionInPendingAckStats;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -133,8 +141,61 @@ public class V5StreamConsumerAckOwnershipTest extends V5ClientBaseTest {
                         "a message that B didn't ack and A didn't receive was acknowledged"));
     }
 
+    /**
+     * A message that was delivered twice is acked in two transactions. The second one must not commit, and the abort of
+     * the first one redelivers the message, which a third one can then ack.
+     */
+    @Test(timeOut = 120_000)
+    public void messageOfAnAbortedTransactionIsRedeliveredAndAckedAfterAConflict() throws Exception {
+        PulsarClient client = track(PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .transactionPolicy(TransactionPolicy.builder().timeout(Duration.ofMinutes(2)).build())
+                .build());
+        String topic = newUnscaledTopic();
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create();
+        @Cleanup
+        StreamConsumer<String> a = consumer(client).topic(topic).subscribe();
+        @Cleanup
+        StreamConsumer<String> b = consumer(client).topic(topic).subscribe();
+        awaitSubscription(topic, SubType.Key_Shared, 2);
+        String key = findKey(producer, a, b);
+
+        MessageId id = producer.newMessage().key(key).value("message").send();
+        Message<String> first = receive(a);
+        assertEquals(first.value(), "message");
+        // The other consumer has nothing unacked, and the owners of the buckets don't change.
+        subscription(topic).getConsumers()
+                .forEach(consumer -> consumer.redeliverUnacknowledgedMessages(DEFAULT_CONSUMER_EPOCH));
+        Message<String> second = receive(a);
+        assertEquals(second.value(), "message", "the message must be redelivered");
+
+        Transaction owner = client.newTransaction();
+        a.acknowledgeCumulative(first.id(), owner);
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertEquals(
+                subscription(topic).checkPositionInPendingAckState(position(id), null).state,
+                PositionInPendingAckStats.State.PendingAck));
+        Transaction conflicting = client.newTransaction();
+        a.acknowledgeCumulative(second.id(), conflicting);
+        expectThrows(PulsarClientException.TransactionConflictException.class, conflicting::commit);
+
+        assertNull(a.receive(Duration.ofSeconds(1)), "the message is still acked in the first transaction");
+        owner.abort();
+        Message<String> redelivered = receive(a);
+        assertEquals(redelivered.value(), "message");
+        assertFalse(isAcked(topic, id));
+        Transaction last = client.newTransaction();
+        a.acknowledgeCumulative(redelivered.id(), last);
+        last.commit();
+        awaitAcked(topic, id);
+    }
+
     private StreamConsumerBuilder<String> consumer() throws Exception {
-        return v5Client.newStreamConsumer(Schema.string())
+        return consumer(v5Client);
+    }
+
+    private static StreamConsumerBuilder<String> consumer(PulsarClient client) throws Exception {
+        return client.newStreamConsumer(Schema.string())
                 .subscriptionName(SUBSCRIPTION)
                 .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
                 .acknowledgmentGroupTime(Duration.ZERO);

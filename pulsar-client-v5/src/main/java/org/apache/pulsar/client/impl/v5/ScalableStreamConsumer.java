@@ -120,6 +120,10 @@ final class ScalableStreamConsumer<T>
     @VisibleForTesting
     volatile Consumer<MessageV5<T>> beforeEnqueueHook;
 
+    /** Test seam: runs under the delivery lock, once the consumer is closed and before its attachments end. */
+    @VisibleForTesting
+    volatile Runnable afterClosedHook;
+
     /** Test seam: runs under the delivery lock, once a message is found to be from an open attachment. */
     @VisibleForTesting
     volatile Runnable afterOpenCheckHook;
@@ -233,6 +237,8 @@ final class ScalableStreamConsumer<T>
         return consumer.subscribeInitialWithRetry(initialAssignment)
                 .thenApply(__ -> {
                     beforeDelivery.accept(consumer);
+                    // Neither is expected to fail with an open client: the listener's exceptions are caught there. If
+                    // it does, this consumer is closed, and a namespace's consumer doesn't attach the topic again.
                     consumer.startDelivery();
                     session.setListener(consumer);
                     return consumer;
@@ -363,6 +369,10 @@ final class ScalableStreamConsumer<T>
         // Under the lock that attachSegment takes: either a segment is part of the snapshot, or it isn't attached.
         synchronized (deliveryLock) {
             closed = true;
+            Runnable hook = afterClosedHook;
+            if (hook != null) {
+                hook.run();
+            }
             closing = List.copyOf(attachments.values());
             closing.forEach(this::endDelivery);
         }
@@ -637,7 +647,8 @@ final class ScalableStreamConsumer<T>
 
     /** Attach a segment that isn't attached, unless this consumer is closed. */
     private CompletableFuture<Void> attachSegment(ActiveSegment segment) {
-        var attachment = new SegmentAttachment<T>(owner, segment.segmentId(), segment.ownedBucketRanges());
+        var attachment = new SegmentAttachment<T>(owner, segment.segmentId(), segment.ownedBucketRanges(),
+                () -> closed);
         synchronized (deliveryLock) {
             if (closed) {
                 return CompletableFuture.completedFuture(null);
