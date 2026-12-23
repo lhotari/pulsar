@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -34,6 +35,7 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.DefaultChannelPromise;
 import io.netty.util.concurrent.ImmediateEventExecutor;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -50,8 +52,10 @@ import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.SegmentInfo;
 import org.apache.pulsar.common.scalable.SegmentState;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
+import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -75,16 +79,20 @@ public class DagWatchSessionTest {
     private ChannelHandlerContext ctx;
     private BrokerService brokerService;
     private DagWatchSession session;
+    private final List<Long> sentEpochs = new ArrayList<>();
 
     @BeforeMethod
     public void setup() {
+        sentEpochs.clear();
         resources = mock(ScalableTopicResources.class);
         cnx = mock(ServerCnx.class);
         ctx = mock(ChannelHandlerContext.class);
         brokerService = mock(BrokerService.class);
 
         when(resources.topicPath(TOPIC)).thenReturn(TOPIC_PATH);
+        when(resources.getOperationTimeoutSec()).thenReturn(30);
         when(cnx.ctx()).thenReturn(ctx);
+        when(ctx.executor()).thenReturn(ImmediateEventExecutor.INSTANCE);
         when(ctx.writeAndFlush(any())).thenReturn(
                 new DefaultChannelPromise(mock(Channel.class), ImmediateEventExecutor.INSTANCE).setSuccess());
         // Default: metadata store has a valid registerListener hook.
@@ -343,6 +351,134 @@ public class DagWatchSessionTest {
         session.onNotification(new Notification(NotificationType.Modified, TOPIC_PATH));
 
         verify(resources, times(1)).getScalableTopicMetadataAsync(TOPIC, true);
+    }
+
+    // --- order of the layouts ---
+
+    @Test
+    public void testMetadataIsReadOneAtATime() {
+        var first = new CompletableFuture<Optional<ScalableTopicMetadata>>();
+        var second = new CompletableFuture<Optional<ScalableTopicMetadata>>();
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(first, second);
+        layoutsAreBuiltAtOnce();
+        var started = session.start();
+
+        // One more read covers both changes.
+        notifyChange(session, TOPIC_PATH);
+        notifyChange(session, TOPIC_PATH);
+        verify(resources, times(1)).getScalableTopicMetadataAsync(TOPIC, true);
+
+        first.complete(Optional.of(metadata(1)));
+        verify(resources, times(2)).getScalableTopicMetadataAsync(TOPIC, true);
+        session.pushInitialResponse(started.join());
+        second.complete(Optional.of(metadata(2)));
+        assertEquals(sentEpochs(), List.of(1L, 2L));
+    }
+
+    /** The metadata store doesn't answer the first read in time. Its answer is outdated when it arrives. */
+    @Test
+    public void testAReadThatHangsDoesNotHoldUpTheNextOneWithoutEnd() {
+        when(resources.getOperationTimeoutSec()).thenReturn(1);
+        var hanging = new CompletableFuture<Optional<ScalableTopicMetadata>>();
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(hanging,
+                CompletableFuture.completedFuture(Optional.of(metadata(2))));
+        layoutsAreBuiltAtOnce();
+        notifyChange(session, TOPIC_PATH);
+        notifyChange(session, TOPIC_PATH);
+        Awaitility.await().untilAsserted(() -> assertEquals(sentEpochs(), List.of(2L)));
+        hanging.complete(Optional.of(metadata(1)));
+        assertEquals(sentEpochs(), List.of(2L));
+    }
+
+    /** The first read fails: the next one still follows. */
+    @Test
+    public void testMetadataIsReadAgainAfterAFailure() {
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(
+                CompletableFuture.failedFuture(new IllegalStateException("Read failed")),
+                CompletableFuture.completedFuture(Optional.of(metadata(2))));
+        layoutsAreBuiltAtOnce();
+        notifyChange(session, TOPIC_PATH);
+        notifyChange(session, TOPIC_PATH);
+        assertEquals(sentEpochs(), List.of(2L));
+    }
+
+    @Test
+    public void testAnUpdateThatIsOvertakenIsNotSent() {
+        // The deleted topic was at epoch 5, the one created again starts at 0
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(
+                CompletableFuture.completedFuture(Optional.of(metadata(5))),
+                CompletableFuture.completedFuture(Optional.of(metadata(0))),
+                CompletableFuture.completedFuture(Optional.of(metadata(1))));
+        var heldBack = new CompletableFuture<Optional<GetResult>>();
+        when(resources.getStore().get(any())).thenReturn(heldBack,
+                CompletableFuture.completedFuture(Optional.empty()));
+
+        notifyChange(session, TOPIC_PATH);
+        assertEquals(sentEpochs(), List.of());
+        notifyChange(session, TOPIC_PATH);
+        assertEquals(sentEpochs(), List.of(0L));
+        heldBack.complete(Optional.empty());
+        assertEquals(sentEpochs(), List.of(0L));
+        notifyChange(session, TOPIC_PATH);
+        assertEquals(sentEpochs(), List.of(0L, 1L));
+    }
+
+    @Test
+    public void testAnInitialResponseThatIsOvertakenIsNotSent() {
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(
+                CompletableFuture.completedFuture(Optional.of(metadata(1))),
+                CompletableFuture.completedFuture(Optional.of(metadata(2))));
+        var heldBack = new CompletableFuture<Optional<GetResult>>();
+        when(resources.getStore().get(any())).thenReturn(heldBack,
+                CompletableFuture.completedFuture(Optional.empty()));
+
+        var started = session.start();
+        notifyChange(session, TOPIC_PATH);
+        heldBack.complete(Optional.empty());
+        session.pushInitialResponse(started.join());
+        assertEquals(sentEpochs(), List.of(2L));
+    }
+
+    /** The topic is migrated while the layout of the regular topic is being built. */
+    @Test
+    public void testASyntheticLayoutIsNotSentAfterTheMigratedOne() {
+        TopicName regular = TopicName.get("persistent://tenant/ns/my-regular");
+        String path = "/admin/scalable-topics/tenant/ns/my-regular";
+        when(resources.topicPath(regular)).thenReturn(path);
+        when(resources.getScalableTopicMetadataAsync(regular, true)).thenReturn(
+                CompletableFuture.completedFuture(Optional.empty()),
+                CompletableFuture.completedFuture(Optional.of(metadata(7))));
+        var partitions = new CompletableFuture<PartitionedTopicMetadata>();
+        when(brokerService.fetchPartitionedTopicMetadataAsync(regular)).thenReturn(partitions);
+        layoutsAreBuiltAtOnce();
+
+        var migrated = new DagWatchSession(SESSION_ID, regular, cnx, resources, brokerService, true);
+        var started = migrated.start();
+        notifyChange(migrated, path);
+        partitions.complete(new PartitionedTopicMetadata(0));
+        migrated.pushInitialResponse(started.join());
+        assertEquals(sentEpochs(), List.of(7L));
+    }
+
+    private void layoutsAreBuiltAtOnce() {
+        when(resources.getStore().get(any())).thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+    }
+
+    private static ScalableTopicMetadata metadata(long epoch) {
+        return ScalableTopicMetadata.builder().epoch(epoch).build();
+    }
+
+    private static void notifyChange(DagWatchSession session, String path) {
+        session.onNotification(new Notification(NotificationType.Modified, path));
+    }
+
+    private List<Long> sentEpochs() {
+        ArgumentCaptor<ByteBuf> frames = ArgumentCaptor.forClass(ByteBuf.class);
+        verify(ctx, atLeast(0)).writeAndFlush(frames.capture());
+        // The frames parsed by an earlier call are released.
+        frames.getAllValues().stream().filter(frame -> frame.refCnt() > 0)
+                .forEach(frame -> sentEpochs.add(parseFrame(frame).getScalableTopicUpdate().getDag().getEpoch()));
+        return sentEpochs;
     }
 
     // --- pushUpdate ---

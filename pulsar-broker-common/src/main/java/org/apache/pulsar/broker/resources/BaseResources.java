@@ -58,6 +58,7 @@ public class BaseResources<T> {
     private final MetadataStore store;
     @Getter
     private final MetadataCache<T> cache;
+    @Getter
     private int operationTimeoutSec;
 
     public BaseResources(MetadataStore store, Class<T> clazz, int operationTimeoutSec) {

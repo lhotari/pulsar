@@ -167,7 +167,9 @@ public class DagWatchSessionLookupCompatibilityTest {
             when(broker.getPulsar()).thenReturn(pulsar);
             when(pulsar.getNamespaceService()).thenReturn(namespace);
             when(broker.getScalableTopicMetrics()).thenReturn(metrics);
+            when(resources.getOperationTimeoutSec()).thenReturn(30);
             when(cnx.ctx()).thenReturn(ctx);
+            when(ctx.executor()).thenReturn(ImmediateEventExecutor.INSTANCE);
             when(resources.topicPath(TOPIC)).thenReturn(PATH);
             when(resources.controllerLockPath(TOPIC)).thenReturn(PATH + "/controller");
             when(resources.getStore()).thenReturn(store);
