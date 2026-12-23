@@ -657,8 +657,10 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
         PersistentTopic topic = topic(topicName);
         CompletableFuture<Void> ledgerClosed = pulsarTestContext.getMockBookKeeper().promiseAfter(0);
         topic.terminate();
-        CompletableFuture<Optional<Long>> waiting = waitForTermination(topic,
-                mockProducer(topic, name, 1, Optional.empty(), ProducerAccessMode.Shared));
+        Producer waitingProducer = mockProducer(topic, name, 1, Optional.empty(), ProducerAccessMode.Shared);
+        // Both parts of adding a producer: a topic that is already deleted refuses it in the second one
+        CompletableFuture<Void> waiting = waitForTermination(topic, waitingProducer)
+                .thenCompose(__ -> topic.internalAddProducer(waitingProducer));
         assertThat(waiting).isNotDone();
 
         CompletableFuture<Void> closed = delete ? topic.deleteForcefully() : topic.close();
