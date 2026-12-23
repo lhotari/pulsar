@@ -2105,6 +2105,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         }
         /** Maybe there is a in-progress half closing task. see the section 2-b-1 of {@link CloseFutures}. **/
         CompletableFuture<Void> inProgressTransferCloseTask = null;
+        // The futures of this close. Another close can replace the field as soon as the lock is released.
+        final CloseFutures currentCloseFutures;
         try {
             if (managedLedgerDeleted) {
                 return retryDeleteCleanup();
@@ -2127,11 +2129,12 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             fenceTopicToCloseOrDelete();
             if (closeType == CloseTypes.transferring) {
                 transferring = true;
-                this.closeFutures = new CloseFutures(new CompletableFuture<>(), null, null);
+                currentCloseFutures = new CloseFutures(new CompletableFuture<>(), null, null);
             } else {
-                this.closeFutures = new CloseFutures(
+                currentCloseFutures = new CloseFutures(
                         new CompletableFuture<>(), new CompletableFuture<>(), new CompletableFuture<>());
             }
+            this.closeFutures = currentCloseFutures;
         } finally {
             lock.writeLock().unlock();
         }
@@ -2226,13 +2229,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
         switch (closeType) {
             case transferring -> {
-                FutureUtil.completeAfterAll(closeFutures.transferring, closeFuture);
+                FutureUtil.completeAfterAll(currentCloseFutures.transferring, closeFuture);
                 break;
             }
             case notWaitDisconnectClients -> {
-                FutureUtil.completeAfterAll(closeFutures.transferring, closeFuture);
-                FutureUtil.completeAfter(closeFutures.notWaitDisconnectClients, closeFuture);
-                FutureUtil.completeAfterAll(closeFutures.waitDisconnectClients,
+                FutureUtil.completeAfterAll(currentCloseFutures.transferring, closeFuture);
+                FutureUtil.completeAfter(currentCloseFutures.notWaitDisconnectClients, closeFuture);
+                FutureUtil.completeAfterAll(currentCloseFutures.waitDisconnectClients,
                         closeFuture.thenCompose(ignore -> disconnectClientsToCache.get().exceptionally(ex -> {
                             // Since the managed ledger has been closed, eat the error of clients disconnection.
                             log.error()
@@ -2244,9 +2247,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 break;
             }
             case waitDisconnectClients -> {
-                FutureUtil.completeAfterAll(closeFutures.transferring, closeFuture);
-                FutureUtil.completeAfter(closeFutures.notWaitDisconnectClients, closeFuture);
-                FutureUtil.completeAfterAll(closeFutures.waitDisconnectClients, closeFuture);
+                FutureUtil.completeAfterAll(currentCloseFutures.transferring, closeFuture);
+                FutureUtil.completeAfter(currentCloseFutures.notWaitDisconnectClients, closeFuture);
+                FutureUtil.completeAfterAll(currentCloseFutures.waitDisconnectClients, closeFuture);
             }
         }
 
