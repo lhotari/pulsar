@@ -663,12 +663,6 @@ public class ScalableTopicController {
                 .toList();
     }
 
-    /** The scheduled retries of this leadership term; the one of an attempt that is in flight is done. */
-    @VisibleForTesting
-    synchronized List<ScheduledFuture<?>> legacyTerminationRetries() {
-        return List.copyOf(legacyTerminationRetries.values());
-    }
-
     private synchronized void cancelLegacyTerminations() {
         legacyTerminationRetries.values().forEach(retry -> retry.cancel(false));
         legacyTerminationRetries.clear();
