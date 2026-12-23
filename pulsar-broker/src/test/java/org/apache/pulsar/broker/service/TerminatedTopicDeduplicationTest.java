@@ -228,7 +228,11 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
         }
     }
 
-    /** The first add that fails disconnects the producer, while its other ones still fail. */
+    /**
+     * The first add that fails disconnects the producer, while its other ones still fail. The two happen in different
+     * threads. With many adds, some of them almost certainly fail after the producer was removed from the topic, but a
+     * broker that handles these wrongly can pass by chance.
+     */
     @Test(dataProvider = "reloads")
     public void testAddsThatFailTogether(boolean learnsFromTerminatedTopic) throws Exception {
         String topicName = learnsFromTerminatedTopic
