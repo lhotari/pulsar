@@ -23,13 +23,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.PulsarMockLedgerHandle;
@@ -51,6 +57,8 @@ import org.apache.pulsar.client.impl.EntryBucketBatcherBuilder;
 import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
+import org.apache.pulsar.common.api.proto.BaseCommand;
+import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.BacklogQuota;
 import org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
@@ -74,6 +82,7 @@ import org.testng.annotations.Test;
 public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(20);
+    private static final TransportCnx ACTIVE_CONNECTION = mockConnection(true);
 
     private final List<PulsarClient> clients = new ArrayList<>();
 
@@ -189,6 +198,80 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
 
         assertStored(stored);
         assertTerminated(notStored);
+    }
+
+    /** An application that sets the sequence IDs starts again, and sends its messages in another batch than before. */
+    @Test(dataProvider = "reloads")
+    public void testAnswersBatchByItsLastMessage(boolean lastMessageStored) throws Exception {
+        String topicName = newSegment();
+        ProducerImpl<byte[]> previous = newProducer(topicName, conf -> conf.setProducerName("application"));
+        previous.newMessage().sequenceId(3).value(bytes("3")).send();
+        previous.newMessage().sequenceId(4).value(bytes("4")).send();
+        previous.close();
+        ProducerImpl<byte[]> producer = newProducer(topicName, conf -> {
+            conf.setProducerName("application");
+            conf.setBatchingEnabled(true);
+            conf.setBatchingMaxPublishDelayMicros(Duration.ofMinutes(1).toNanos() / 1000);
+        });
+        LostAnswersHandler.loseAnswers(producer, 0);
+        List<CompletableFuture<MessageId>> batch =
+                lastMessageStored ? sendWithSequenceIds(producer, 3, 4) : sendWithSequenceIds(producer, 3, 4, 5);
+        producer.flushAsync();
+
+        terminate(topicName);
+        reconnect(producer);
+
+        if (lastMessageStored) {
+            assertStored(batch);
+        } else {
+            assertTerminated(batch);
+        }
+    }
+
+    /** The first add that fails disconnects the producer, while its other ones still fail. */
+    @Test(dataProvider = "reloads")
+    public void testAddsThatFailTogether(boolean learnsFromTerminatedTopic) throws Exception {
+        String topicName = learnsFromTerminatedTopic
+                ? newSegment() : "persistent://public/default/" + newUniqueName("terminated");
+        ProducerImpl<byte[]> producer = newProducer(topicName, conf -> { });
+        PersistentTopic topic = topic(topicName);
+        CompletableFuture<Void> bookKeeperAnswer = pulsarTestContext.getMockBookKeeper().addEntryResponseGate();
+        CompletableFuture<MessageId> stored = producer.sendAsync(bytes("stored"));
+        Producer publisher = topic.getProducers().get(producer.getProducerName());
+        Awaitility.await().untilAsserted(() -> assertThat(publisher.getPendingPublishAcks()).isEqualTo(1));
+        // Only the ledger: the termination of the topic would disconnect the producer
+        CompletableFuture<Position> ledgerTerminated = terminateLedger(topic);
+        assertThat(topic.getManagedLedger().isTerminated()).isTrue();
+        Queue<ServerError> errors = new ConcurrentLinkedQueue<>();
+        AtomicBoolean connectedAgain = new AtomicBoolean();
+        ChannelHandlerContext cnx = producer.getClientCnx().ctx();
+        cnx.pipeline().addBefore(cnx.name(), "errors", new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+                ByteBuf frame = ((ByteBuf) msg).duplicate();
+                BaseCommand command = new BaseCommand();
+                command.parseFrom(frame, (int) frame.readUnsignedInt());
+                if (command.hasProducerSuccess()) {
+                    connectedAgain.set(true);
+                } else if (command.hasSendError() && !connectedAgain.get()) {
+                    errors.add(command.getSendError().getError());
+                }
+                super.channelRead(ctx, msg);
+            }
+        });
+        // They wait for the first one, and fail one after the other in the managed ledger's thread
+        int count = 500;
+        List<CompletableFuture<MessageId>> failing = send(producer, count);
+        Awaitility.await().untilAsserted(() -> assertThat(publisher.getPendingPublishAcks()).isEqualTo(count + 1));
+
+        bookKeeperAnswer.complete(null);
+
+        assertThat(ledgerTerminated).succeedsWithin(TIMEOUT);
+        assertStored(List.of(stored));
+        assertTerminated(failing);
+        Awaitility.await().untilAsserted(() -> assertThat(errors).hasSize(count));
+        assertThat(errors).containsOnly(
+                learnsFromTerminatedTopic ? ServerError.PersistenceError : ServerError.TopicTerminatedError);
     }
 
     /** The producer may have no message in the topic when the answer to its first one is still open. */
@@ -497,6 +580,74 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
         assertThat(topicEpoch(topic)).as("topic epoch").isEqualTo(epoch.get());
     }
 
+    @DataProvider
+    public static Object[][] attemptsGivenUp() {
+        return new Object[][] {{true, true}, {true, false}, {false, true}, {false, false}};
+    }
+
+    /**
+     * The broker gets to know the attempts of a producer in any order. The client gave up the other one, which has a
+     * lower epoch, or another name when its connection is closed, so that only the connection tells.
+     */
+    @Test(dataProvider = "attemptsGivenUp")
+    public void testAttemptGivenUpDoesNotTakeTopic(boolean connected, boolean newestFirst) throws Exception {
+        String topicName = newSegment();
+        ProducerImpl<byte[]> holder =
+                newProducer(topicName, conf -> conf.setAccessMode(ProducerAccessMode.Exclusive));
+        holder.send(bytes("stored"));
+        String name = holder.getProducerName();
+        holder.close();
+        PersistentTopic topic = topic(topicName);
+        Optional<Long> epoch = Optional.of(topicEpoch(topic));
+        CompletableFuture<Void> ledgerClosed = pulsarTestContext.getMockBookKeeper().promiseAfter(0);
+        CompletableFuture<MessageId> terminated = topic.terminate();
+        Producer givenUp = mockProducer(topic, connected ? name : "disconnected", 1, epoch,
+                ProducerAccessMode.Exclusive, mockConnection(connected));
+        Producer newest = mockProducer(topic, name, 2, epoch, ProducerAccessMode.Exclusive);
+
+        List<CompletableFuture<Optional<Long>>> attempts = new ArrayList<>();
+        for (Producer producer : newestFirst ? List.of(newest, givenUp) : List.of(givenUp, newest)) {
+            attempts.add(waitForTermination(topic, producer));
+        }
+        assertThat(terminated).isNotDone();
+        assertThat(attempts).noneMatch(CompletableFuture::isDone);
+        ledgerClosed.complete(null);
+
+        assertThat(attempts.get(newestFirst ? 0 : 1)).succeedsWithin(TIMEOUT);
+        assertRefused(attempts.get(newestFirst ? 1 : 0), ServiceUnitNotReadyException.class);
+        assertThat(topic.internalAddProducer(newest)).succeedsWithin(TIMEOUT);
+        topic.removeProducer(newest);
+    }
+
+    @DataProvider
+    public static Object[][] waysToCloseTopic() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "waysToCloseTopic")
+    public void testTopicClosedWhileProducerWaits(boolean delete) throws Exception {
+        String topicName = newSegment();
+        ProducerImpl<byte[]> producer = newProducer(topicName, conf -> { });
+        producer.send(bytes("stored"));
+        String name = producer.getProducerName();
+        producer.close();
+        PersistentTopic topic = topic(topicName);
+        CompletableFuture<Void> ledgerClosed = pulsarTestContext.getMockBookKeeper().promiseAfter(0);
+        topic.terminate();
+        CompletableFuture<Optional<Long>> waiting = waitForTermination(topic,
+                mockProducer(topic, name, 1, Optional.empty(), ProducerAccessMode.Shared));
+        assertThat(waiting).isNotDone();
+
+        CompletableFuture<Void> closed = delete ? topic.deleteForcefully() : topic.close();
+        ledgerClosed.complete(null);
+
+        assertThat(closed).succeedsWithin(TIMEOUT);
+        assertThat(waiting).failsWithin(TIMEOUT).withThrowableOfType(ExecutionException.class)
+                .satisfies(e -> assertThat(BrokerServiceException.getClientErrorCode(e.getCause()))
+                        .isEqualTo(ServerError.ServiceNotReady));
+        assertThat(topic.getProducers()).isEmpty();
+    }
+
     /** The producer has passed the check of the access mode when the ledger is terminated. */
     @Test
     public void testTopicTerminatedWhileProducerIsAdded() throws Exception {
@@ -506,19 +657,7 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
         String name = producer.getProducerName();
         producer.close();
         PersistentTopic topic = topic(topicName);
-        CompletableFuture<Position> ledgerTerminated = new CompletableFuture<>();
-        topic.getManagedLedger().asyncTerminate(new TerminateCallback() {
-            @Override
-            public void terminateComplete(Position lastCommittedPosition, Object ctx) {
-                ledgerTerminated.complete(lastCommittedPosition);
-            }
-
-            @Override
-            public void terminateFailed(ManagedLedgerException exception, Object ctx) {
-                ledgerTerminated.completeExceptionally(exception);
-            }
-        }, null);
-        assertThat(ledgerTerminated).succeedsWithin(TIMEOUT);
+        assertThat(terminateLedger(topic)).succeedsWithin(TIMEOUT);
 
         assertRefused(topic.internalAddProducer(
                 mockProducer(topic, name, 1, Optional.empty(), ProducerAccessMode.Shared)),
@@ -603,6 +742,15 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
         return sends;
     }
 
+    private static List<CompletableFuture<MessageId>> sendWithSequenceIds(ProducerImpl<byte[]> producer,
+            long... sequenceIds) {
+        List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+        for (long sequenceId : sequenceIds) {
+            sends.add(producer.newMessage().sequenceId(sequenceId).value(bytes("" + sequenceId)).sendAsync());
+        }
+        return sends;
+    }
+
     /** The bookies store the message, and the recovery of the ledger finds it. */
     private CompletableFuture<MessageId> sendWhoseAddFailsWhenTheLedgerIsClosed(ProducerImpl<byte[]> producer,
             PersistentTopic topic) {
@@ -626,6 +774,26 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
 
     private void terminate(String topicName) throws Exception {
         assertThat(topic(topicName).terminate()).succeedsWithin(TIMEOUT);
+    }
+
+    private static CompletableFuture<Position> terminateLedger(PersistentTopic topic) {
+        CompletableFuture<Position> ledgerTerminated = new CompletableFuture<>();
+        topic.getManagedLedger().asyncTerminate(new TerminateCallback() {
+            @Override
+            public void terminateComplete(Position lastCommittedPosition, Object ctx) {
+                ledgerTerminated.complete(lastCommittedPosition);
+            }
+
+            @Override
+            public void terminateFailed(ManagedLedgerException exception, Object ctx) {
+                ledgerTerminated.completeExceptionally(exception);
+            }
+        }, null);
+        return ledgerTerminated;
+    }
+
+    private static CompletableFuture<Optional<Long>> waitForTermination(AbstractTopic topic, Producer producer) {
+        return topic.incrementTopicEpochIfNeeded(producer, new CompletableFuture<>());
     }
 
     private void awaitStored(String topicName, int entries) {
@@ -671,6 +839,17 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
 
     private static Producer mockProducer(PersistentTopic topic, String name, long epoch, Optional<Long> topicEpoch,
             ProducerAccessMode accessMode) {
+        return mockProducer(topic, name, epoch, topicEpoch, accessMode, ACTIVE_CONNECTION);
+    }
+
+    private static TransportCnx mockConnection(boolean active) {
+        TransportCnx cnx = mock(TransportCnx.class);
+        when(cnx.isActive()).thenReturn(active);
+        return cnx;
+    }
+
+    private static Producer mockProducer(PersistentTopic topic, String name, long epoch, Optional<Long> topicEpoch,
+            ProducerAccessMode accessMode, TransportCnx cnx) {
         Producer producer = mock(Producer.class);
         when(producer.getTopic()).thenReturn(topic);
         when(producer.getProducerName()).thenReturn(name);
@@ -679,6 +858,7 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
         when(producer.getAccessMode()).thenReturn(
                 org.apache.pulsar.common.api.proto.ProducerAccessMode.valueOf(accessMode.name()));
         when(producer.getMetadata()).thenReturn(Map.of());
+        when(producer.getCnx()).thenReturn(cnx);
         when(producer.disconnect()).thenReturn(CompletableFuture.completedFuture(null));
         when(producer.disconnect(any())).thenReturn(CompletableFuture.completedFuture(null));
         return producer;

@@ -349,6 +349,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     // Whether the deduplication state covers all messages of the terminated topic. Set with the write lock held.
     private volatile boolean deduplicationStateFinal;
+    // The connection epoch of the newest attempt of each producer that waits for the termination
+    private final Map<String, Long> attemptsWaitingForTermination = new ConcurrentHashMap<>();
 
     // Once the ledger is deleted, failures can only retry cleanup; clients must never resume on this instance.
     private volatile boolean managedLedgerDeleted;
@@ -800,7 +802,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     topic, publishContext.getProducerName()), -1, -1);
         } else {
             Long persisted = messageDeduplication.getHighestSequencedPersisted(publishContext.getProducerName());
-            if (persisted != null && publishContext.getSequenceId() <= persisted) {
+            // The highest ID: a batch of which only the first messages are stored isn't a duplicate
+            if (persisted != null && Math.max(publishContext.getHighestSequenceId(), publishContext.getSequenceId())
+                    <= persisted) {
                 publishContext.completed(null, -1, -1);
             } else {
                 // The error goes first: a client that is told to close the producer ignores a later error, and would
@@ -814,11 +818,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     /**
-     * The producer of a message, if it learns from the terminated topic which of its messages were stored.
+     * The producer of a message, if it learns from the terminated topic which of its messages were stored. It doesn't
+     * have to be on the topic any more: the first add that fails disconnects it, while its other adds still fail.
      */
     private Producer getPublisherToSettle(PublishContext publishContext) {
-        String producerName = publishContext.getProducerName();
-        Producer producer = producerName != null ? producers.get(producerName) : null;
+        Producer producer = Producer.getPublisher(publishContext);
         return producer != null && settlesOnTerminatedTopic(producer) ? producer : null;
     }
 
@@ -846,7 +850,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     /**
      * Waits for the termination before the producer gets its place on a terminated topic, so that an attempt that is
-     * still waiting doesn't stand in the way of the producer's next one.
+     * still waiting doesn't stand in the way of the producer's next one. Of the attempts that waited, only the newest
+     * one goes on: one that the client gave up could take the exclusive access away from it.
      */
     @Override
     protected CompletableFuture<Optional<Long>> incrementTopicEpochIfNeeded(Producer producer,
@@ -855,19 +860,26 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return super.incrementTopicEpochIfNeeded(producer, producerQueuedFuture);
         }
         if (!messageDeduplication.isEnabled()) {
-            FutureUtil.supplySafely(this::checkDeduplicationStatus).exceptionally(ex -> {
-                log.warn().exceptionMessage(ex).log("Failed to enable deduplication on the terminated topic");
-                return null;
-            });
+            // While the state is being removed, each check would only schedule another one
+            if (messageDeduplication.getStatus() != MessageDeduplication.Status.Removing) {
+                FutureUtil.supplySafely(this::checkDeduplicationStatus).exceptionally(ex -> {
+                    log.warn().exceptionMessage(ex).log("Failed to enable deduplication on the terminated topic");
+                    return null;
+                });
+            }
             return FutureUtil.failedFuture(new ServiceUnitNotReadyException("Deduplication isn't ready"));
         }
-        if (deduplicationStateFinal) {
-            return super.incrementTopicEpochIfNeeded(producer, producerQueuedFuture);
-        }
+        String producerName = producer.getProducerName();
+        attemptsWaitingForTermination.merge(producerName, producer.getEpoch(), Math::max);
         return terminate().handle((__, ex) -> {
+            boolean newest = attemptsWaitingForTermination.remove(producerName, producer.getEpoch());
             if (ex != null) {
                 return FutureUtil.<Optional<Long>>failedFuture(
                         new ServiceUnitNotReadyException("Failed to terminate the topic", ex));
+            }
+            if (!newest || !producer.getCnx().isActive()) {
+                return FutureUtil.<Optional<Long>>failedFuture(
+                        new ServiceUnitNotReadyException("The producer has disconnected or connected again"));
             }
             return super.incrementTopicEpochIfNeeded(producer, producerQueuedFuture);
         }).thenCompose(Function.identity());
