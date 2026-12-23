@@ -469,7 +469,8 @@ comparable, which the scenarios inherit:
   divide equally. Partitions and segments then get the same devices. The client's default, the Java string hash modulo
   the partitions, spreads `device-<ID>` keys unevenly over many partitions: with 64, the largest gets 1.7 times the mean
   and the smallest 0.3 times, while the segments stay within 2 %. The scalable scenarios unset it. The report's Messages
-  per partition section, from `messages-per-partition.csv`, shows how the messages were spread in either.
+  per partition section, from `messages-per-partition.csv`, shows how the messages were spread in either. A run with
+  this routing fails when its topics exist already, as one with scalable topics does.
 - The broker setting `scalableTopicEntryBucketBudget` of 1 gives each segment one entry bucket. With the default, 4 for a
   topic, segments have several when there are fewer than 4, and the producers then batch the messages of each bucket
   separately and several stream consumers share a segment, neither of which a partition has.
@@ -532,6 +533,18 @@ acknowledgment grouping and each client's 64 MB memory limit. These differences 
   partition.
 - A pod has a V5 consumer per topic, but one v4 multi-topics consumer for all topics. With 3 topics, a pod has 3
   receiving threads and queues.
+- At 5,000 msg/s, the V5 applications have 600 receiving threads, one for each pod's consumer of a topic, and the
+  control's 40 listener threads, 4 for each of 10 clients. Most of them wait, but the threads' memory and context
+  switches are part of the applications' CPU use. Compare the brokers' there.
+- With several threads for a pod, as in the queue pair at the maximum rate, the V5 threads take the messages of all
+  segments from one queue, and a v4 listener thread handles the messages of the partitions that it is assigned to. An
+  uneven load over the partitions keeps only some of the v4 threads busy.
+- A stream consumer connects only to the segments that it is assigned, and a v4 Failover consumer to every partition. The
+  stream control has 64 consumers on its partitions, of which 32 are on standby, and the scalable scenario only the 32.
+- A V5 producer collects a segment's batches by entry bucket, and a v4 one with the client's default batching. With one
+  entry bucket per segment, both have a batch for each partition or segment, but not the same code for it.
+- Both runs draw the devices from the same random sequence, but a device that waits for its previous message is drawn
+  again, which depends on the timing. The message streams match statistically, not message by message.
 - The V5 client has threads of its own besides the ones that the settings count.
 - The V5 producer counts 1,024 bytes besides the payload against the client's memory limit for each pending message, and
   the v4 one only the payload. With 64 MB and small payloads, the V5 producers may wait for memory at a
@@ -555,6 +568,9 @@ These limits are the workload's, for both clients:
   receiving or listener threads, the applications were the limit, not the broker.
 - A received message is checked for its length, its header and its key, not for the rest of its payload, nor for the
   topic that it was sent to. Corruption in the filler bytes, or a delivery from another of the topics, isn't noticed.
+  Neither is a wrong measurement flag, which decides whether a message counts in the latency.
+- When an application has received every message, it closes its consumers and then takes its results, which no later
+  message changes. Receivers that are still busy after 30 seconds fail the run.
 
 ### Stats and layout
 
@@ -562,7 +578,16 @@ With `topicStats.source: metrics`, `topic-stats.csv` has a row for each partitio
 subscription, from one request of each broker's Prometheus metrics per sample. The admin API, which other scenarios use,
 doesn't have a segment's message counters. A value that couldn't be read is empty, and the report and its charts leave out
 a sum that lacks one, rather than count it as 0. With `autoScale`, a sample in which a topic's layout changed, or couldn't
-be read, has nothing of the topic.
+be read, has nothing of the topic. The broker that answers can have an older layout in its cache for a while after a
+split, so the samples just after one can lack the new segments without showing it.
+
+The report's backlog when the gateways finished is that of the first sample afterwards, up to 5 seconds later, by which
+time the applications may have received much of it. The report shows how much later the sample was: compare the backlogs
+of two runs only when their samples are about as old.
+
+The sampler and `messages-per-partition.csv` find a partition by its whole name in the metrics' `topic` label. The broker
+setting `splitTopicAndPartitionLabelInPrometheus=true`, which splits the name into two labels, isn't supported: the values
+would stay empty.
 
 Generating the metrics costs the broker CPU, which grows with the topics, subscriptions and consumers. A scenario and its
 control sample equally often, every 5 seconds, and `topic-stats-sampling.json` and the report show how long the requests
@@ -571,7 +596,8 @@ charts over time; the metrics collection's own scrapes, every 5 seconds too, are
 
 `scalable-topics.json` has each topic's layout before and after the workloads, its epoch and segments with their entry
 buckets, and the segments that each consumer had when the gateways started, which the report's Scalable topics section
-shows. A run without `autoScale` whose layout changed fails, as does one whose topics exist already.
+shows. The launcher waits up to 20 seconds for the consumers to have their segments, so that the list can be incomplete
+when they take longer. A run without `autoScale` whose layout changed fails, as does one whose topics exist already.
 
 ## Profiling with jonoffcpu
 
@@ -622,8 +648,10 @@ synchronize their clocks; no clock-skew correction is applied.
 The gateways write `gateways-latency.hdr` containing send-to-completion latency for measured messages. Each backend
 application writes `application-latency.hdr` containing broker-publish-to-listener latency for measured messages. Warmup
 messages are excluded from both histograms. Each application captures its receipt timestamp on listener entry and
-records the sample after payload decoding and key validation, before sequence validation and acknowledgment.
-Decoding and validation time do not contribute to the latency value. Use the report tool's `renderHdrHistograms`
+records the sample after payload decoding, key validation and the check of the device's sequence, before the
+acknowledgment. Only a message's first receipt counts, in the latency and in the first and last receipt of the
+application's summary: earlier versions counted those of duplicates too, so the latencies of runs with redeliveries
+aren't comparable with theirs. Decoding and validation time do not contribute to the latency value. Use the report tool's `renderHdrHistograms`
 Gradle task to plot the publish latency and each application's end-to-end latency by percentile and over time
 as SVG and PNG; see [Latency logs](../../docs/run-reports.md#latency-logs) for the command.
 
