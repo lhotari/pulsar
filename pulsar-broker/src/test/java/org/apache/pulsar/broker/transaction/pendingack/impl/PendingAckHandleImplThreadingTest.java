@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -50,13 +51,16 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.AckSetState;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
+import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.proto.PendingAckOp;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.awaitility.Awaitility;
+import org.mockito.InOrder;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -242,6 +246,72 @@ public class PendingAckHandleImplThreadingTest {
         pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
         assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 2));
         verify(subscription).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    /**
+     * The dispatcher acknowledges the messages that it skips while it holds its lock, and such an ack takes the lock of
+     * the handle. So the handle must not call the subscription, the dispatcher or a consumer while it holds its lock.
+     */
+    @Test
+    public void testAbortCallsSubscriptionWithoutHoldingLock() throws Exception {
+        when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendAbortMark(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        Consumer consumer = mock(Consumer.class);
+        when(subscription.getType()).thenReturn(SubType.Shared);
+        when(subscription.getConsumers()).thenReturn(List.of(consumer));
+        doAnswer(invocation -> assertLockNotHeld()).when(consumer).removePendingAckAndDecrementUnacked(5, 4);
+        Position position = PositionFactory.create(5, 4);
+        doAnswer(invocation -> {
+            assertThat(handle.getPositionInPendingAck(position))
+                    .as("The ack must be released before the redelivery, or the dispatcher skips the message").isNull();
+            return assertLockNotHeld();
+        }).when(subscription).redeliverUnacknowledgedMessages(any(), anyList());
+
+        TxnID txnID = new TxnID(1, 4);
+        handle.individualAcknowledgeMessage(txnID, positions(5, 4)).get(10, TimeUnit.SECONDS);
+        assertThat(handle.getPositionInPendingAck(position)).isNotNull();
+        handle.abortTxn(txnID, null, 0L).get(10, TimeUnit.SECONDS);
+
+        // The consumer's pending ack is released first: the redelivery can add one for the same message
+        InOrder inOrder = inOrder(consumer, subscription);
+        inOrder.verify(consumer).removePendingAckAndDecrementUnacked(5, 4);
+        inOrder.verify(subscription).redeliverUnacknowledgedMessages(any(), eq(List.of(position)));
+    }
+
+    @DataProvider
+    public Object[][] duringReset() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** The ack can disconnect the consumers of a topic that was migrated, which takes the lock of the dispatcher. */
+    @Test(dataProvider = "duringReset")
+    public void testCommitCallsSubscriptionWithoutHoldingLock(boolean duringReset) throws Exception {
+        CompletableFuture<Void> reset = new CompletableFuture<>();
+        when(subscription.getLastCursorResetFuture()).thenReturn(duringReset ? reset : null);
+        when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        doAnswer(invocation -> {
+            assertLockNotHeld();
+            return CompletableFuture.completedFuture(null);
+        }).when(subscription).acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any());
+
+        TxnID txnID = new TxnID(1, 5);
+        handle.individualAcknowledgeMessage(txnID, positions(5, 5)).get(10, TimeUnit.SECONDS);
+        CompletableFuture<Void> commit = handle.commitTxn(txnID, Map.of(), 0L);
+        if (duringReset) {
+            verify(subscription, timeout(10_000)).getLastCursorResetFuture();
+            verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+            reset.complete(null);
+        }
+        commit.get(10, TimeUnit.SECONDS);
+
+        verify(subscription).acknowledgeMessageAsync(eq(List.of(PositionFactory.create(5, 5))),
+                eq(AckType.Individual), any());
+        assertThat(handle.getStats(false).ongoingTxnSize).isEqualTo(0);
+    }
+
+    private Void assertLockNotHeld() {
+        assertThat(Thread.holdsLock(handle)).as("The lock of the handle is held").isFalse();
+        return null;
     }
 
     @DataProvider
