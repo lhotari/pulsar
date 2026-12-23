@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -46,6 +47,8 @@ import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -344,6 +347,52 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
 
         assertLedgersRemainInBookKeeper(sourceLedgerIds);
         assertEquals(ledgerIds(sourceML), sourceLedgerIds);
+    }
+
+    /**
+     * The shadow managed ledger is closed while it opens a new ledger of its source, which sets its state to
+     * LedgerOpened again.
+     */
+    @Test(timeOut = 30000)
+    public void testDeleteCursorAfterCloseWhileOpeningSourceLedger() throws Exception {
+        ManagedLedger source = factory.open("source_delete_cursor", defaultConfig().setMaxEntriesPerLedger(1)
+                .setRetentionTime(-1, TimeUnit.DAYS).setRetentionSizeInMB(-1));
+        BookKeeper shadowBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
+        String shadowName = "shadow_delete_cursor";
+        ManagedLedgerConfig shadowConfig = defaultConfig();
+        shadowConfig.setShadowSourceName(source.getName());
+        shadowConfig.setProperties(
+                new HashMap<>(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic")));
+        ManagedLedgerImpl shadow = (ManagedLedgerImpl) shadowFactory.open(shadowName, shadowConfig);
+        assertThat(shadow).isInstanceOf(ShadowManagedLedgerImpl.class);
+        shadow.openCursor("cursor");
+        CompletableFuture<Void> opening = new CompletableFuture<>();
+        CompletableFuture<Void> openGate = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            OpenBuilder builder = spy((OpenBuilder) invocation.callRealMethod());
+            doAnswer(execution -> {
+                @SuppressWarnings("unchecked")
+                CompletableFuture<ReadHandle> opened = (CompletableFuture<ReadHandle>) execution.callRealMethod();
+                opening.complete(null);
+                return openGate.thenCompose(__ -> opened);
+            }).when(builder).execute();
+            return builder;
+        }).when(shadowBookKeeper).newOpenLedgerOp();
+        source.addEntry(new byte[1]);
+        source.addEntry(new byte[1]);
+        opening.get(10, TimeUnit.SECONDS);
+
+        shadow.close();
+        assertEquals(shadow.getState(), ManagedLedgerImpl.State.Closed);
+        openGate.complete(null);
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(shadow.getState(), ManagedLedgerImpl.State.LedgerOpened));
+
+        assertThatThrownBy(() -> shadow.deleteCursor("cursor"))
+                .isInstanceOf(ManagedLedgerException.ManagedLedgerAlreadyClosedException.class);
+        assertTrue(metadataStore.exists("/managed-ledgers/" + shadowName + "/cursor").get(10, TimeUnit.SECONDS));
     }
 
     @Test
