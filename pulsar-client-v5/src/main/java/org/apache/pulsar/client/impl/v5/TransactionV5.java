@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl.v5;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import org.apache.pulsar.client.api.PulsarClientException.TransactionHasOperationFailedException;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.async.AsyncTransaction;
@@ -193,7 +194,7 @@ final class TransactionV5 implements Transaction {
         if (failed) {
             // As the v4 commit does for the failures it knows of.
             v4Transaction.abort().whenComplete((__, ___) -> attempt.completeExceptionally(
-                    new org.apache.pulsar.client.api.PulsarClientException.TransactionHasOperationFailedException()));
+                    new TransactionHasOperationFailedException()));
             return;
         }
         v4Transaction.commit().whenComplete((__, failure) -> {

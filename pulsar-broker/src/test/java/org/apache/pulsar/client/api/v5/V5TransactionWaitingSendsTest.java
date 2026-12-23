@@ -104,7 +104,7 @@ public class V5TransactionWaitingSendsTest extends MockedPulsarServiceBaseTest {
 
         var waiting = cold.async().newMessage().transaction(txn).value("second").send();
         txn.commit();
-        assertThat(waiting).isCompleted();
+        assertThat(waiting).succeedsWithin(Duration.ofSeconds(10));
 
         List<String> received = new ArrayList<>();
         for (Message<String> msg = consumer.receive(Duration.ofSeconds(10)); msg != null;

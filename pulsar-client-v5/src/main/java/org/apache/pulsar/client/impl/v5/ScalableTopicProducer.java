@@ -825,7 +825,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         } catch (IllegalArgumentException e) {
             failure = e;
         }
-        failWithWaitingSends(send, failure);
+        // Alone: no segment has the message, and those that wait can be the ones that the commit waits for.
+        finish(send, null, failure);
         return false;
     }
 

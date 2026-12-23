@@ -61,6 +61,7 @@ import org.apache.pulsar.client.api.PulsarClientException.NotFoundException;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerFencedException;
 import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
 import org.apache.pulsar.client.api.transaction.Transaction;
+import org.apache.pulsar.client.api.v5.PulsarClientException.MemoryBufferIsFullException;
 import org.apache.pulsar.client.api.v5.PulsarClientException.TimeoutException;
 import org.apache.pulsar.client.api.v5.PulsarClientException.TransactionConflictException;
 import org.apache.pulsar.client.api.v5.schema.Schema;
@@ -68,6 +69,7 @@ import org.apache.pulsar.client.impl.MemoryLimitController;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
+import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
 import org.apache.pulsar.common.api.proto.SegmentState;
@@ -120,6 +122,8 @@ public class ScalableTopicProducerOrderingTest {
     /** Runs once, while the next message is built for a segment producer. */
     private Runnable whileBuilding;
     private boolean batching;
+    /** The transaction of the message that is being built for a segment producer. */
+    private volatile TransactionImpl buildingIn;
     private MemoryLimitController memory;
     private PulsarClientImpl v4;
     private PulsarClientV5 client;
@@ -1199,10 +1203,70 @@ public class ScalableTopicProducerOrderingTest {
     public void aCommitFromTheContinuationOfItsLastSendDoesNotWaitForItself() {
         create(L0);
         var test = new TestTransaction();
-        var committed = send(KEY_A, "a", test).thenAccept(__ ->
-                assertThat(test.txn.async().commit()).succeedsWithin(10, TimeUnit.SECONDS));
+        var committed = send(KEY_A, "a", test).thenCompose(__ -> test.txn.async().commit());
         completeAll();
-        assertThat(committed).isCompleted();
+        assertThat(committed).succeedsWithin(10, TimeUnit.SECONDS);
+    }
+
+    /** With sequence IDs, a failed send can fail the waiting ones, but not one that was never taken. */
+    @Test
+    public void aRefusedSendDoesNotFailTheSequenceIdThatTheCommitWaitsFor() {
+        create(L0);
+        send(KEY_A, 6);
+        applyLayout(L1, L0);
+        var test = new TestTransaction();
+        var s7 = send(KEY_A, 7, test);
+        assertThat(producer.waitingSendCount()).isEqualTo(1);
+        var commit = test.txn.async().commit();
+        var s8 = send(KEY_A, 8, test);
+        assertThat(s8).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
+                .havingCause().isInstanceOf(TransactionConflictException.class);
+        assertThat(s7).isNotDone();
+
+        complete(0, null);
+        assertThat(values(1)).containsExactly("7");
+        completeAll();
+        assertThat(s7).isCompleted();
+        assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aCommitWaitsForTheCreationOfTheSegmentProducer() {
+        create(L0);
+        var creation = new CompletableFuture<Producer<String>>();
+        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
+        var test = new TestTransaction();
+        var a = send(KEY_A, "a", test);
+        var commit = test.txn.async().commit();
+        assertThat(commit).isNotDone();
+        verify(test.coordinator, never()).commitAsync(any());
+
+        creation.complete(segmentProducer(0));
+        dispatchExecutor.runAll();
+        assertThat(values(0)).containsExactly("a");
+        assertThat(commit).isNotDone();
+        completeAll();
+        assertThat(a).isCompleted();
+        assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void aMessageRejectedAtTheMemoryLimitCanBeSentAgainInTheSameTransaction() {
+        memory = new MemoryLimitController(ScalableTopicProducer.PER_MESSAGE_OVERHEAD_BYTES - 1);
+        when(v4.getMemoryLimitController()).thenReturn(memory);
+        create(L0);
+        var test = new TestTransaction();
+        // One send takes up the limit.
+        send(KEY_A, "a", test);
+        assertThat(send(KEY_A, "b", test)).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
+                .havingCause().isInstanceOf(MemoryBufferIsFullException.class);
+        completeAll();
+        var b = send(KEY_A, "b", test);
+        completeAll();
+        assertThat(b).isCompleted();
+        assertThat(test.txn.async().commit()).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(memory.currentUsage()).isZero();
     }
 
     private static void assertConflict(CompletableFuture<Void> commit) {
@@ -1213,6 +1277,14 @@ public class ScalableTopicProducerOrderingTest {
     private CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send(String key, String value,
                                                                               TestTransaction test) {
         var future = producer.sendInternalAsync(key, value, null, null, null, null, null, null, test.txn);
+        dispatchExecutor.runAll();
+        return future;
+    }
+
+    private CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send(String key, long sequenceId,
+                                                                              TestTransaction test) {
+        var future = producer.sendInternalAsync(key, String.valueOf(sequenceId), null, null, sequenceId,
+                null, null, null, test.txn);
         dispatchExecutor.runAll();
         return future;
     }
@@ -1325,7 +1397,15 @@ public class ScalableTopicProducerOrderingTest {
     @SuppressWarnings("unchecked")
     private Producer<String> segmentProducer(long segmentId) {
         Producer<String> producer = mock(Producer.class);
-        when(producer.newMessage(any(Transaction.class))).thenAnswer(__ -> producer.newMessage());
+        when(producer.newMessage(any(Transaction.class))).thenAnswer(invocation -> {
+            TransactionImpl txn = invocation.getArgument(0);
+            buildingIn = txn;
+            try {
+                return producer.newMessage();
+            } finally {
+                buildingIn = null;
+            }
+        });
         when(producer.newMessage()).thenAnswer(__ -> {
             Runnable action = whileBuilding;
             whileBuilding = null;
@@ -1333,6 +1413,7 @@ public class ScalableTopicProducerOrderingTest {
                 action.run();
             }
             TypedMessageBuilderImpl<String> builder = mock(TypedMessageBuilderImpl.class, RETURNS_SELF);
+            TransactionImpl txn = buildingIn;
             String[] key = new String[1];
             String[] value = new String[1];
             when(builder.key(anyString())).thenAnswer(invocation -> {
@@ -1348,6 +1429,10 @@ public class ScalableTopicProducerOrderingTest {
                     return CompletableFuture.failedFuture(new AlreadyClosedException("closed"));
                 }
                 CompletableFuture<MessageId> result = new CompletableFuture<>();
+                if (txn != null) {
+                    // As the real one, so that a commit or an abort waits for the segment producer.
+                    txn.registerSendOp(result);
+                }
                 sent.add(new Sent(segmentId, key[0], value[0], result));
                 return result;
             });
