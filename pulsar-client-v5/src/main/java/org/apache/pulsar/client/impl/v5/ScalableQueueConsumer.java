@@ -25,7 +25,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -83,8 +82,6 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
      */
     private final ConcurrentHashMap<Long, CompletableFuture<org.apache.pulsar.client.api.Consumer<T>>>
             segmentConsumers = new ConcurrentHashMap<>();
-    /** The segments that wrap an externally managed {@code persistent://} topic. */
-    private final Set<Long> legacySegments = ConcurrentHashMap.newKeySet();
     private final V5ReceiveQueue<T> receiveQueue;
     /**
      * Where each per-segment receive loop deposits a freshly-arrived message. Defaults
@@ -286,20 +283,20 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
      * @return the result of the ack; a failed future if it couldn't be issued
      */
     CompletableFuture<Void> acknowledgeInTransaction(MessageIdV5 id, TransactionImpl v4Txn) {
-        long segmentId = id.segmentId();
-        if (legacySegments.contains(segmentId)) {
-            // The broker would take the ack, but the coordinator of V5 transactions doesn't know of these topics.
-            return notAcknowledged(id, "it belongs to a topic that isn't a scalable topic, which transactions of the"
-                    + " V5 client don't support");
-        }
-        var future = segmentConsumers.get(segmentId);
+        var future = segmentConsumers.get(id.segmentId());
         if (future == null) {
             return notAcknowledged(id, "the consumer is closed or has no such segment any more");
         }
         if (!future.isDone() || future.isCompletedExceptionally()) {
             return notAcknowledged(id, "the consumer isn't connected to its segment");
         }
-        return future.join().acknowledgeAsync(id.v4MessageId(), v4Txn);
+        var consumer = future.join();
+        if (!TopicName.get(consumer.getTopic()).isSegment()) {
+            // The broker would take the ack, but the coordinator of V5 transactions doesn't know of these topics.
+            return notAcknowledged(id, "it belongs to a topic that isn't a scalable topic, which transactions of the"
+                    + " V5 client don't support");
+        }
+        return consumer.acknowledgeAsync(id.v4MessageId(), v4Txn);
     }
 
     private CompletableFuture<Void> notAcknowledged(MessageIdV5 id, String reason) {
@@ -510,8 +507,11 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
      */
     private CompletableFuture<?> subscribeSegment(ActiveSegment segment) {
         long segmentId = segment.segmentId();
+        var existing = segmentConsumers.get(segmentId);
         var created = new CompletableFuture<Consumer<T>>();
-        var existing = segmentConsumers.putIfAbsent(segmentId, created);
+        if (existing == null) {
+            existing = segmentConsumers.putIfAbsent(segmentId, created);
+        }
         CompletableFuture<?> subscribed = existing;
         if (existing == null) {
             subscribed = createSegmentConsumerAsync(segment)
@@ -520,7 +520,14 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
                             created.completeExceptionally(ex);
                         } else {
                             created.complete(consumer);
-                            startReceiveLoop(consumer, segmentId);
+                            try {
+                                startReceiveLoop(consumer, segmentId);
+                            } catch (RuntimeException e) {
+                                // Without a receive loop the segment has to be subscribed again.
+                                segmentConsumers.remove(segmentId, created);
+                                consumer.closeAsync();
+                                throw e;
+                            }
                         }
                     });
         }
@@ -547,7 +554,6 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
         // migration pre-check inspects, so mark just those connections as V5-managed —
         // connections to real segment:// topics are never examined.
         if (segment.isLegacy()) {
-            legacySegments.add(segment.segmentId());
             segConf.getProperties().put(
                     ScalableTopicConstants.V5_MANAGED_METADATA_KEY,
                     ScalableTopicConstants.V5_MANAGED_METADATA_VALUE);

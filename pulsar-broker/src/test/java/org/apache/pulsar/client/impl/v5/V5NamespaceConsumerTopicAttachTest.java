@@ -449,6 +449,42 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
         assertThat(received).isEqualTo(remaining);
     }
 
+    /** Segment 1 is still being subscribed when the topic leaves, but segment 0 is delivering already. */
+    @Test
+    public void testQueueConsumerStopsDeliveringATopicThatLeftTheFilterWhileAttaching() throws Exception {
+        Map<String, String> filter = Map.of("team", "a");
+        newScalableTopic(filter);
+        String topic = newScalableTopicName();
+        PulsarClientV5 client = newFaultyClient();
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        faulty.holdSegment1(topic);
+        @Cleanup
+        QueueConsumer<String> consumer = client.newQueueConsumer(Schema.string())
+                .namespace(getNamespace(), filter)
+                .subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+        admin.scalableTopics().createScalableTopic(topic, 2, filter);
+        Awaitility.await().until(() -> faulty.attachRequests(topic) == 2 && faulty.attachedTopics().contains(topic));
+
+        setProperties(topic, Map.of("team", "b"));
+        awaitRemovedFromMatchingSet(faulty, topic);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(faulty.attachedTopics()).as("topics with an open subscription").doesNotContain(topic));
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create();
+        for (int i = 0; i < 20; i++) {
+            producer.newMessage().key("key-" + i).value("value-" + i).send();
+        }
+        assertThat(consumer.receive(Duration.ofSeconds(2))).isNull();
+
+        // The held segment is closed, too, once it is subscribed.
+        faulty.allowAttach();
+        Awaitility.await().until(() -> faulty.settledAttaches(topic) == 2);
+        Awaitility.await().untilAsserted(() -> assertThat(faulty.attachedTopics()).doesNotContain(topic));
+        assertThat(consumer.receive(Duration.ofSeconds(1))).isNull();
+    }
+
     @Test
     public void testCommitFailsForAMessageOfATopicThatLeftTheFilter() throws Exception {
         Map<String, String> filter = Map.of("team", "a");

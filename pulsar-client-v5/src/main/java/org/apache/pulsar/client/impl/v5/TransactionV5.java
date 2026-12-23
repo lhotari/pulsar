@@ -59,6 +59,8 @@ final class TransactionV5 implements Transaction {
     private final Object lock = new Object();
     /** The sends of this transaction that have no result yet, and the acks that are being issued. */
     private int pendingOperations;
+    /** The acks among them. */
+    private int pendingAcks;
     /** Set when a send failed or an ack couldn't be issued: the transaction can only be aborted. */
     private boolean operationFailed;
     /** Set by the first commit or abort of an open transaction; no send or ack is taken after that. */
@@ -70,6 +72,8 @@ final class TransactionV5 implements Transaction {
     private CompletableFuture<Void> commitAttempt;
     /** Completed when {@link #pendingOperations} gets to zero; set while a commit waits for that. */
     private CompletableFuture<Void> operationsSettled;
+    /** Completed when {@link #pendingAcks} gets to zero; set while an abort waits for that. */
+    private CompletableFuture<Void> acksIssued;
 
     /** The segment topics registered with the transaction, each before the first message is sent to it. */
     private final Map<String, CompletableFuture<Void>> registeredTopics = new ConcurrentHashMap<>();
@@ -161,20 +165,31 @@ final class TransactionV5 implements Transaction {
         } catch (Throwable t) {
             failure = t;
         }
+        CompletableFuture<Void> issued = null;
+        synchronized (lock) {
+            if (--pendingAcks == 0) {
+                issued = acksIssued;
+                acksIssued = null;
+            }
+        }
+        operationSettled(failure != null);
+        if (issued != null) {
+            issued.complete(null);
+        }
         if (failure != null) {
             LOG.warn().attr("txnId", v4Transaction.getTxnID()).exceptionMessage(failure)
                     .log("Failed to acknowledge a message in a transaction, which can't be committed any more");
         }
-        operationSettled(failure != null);
     }
 
-    /** Add an ack, which a later commit waits for. If this returns true, {@link #operationSettled} has to follow. */
+    /** Add an ack, which a later commit or abort waits for. */
     private boolean registerAck() {
         boolean failsCommit = false;
         synchronized (lock) {
             if (!commitDecided && !aborting && isV4Open()) {
                 if (!committing) {
                     pendingOperations++;
+                    pendingAcks++;
                     return true;
                 }
                 failsCommit = true;
@@ -289,18 +304,28 @@ final class TransactionV5 implements Transaction {
 
     private CompletableFuture<Void> abortAsync() {
         boolean rejected = false;
+        CompletableFuture<Void> acks = null;
         synchronized (lock) {
             if (committing) {
                 // The v4 transaction doesn't know of the commit yet, and would take the abort.
                 rejected = isV4Open();
             } else {
                 aborting = true;
+                if (pendingAcks > 0) {
+                    if (acksIssued == null) {
+                        acksIssued = new CompletableFuture<>();
+                    }
+                    acks = acksIssued;
+                }
             }
         }
         if (rejected) {
             return CompletableFuture.failedFuture(notOpen());
         }
-        return v4Transaction.abort().exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
+        // An ack that is being issued isn't known to the v4 transaction yet, and could get to the broker after it.
+        // Sends aren't waited for: they can take long, and aren't handed over once the transaction isn't open.
+        return (acks == null ? v4Transaction.abort() : acks.thenComposeAsync(__ -> v4Transaction.abort()))
+                .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
 
     /**

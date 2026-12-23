@@ -88,10 +88,12 @@ public interface QueueConsumer<T> extends AutoCloseable {
      * Acknowledge within a transaction. The acknowledgment becomes effective when the
      * transaction is committed.
      *
-     * <p>If the acknowledgment can't be made, for example because this consumer is closed, no longer consumes from
-     * the message's topic or isn't connected to the message's segment, this method doesn't report it. The transaction
-     * can't be committed then: the commit fails and the transaction is aborted. This is always the case for a message
-     * from a topic that isn't a scalable topic.
+     * <p>If the client can't issue the acknowledgment, for example because this consumer is closed, no longer consumes
+     * from the message's topic or isn't connected to the message's segment, this method doesn't report it. Instead,
+     * the commit fails with {@link PulsarClientException.TransactionConflictException}, and the client tries to abort
+     * the transaction. The same happens for an acknowledgment that comes after the commit was called, but before the
+     * client has decided to commit. A later one is ignored and logged. The message has to be processed again in a new
+     * transaction. Messages from topics that aren't scalable topics can't be acknowledged in a transaction at all.
      *
      * @param messageId the ID of the message to acknowledge
      * @param txn       the transaction to associate the acknowledgment with

@@ -93,17 +93,19 @@ public class ScalableQueueConsumerTransactionalAckTest {
     @DataProvider
     private Object[][] missingConsumers() {
         return new Object[][] {{"no such segment"}, {"connecting"}, {"failed to connect"}, {"closed"}, {"legacy"},
-                {"throws"}, {"refuses"}};
+                {"throws"}, {"refuses"}, {"fails later"}};
     }
 
     @Test(dataProvider = "missingConsumers")
     public void theCommitFailsIfAnAckCannotBeIssued(String reason) throws Exception {
         var test = new TestTransaction();
+        CompletableFuture<Void> laterFailure = new CompletableFuture<>();
         Supplier<CompletableFuture<Void>> ack = switch (reason) {
             case "throws" -> () -> {
                 throw new IllegalStateException("Injected failure");
             };
             case "refuses" -> () -> CompletableFuture.failedFuture(new IllegalStateException("Injected failure"));
+            case "fails later" -> () -> laterFailure;
             default -> DONE;
         };
         CompletableFuture<Consumer<byte[]>> segment1 = switch (reason) {
@@ -123,7 +125,9 @@ public class ScalableQueueConsumerTransactionalAckTest {
                 default -> 1;
             };
             consumer.acknowledge(new MessageIdV5(new MessageIdImpl(1, 0, -1), segment), test.txn);
-            assertConflict(test.txn.async().commit());
+            var commit = test.txn.async().commit();
+            laterFailure.completeExceptionally(new IllegalStateException("Injected failure"));
+            assertConflict(commit);
             assertThat(test.txn.state()).isEqualTo(State.ABORTED);
             verify(test.coordinator, never()).commitAsync(any());
             segment1.complete(consumer(DONE));
@@ -194,8 +198,12 @@ public class ScalableQueueConsumerTransactionalAckTest {
         when(client.v4Client().<byte[]>subscribeSegmentAsync(any(), any())).thenAnswer(invocation -> {
             ConsumerConfigurationData<byte[]> conf = invocation.getArgument(0);
             String topic = conf.getTopicNames().iterator().next();
-            return subscribe.apply(topic.equals(LEGACY_TOPIC)
+            var segment = subscribe.apply(topic.equals(LEGACY_TOPIC)
                     ? 0 : Long.parseLong(topic.substring(topic.lastIndexOf('-') + 1)));
+            return segment.thenApply(consumer -> {
+                when(consumer.getTopic()).thenReturn(topic);
+                return consumer;
+            });
         });
         DagWatchClient watch = mock(DagWatchClient.class);
         when(watch.topicName()).thenReturn(TOPIC);
@@ -223,7 +231,10 @@ public class ScalableQueueConsumerTransactionalAckTest {
         when(consumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
         when(consumer.acknowledgeAsync(any(MessageId.class), any(Transaction.class))).thenAnswer(invocation -> {
             CompletableFuture<Void> result = ack.get();
-            invocation.<TransactionImpl>getArgument(1).registerAckOp(result);
+            // The real one refuses an ack before it registers it.
+            if (!result.isCompletedExceptionally()) {
+                invocation.<TransactionImpl>getArgument(1).registerAckOp(result);
+            }
             return result;
         });
         return consumer;

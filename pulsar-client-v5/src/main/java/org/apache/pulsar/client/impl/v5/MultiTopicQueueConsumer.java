@@ -188,7 +188,7 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
         // topic for ack routing + display, and forward into the shared mux. No pump
         // thread; per-segment v4 receive loops fire this sink directly.
         MessageSink<T> sink = msg -> {
-            if (closed) {
+            if (isRetired(topicName, state)) {
                 return CompletableFuture.completedFuture(null);
             }
             return mux.offer(msg.withTopicOverride(topicName));
@@ -196,7 +196,13 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
         return dagWatch.start()
                 .thenCompose(layout -> ScalableQueueConsumer.createAsyncImpl(
                         client, v5Schema, perTopicConf(topicName), dagWatch, layout, sink, dlqPolicy,
-                        qc -> state.latestConsumer = qc))
+                        qc -> {
+                            state.latestConsumer = qc;
+                            if (isRetired(topicName, state)) {
+                                // closeTopic may not have seen it.
+                                qc.closeAsync();
+                            }
+                        }))
                 .thenAccept(qc -> {
                     // closeTopic cancels the state when the topic leaves the matching set
                     // while this attempt is in flight: close what it opened.
@@ -217,6 +223,11 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
                             .log("Per-topic subscribe failed");
                     return null;
                 });
+    }
+
+    /** Whether the topic has left the matching set since {@code state} was added, also if it came back. */
+    private boolean isRetired(String topicName, PerTopicState<T> state) {
+        return closed || perTopic.get(topicName) != state;
     }
 
     private void scheduleRetry(String topicName, PerTopicState<T> state) {
@@ -282,6 +293,11 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
             retry.cancel();
         }
         if (attaching) {
+            // It can deliver messages already. Not waited for: another segment may be connecting for long.
+            ScalableQueueConsumer<T> attachingConsumer = state.latestConsumer;
+            if (attachingConsumer != null) {
+                attachingConsumer.closeAsync();
+            }
             return CompletableFuture.completedFuture(null);
         }
         return state.consumer.thenCompose(ScalableQueueConsumer::closeAsync)
@@ -351,7 +367,7 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
     /** Unlike a plain ack, one in a transaction isn't dropped if the topic has left: the commit has to fail. */
     private CompletableFuture<Void> acknowledgeInTransaction(MessageIdV5 id, TransactionImpl v4Txn) {
         PerTopicState<T> state = perTopic.get(id.parentTopic());
-        ScalableQueueConsumer<T> consumer = state != null ? state.latestConsumer : null;
+        ScalableQueueConsumer<T> consumer = !closed && state != null ? state.latestConsumer : null;
         if (consumer == null) {
             return CompletableFuture.failedFuture(new PulsarClientException("Can't acknowledge message " + id
                     + " in a transaction: the consumer is closed or not attached to topic " + id.parentTopic()));

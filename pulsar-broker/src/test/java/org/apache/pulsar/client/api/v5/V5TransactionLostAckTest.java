@@ -105,9 +105,7 @@ public class V5TransactionLostAckTest extends V5ClientBaseTest {
 
     /** In another namespace, so that a namespace consumer of the input doesn't get the output. */
     private String newOutputTopic() throws Exception {
-        String namespace = getNamespace() + "-output";
-        admin.namespaces().createNamespace(namespace);
-        String topic = "topic://" + namespace + "/output";
+        String topic = "topic://" + createNewNamespace() + "/output";
         admin.scalableTopics().createScalableTopic(topic, 1);
         return topic;
     }
