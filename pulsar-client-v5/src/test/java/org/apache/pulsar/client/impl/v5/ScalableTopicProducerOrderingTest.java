@@ -52,9 +52,11 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
 import org.apache.pulsar.client.api.PulsarClientException.CryptoException;
 import org.apache.pulsar.client.api.PulsarClientException.IncompatibleSchemaException;
@@ -116,6 +118,8 @@ public class ScalableTopicProducerOrderingTest {
 
     private final List<Sent> sent = Collections.synchronizedList(new ArrayList<>());
     private final Set<Long> closedSegments = ConcurrentHashMap.newKeySet();
+    /** The segments whose producer was closed, once for each call. */
+    private final List<Long> closes = Collections.synchronizedList(new ArrayList<>());
     private final Map<String, Long> segmentIds = new HashMap<>();
     private final List<TestTimeout> sendTimeouts = new ArrayList<>();
     /** What the segment producers' {@code getLastSequenceId} returns, -1 by default. */
@@ -132,6 +136,7 @@ public class ScalableTopicProducerOrderingTest {
     /** The values of the messages in a transaction that a closed segment producer was given. */
     private final List<String> refused = Collections.synchronizedList(new ArrayList<>());
     private boolean batching;
+    private ProducerAccessMode accessMode;
     /** The transaction of the message that is being built for a segment producer. */
     private volatile TransactionImpl buildingIn;
     private MemoryLimitController memory;
@@ -145,10 +150,12 @@ public class ScalableTopicProducerOrderingTest {
         sent.clear();
         sendTimeouts.clear();
         closedSegments.clear();
+        closes.clear();
         whileBuilding = null;
         afterTaken = null;
         refused.clear();
         batching = false;
+        accessMode = ProducerAccessMode.Shared;
         lastSequenceIds.clear();
         segmentCloseResult = CompletableFuture.completedFuture(null);
         for (var layout : List.of(L0, L1, L2, ALL_MERGED, MERGED, MERGED_THEN_SPLIT)) {
@@ -698,11 +705,16 @@ public class ScalableTopicProducerOrderingTest {
         send(KEY_A, "a");
         assertThat(producer.lastSequenceId()).isEqualTo(41);
 
-        // Dropped, but not closed yet: an acknowledgement still arrives.
+        // Dropped, but not closed yet: the acknowledgement still arrives.
         applyLayout(L1, L0);
-        assertThat(closedSegments).containsExactly(0L);
+        assertThat(closedSegments).isEmpty();
         assertThat(producer.lastSequenceId()).isEqualTo(41);
         lastSequenceIds.put(0L, 42L);
+        assertThat(producer.lastSequenceId()).isEqualTo(42);
+
+        // Being closed.
+        complete(0, null);
+        assertThat(closedSegments).containsExactly(0L);
         assertThat(producer.lastSequenceId()).isEqualTo(42);
 
         segmentCloseResult.complete(null);
@@ -1670,6 +1682,300 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    @Test
+    public void theProducerOfADroppedSegmentIsClosedOnceItHasAllAnswers() {
+        create(L0);
+        var a1 = send(KEY_A, "a1");
+        var b1 = send(KEY_B, "b1");
+        var a2 = send(KEY_A, "a2");
+        applyLayout(L1, L0);
+        var a3 = send(KEY_A, "a3");
+        assertThat(closes).isEmpty();
+        var flush = producer.flushAsync();
+
+        // The segment has stored a1, which must not be sent again, and refuses the others.
+        complete(s -> s.value().equals("a1"), null);
+        assertThat(segmentOf(a1)).isZero();
+        assertThat(closes).isEmpty();
+        assertThat(sent).hasSize(3);
+        complete(0, new TopicTerminatedException("sealed"));
+        assertThat(closes).containsExactly(0L);
+        assertThat(values(1)).containsExactly("a2", "a3");
+        assertThat(values(2)).containsExactly("b1");
+        assertThat(flush).isNotDone();
+
+        completeAll();
+        assertThat(List.of(segmentOf(a2), segmentOf(a3), segmentOf(b1))).containsExactly(1L, 1L, 2L);
+        assertThat(flush).isCompleted();
+        assertThat(producer.closeAsync()).isCompleted();
+        assertThat(closes).containsExactlyInAnyOrder(0L, 1L, 2L);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void theProducerOfAnIdleSegmentIsClosedWhenTheLayoutDropsIt() {
+        create(L0);
+        send(KEY_A, "a");
+        complete(0, null);
+        applyLayout(L1, L0);
+        assertThat(closes).containsExactly(0L);
+    }
+
+    @Test
+    public void theTimeoutOfTheLastSendClosesTheProducerOfADroppedSegment() {
+        create(L0, 1000);
+        var a = send(KEY_A, "a");
+        applyLayout(L1, L0);
+        fire(sendTimeouts.get(0));
+        dispatchExecutor.runAll();
+        assertTimedOut(a);
+        assertThat(closes).containsExactly(0L);
+
+        // The outcome is unknown: it isn't sent again, whatever comes later.
+        complete(0, new AlreadyClosedException("closed"));
+        assertThat(values(1)).isEmpty();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aSecondSplitBeforeTheFirstSegmentHasAnsweredRoutesByTheLatestLayout() {
+        create(L0);
+        send(KEY_A, "a1");
+        send(KEY_B, "b1");
+        applyLayout(L1, L0);
+        send(KEY_A, "a2");
+        applyLayout(L2, L1);
+        send(KEY_A, "a3");
+        assertThat(sent).hasSize(2);
+
+        complete(0, new TopicTerminatedException("sealed"));
+        assertThat(values(1)).isEmpty();
+        assertThat(values(3)).containsExactly("a1", "a2", "a3");
+        assertThat(values(2)).containsExactly("b1");
+        completeAll();
+        assertThat(closes).containsExactly(0L);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The segment's topic was deleted: its producer closes itself, and the outcome of its messages is unknown. */
+    @Test
+    public void theMessagesOfADeletedSegmentAreSentAgain() {
+        create(L0);
+        var a1 = send(KEY_A, "a1");
+        var a2 = send(KEY_A, "a2");
+        applyLayout(L1, L0);
+        complete(0, new AlreadyClosedException("closed"));
+        assertThat(values(1)).containsExactly("a1", "a2");
+        completeAll();
+        assertThat(a1).isCompleted();
+        assertThat(a2).isCompleted();
+        assertThat(closes).containsExactly(0L);
+    }
+
+    @Test
+    public void withSequenceIdsNothingIsSentBeforeAllDroppedSegmentsHaveAnswered() {
+        create(L1);
+        send(KEY_A, 1);
+        send(KEY_B, 2);
+        applyLayout(MERGED, L1);
+        send(KEY_A, 3);
+        complete(1, null);
+        assertThat(closes).containsExactly(1L);
+        assertThat(values(5)).isEmpty();
+
+        complete(2, new TopicTerminatedException("sealed"));
+        assertThat(values(5)).containsExactly("2", "3");
+        assertThat(closes).containsExactly(1L, 2L);
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The segment is dropped when the message is routed, but not in the segment's queue yet. */
+    @Test
+    public void aMessageThatIsNotHandedOverYetSkipsADroppedSegment() {
+        create(L0);
+        send(KEY_A, "a1");
+        producer.queuedDispatchHook = __ -> {
+            producer.queuedDispatchHook = null;
+            applyLayout(L1, L0);
+        };
+        send(KEY_A, "a2");
+        assertThat(values(0)).containsExactly("a1");
+        // It keeps its place behind the message that the segment has.
+        assertThat(values(1)).isEmpty();
+        assertThat(closes).isEmpty();
+
+        complete(0, null);
+        assertThat(values(1)).containsExactly("a2");
+        assertThat(closes).containsExactly(0L);
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aMessageWhoseSegmentIsDroppedWhileItIsBuiltSkipsIt() {
+        create(L0);
+        whileBuilding = () -> applyLayout(L1, L0);
+        var a = send(KEY_A, "a");
+        assertThat(values(0)).isEmpty();
+        assertThat(values(1)).containsExactly("a");
+        completeAll();
+        assertThat(segmentOf(a)).isEqualTo(1);
+        assertThat(closes).containsExactly(0L);
+    }
+
+    /** The segment's refusal would make the commit fail. */
+    @Test
+    public void aTransactionCanBeCommittedWhenASegmentIsDroppedWhileItsMessageIsBuilt() {
+        create(L0);
+        var test = new TestTransaction();
+        whileBuilding = () -> applyLayout(L1, L0);
+        send(KEY_A, "a", test);
+        awaitValues(1, "a");
+        assertThat(values(0)).isEmpty();
+        assertThat(refused).isEmpty();
+        var commit = test.txn.async().commit();
+        completeAll();
+        assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
+    }
+
+    @DataProvider
+    public static Object[][] creationsOfADroppedSegment() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /**
+     * @param whileCreating the segment is dropped inside the call that creates its producer, before the producer can
+     *                      be found
+     */
+    @Test(dataProvider = "creationsOfADroppedSegment")
+    public void aQueueDoesNotWaitForTheProducerOfADroppedSegment(boolean whileCreating) {
+        var creation = new CompletableFuture<Producer<String>>();
+        createSegment0With(() -> {
+            if (whileCreating) {
+                applyLayout(L1, L0);
+            }
+            return creation;
+        });
+        create(L0);
+        var a1 = send(KEY_A, "a1");
+        var a2 = send(KEY_A, "a2");
+        if (!whileCreating) {
+            applyLayout(L1, L0);
+        }
+        dispatchExecutor.runAll();
+        assertThat(values(1)).containsExactly("a1", "a2");
+        completeAll();
+        assertThat(a1).isCompleted();
+        assertThat(a2).isCompleted();
+        assertThat(producer.lastSequenceId()).isEqualTo(-1);
+        assertThat(memory.currentUsage()).isZero();
+
+        // Nothing else happens to the segment, but its producer must not stay open.
+        assertThat(closes).isEmpty();
+        creation.complete(segmentProducer(0));
+        dispatchExecutor.runAll();
+        assertThat(closes).containsExactly(0L);
+        assertThat(values(0)).isEmpty();
+    }
+
+    @Test
+    public void aCreationThatNeverEndsDoesNotKeepTheProducerFromClosing() {
+        createSegment0With(CompletableFuture::new);
+        create(L0);
+        send(KEY_A, "a");
+        applyLayout(L1, L0);
+        completeAll();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
+    /** An exclusive producer attaches to all segments without a send. */
+    @Test
+    public void aProducerCreatedWithoutASendIsClosedIfItsSegmentWasDroppedMeanwhile() {
+        createSegment0With(() -> {
+            applyLayout(L1, L0);
+            return CompletableFuture.completedFuture(segmentProducer(0));
+        });
+        accessMode = ProducerAccessMode.Exclusive;
+        create(L0);
+        assertThat(producer.eagerAttachInitialAsync()).succeedsWithin(10, TimeUnit.SECONDS);
+        Awaitility.await().pollInSameThread().untilAsserted(() -> {
+            dispatchExecutor.runAll();
+            assertThat(closes).containsExactly(0L);
+        });
+    }
+
+    /** A broker that hasn't seen the latest layout can send an older one after a reconnect. */
+    @Test
+    public void aSegmentThatIsBackInTheLayoutGetsMessagesAgain() {
+        create(L0);
+        send(KEY_A, "a1");
+        applyLayout(L1, L0);
+        applyLayout(L0, L1);
+        complete(0, null);
+        send(KEY_A, "a2");
+        assertThat(values(0)).containsExactly("a1", "a2");
+        assertThat(closes).isEmpty();
+        completeAll();
+        applyLayout(L1, L0);
+        assertThat(closes).containsExactly(0L);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** Closing doesn't depend on the task that closes the producer of a dropped segment. */
+    @Test(dataProvider = "creationsOfADroppedSegment")
+    public void closeDoesNotDependOnTheDispatchExecutor(boolean refuses) {
+        create(L0);
+        send(KEY_A, "a");
+        applyLayout(L1, L0);
+        dispatchExecutor.paused = true;
+        dispatchExecutor.shutdown = refuses;
+        segmentCloseResult = new CompletableFuture<>();
+        complete(0, null);
+        assertThat(closes).hasSize(refuses ? 1 : 0);
+
+        var closed = producer.closeAsync();
+        assertThat(closes).containsExactly(0L);
+        assertThat(closed).isNotDone();
+        segmentCloseResult.complete(null);
+        assertThat(closed).isCompleted();
+
+        // The task does nothing more, if it ever runs.
+        dispatchExecutor.shutdown = false;
+        dispatchExecutor.paused = false;
+        dispatchExecutor.runAll();
+        assertThat(closes).containsExactly(0L);
+    }
+
+    @Test
+    public void closeFailsTheMessagesThatADroppedSegmentHasNotAnswered() {
+        create(L0);
+        var a = send(KEY_A, "a");
+        applyLayout(L1, L0);
+        var held = send(KEY_A, "held");
+        segmentCloseResult = new CompletableFuture<>();
+        var closed = producer.closeAsync();
+        assertThat(closes).containsExactly(0L);
+        assertThat(closed).isNotDone();
+        assertClosedFailure(held);
+
+        complete(0, new AlreadyClosedException("closed"));
+        segmentCloseResult.complete(null);
+        assertClosedFailure(a);
+        assertThat(closed).isCompleted();
+        assertThat(sent).hasSize(1);
+        assertThat(closes).containsExactly(0L);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    private void createSegment0With(Supplier<CompletableFuture<Producer<String>>> creation) {
+        doAnswer(invocation -> {
+            ProducerConfigurationData conf = invocation.getArgument(0);
+            long segmentId = segmentIds.get(conf.getTopicName());
+            return segmentId == 0 ? creation.get() : CompletableFuture.completedFuture(segmentProducer(segmentId));
+        }).when(v4).createSegmentProducerAsync(any(), any());
+    }
+
     private String segmentTopic(long segmentId) {
         return segmentIds.entrySet().stream().filter(entry -> entry.getValue() == segmentId)
                 .findFirst().orElseThrow().getKey();
@@ -1757,6 +2063,7 @@ public class ScalableTopicProducerOrderingTest {
         conf.setSendTimeoutMs(sendTimeoutMs);
         conf.setBlockIfQueueFull(blockIfQueueFull);
         conf.setBatchingEnabled(batching);
+        conf.setAccessMode(accessMode);
         dispatchExecutor.testThread = Thread.currentThread();
         producer = new ScalableTopicProducer<>(client, Schema.string(), conf, watch, initial);
     }
@@ -1889,6 +2196,7 @@ public class ScalableTopicProducerOrderingTest {
         when(producer.getLastSequenceId()).thenAnswer(__ -> lastSequenceIds.getOrDefault(segmentId, -1L));
         when(producer.closeAsync()).thenAnswer(__ -> {
             closedSegments.add(segmentId);
+            closes.add(segmentId);
             return segmentCloseResult;
         });
         return producer;

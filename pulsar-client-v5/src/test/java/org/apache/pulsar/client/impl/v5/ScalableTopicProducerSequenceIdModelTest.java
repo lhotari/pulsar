@@ -66,8 +66,9 @@ import org.testng.annotations.Test;
 /**
  * Runs {@link ScalableTopicProducer} against a model of the broker: segments with deduplication, which drop a
  * message whose sequence ID isn't above the highest one they have stored, but report it as sent, and which
- * refuse messages once they are sealed by a split or merge. Whatever happens, a send that succeeds must have
- * stored its message in some segment.
+ * refuse new messages once they are sealed by a split or merge. They still confirm those that they have stored.
+ * Whatever happens, a send that succeeds must have stored its message in some segment, and only once if the
+ * application didn't send it again.
  */
 public class ScalableTopicProducerSequenceIdModelTest {
 
@@ -187,6 +188,8 @@ public class ScalableTopicProducerSequenceIdModelTest {
         private final Map<Long, String> keys = new HashMap<>();
         private final TreeSet<Long> failed = new TreeSet<>();
         private final Set<Long> succeeded = new TreeSet<>();
+        /** The sends that failed at some time: the application sends them again, although a segment can have them. */
+        private final Set<Long> sentAgain = new TreeSet<>();
         private long nextId = 1;
 
         History(int seed) {
@@ -236,6 +239,8 @@ public class ScalableTopicProducerSequenceIdModelTest {
                 }
             }
             assertThat(cluster.stored()).as("stored").containsAll(succeeded);
+            assertThat(cluster.stored()).as("stored, of those that the application sent once")
+                    .filteredOn(id -> !sentAgain.contains(id)).doesNotHaveDuplicates();
             while (cluster.finishCreation(false) != null || cluster.answerNext(false)) {
                 executor.runAll();
             }
@@ -273,6 +278,9 @@ public class ScalableTopicProducerSequenceIdModelTest {
                 boolean success = !send.getValue().isCompletedExceptionally();
                 log.add("  " + send.getKey() + (success ? " succeeded" : " failed"));
                 (success ? succeeded : failed).add(send.getKey());
+                if (!success) {
+                    sentAgain.add(send.getKey());
+                }
                 if (success) {
                     assertThat(cluster.stored()).as("stored").contains(send.getKey());
                 }
@@ -323,10 +331,9 @@ public class ScalableTopicProducerSequenceIdModelTest {
             return segments.values().stream().filter(s -> !s.sealed).map(s -> s.id).toList();
         }
 
-        synchronized TreeSet<Long> stored() {
-            TreeSet<Long> stored = new TreeSet<>();
-            segments.values().forEach(s -> stored.addAll(s.stored));
-            return stored;
+        /** The sequence IDs of all stored messages in order, one for each copy. */
+        synchronized List<Long> stored() {
+            return segments.values().stream().flatMap(s -> s.stored.stream()).sorted().toList();
         }
 
         /** Splits a segment, or merges two neighbors. */
@@ -359,9 +366,10 @@ public class ScalableTopicProducerSequenceIdModelTest {
         }
 
         /**
-         * Answers the first send of a random segment that has any. A sealed segment refuses it and the ones
-         * behind it, as the v4 producer fails all its sends then. If {@code answerLost}, the message is stored
-         * and the segment sealed before the answer arrives, which the producer can't tell from a refusal.
+         * Answers the first send of a random segment that has any. A sealed segment confirms one that it has
+         * stored. It refuses any other, and the ones behind it, as the v4 producer fails all its sends then.
+         * If {@code answerLost}, the segment stores the message and is sealed, but the answer doesn't arrive: the
+         * v4 producer sends the message again after it has reconnected.
          */
         boolean answerNext(boolean answerLost) {
             List<Frame> refused = new ArrayList<>();
@@ -372,24 +380,23 @@ public class ScalableTopicProducerSequenceIdModelTest {
                     return false;
                 }
                 Segment segment = waiting.get(random.nextInt(waiting.size()));
-                if (segment.sealed) {
+                Frame first = segment.frames.element();
+                boolean stored = first.sequenceId() <= segment.highest;
+                if (segment.sealed && !stored) {
                     refused.addAll(segment.frames);
                     segment.frames.clear();
                 } else {
-                    answered = segment.frames.remove();
-                    if (answered.sequenceId() > segment.highest) {
-                        segment.highest = answered.sequenceId();
-                        segment.stored.add(answered.sequenceId());
+                    if (!stored) {
+                        segment.highest = first.sequenceId();
+                        segment.stored.add(first.sequenceId());
                     }
-                    if (answerLost) {
-                        refused.add(answered);
-                        refused.addAll(segment.frames);
-                        segment.frames.clear();
+                    if (answerLost && !segment.sealed) {
                         segment.sealed = true;
                         long next = segments.size();
                         segments.put(next, new Segment(next, segment.start, segment.end));
                         epoch++;
-                        answered = null;
+                    } else {
+                        answered = segment.frames.remove();
                     }
                 }
             }
@@ -448,10 +455,15 @@ public class ScalableTopicProducerSequenceIdModelTest {
                     switch (call.getMethod().getName()) {
                         case "newMessage" -> message(segmentId);
                         case "closeAsync" -> {
-                            // The sends in flight stay so until the segment answers them.
+                            List<Frame> unanswered;
                             synchronized (this) {
-                                segments.get(segmentId).producerClosed = true;
+                                Segment segment = segments.get(segmentId);
+                                segment.producerClosed = true;
+                                unanswered = new ArrayList<>(segment.frames);
+                                segment.frames.clear();
                             }
+                            unanswered.forEach(frame ->
+                                    frame.result().completeExceptionally(new AlreadyClosedException("closed")));
                             yield CompletableFuture.completedFuture(null);
                         }
                         default -> null;

@@ -189,8 +189,7 @@ public class V5ProducerDeduplicationAcrossMergeTest extends V5ProducerDeduplicat
             Awaitility.await().until(() -> heldFrames("out SEND") == 1);
 
             admin.scalableTopics().mergeSegments(topic, parents.get(0), parents.get(1));
-            // The producer closes a sealed segment's producer only after it applied the new layout.
-            Awaitility.await().until(() -> heldFrames("out CLOSE_PRODUCER") == 1);
+            Awaitility.await().until(() -> !((ScalableTopicProducer<Long>) producer).isActive(parents.get(0)));
             assertThat(sends.get(ids[2])).isNotDone();
             assertThat(topicB.getMsgInCounter()).isEqualTo(1);
 
