@@ -364,7 +364,15 @@ public class ScalableTopics extends AdminResource {
                                                              TopicName persistentBase, boolean force) {
         return resources().runWithCreationLock(scalableName,
                         lock -> createMigratedScalableTopicAsync(scalableName, persistentBase, force, lock))
-                .thenCompose(partitions -> terminateLegacyTopicsAsync(persistentBase, partitions));
+                .thenCompose(partitions -> terminateLegacyTopicsAsync(persistentBase, partitions)
+                        .whenComplete((__, ex) -> {
+                            if (ex != null) {
+                                // The topic is scalable now. Its controller retries the termination, so make
+                                // sure that there is one, also if no consumer or admin request creates it.
+                                pulsar().getBrokerService().getScalableTopicService()
+                                        .getOrCreateController(scalableName);
+                            }
+                        }));
     }
 
     /**

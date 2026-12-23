@@ -63,6 +63,7 @@ import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
@@ -161,6 +162,15 @@ public class ScalableTopicController {
     private volatile long lastRebucketAtMs = Long.MIN_VALUE;
     private volatile String autoScaleBlockedReason;
     private volatile LastLayoutOperation lastLayoutOperation;
+
+    /**
+     * The terminations of the topics that legacy segments wrap, by topic name. A migration (PIP-475) terminates them
+     * only after it has created the scalable topic, so a failed or interrupted one leaves them writable. A successful
+     * termination stays here, so that it is requested once; a failed one is removed, to be tried again.
+     */
+    private final ConcurrentHashMap<String, CompletableFuture<Boolean>> legacyTerminations = new ConcurrentHashMap<>();
+    /** The legacy topics whose failed termination has been logged. */
+    private final Set<String> failedLegacyTerminations = ConcurrentHashMap.newKeySet();
 
     /**
      * Layout changes, subscription mutations and session changes share an asynchronous queue per term.
@@ -570,6 +580,69 @@ public class ScalableTopicController {
         metrics.recordTakeover(elapsedSeconds(startedNanos), true);
         // Not under the monitor: the requests that waited for the takeover go on from here.
         served.complete(null);
+        terminateLegacyTopics(term, Backoff.builder()
+                .initialDelay(Duration.ofSeconds(1))
+                .maxBackoff(Duration.ofMinutes(1))
+                .build());
+    }
+
+    /**
+     * Terminate the topics of the legacy segments, again after a delay until that has succeeded, for as long as this
+     * controller leads. The GC and the drain checks terminate too, but without consumers nothing drains, and the GC
+     * looks only after the retention time.
+     */
+    private void terminateLegacyTopics(long term, Backoff backoff) {
+        if (!isCurrentTerm(term)) {
+            return;
+        }
+        List<CompletableFuture<Boolean>> terminations = currentLayout.getAllSegments().values().stream()
+                .filter(SegmentInfo::isLegacy)
+                .map(this::terminateLegacyTopic)
+                .toList();
+        CompletableFuture.allOf(terminations.toArray(CompletableFuture[]::new)).thenRun(() -> {
+            if (!terminations.stream().allMatch(CompletableFuture::join)) {
+                scheduler().schedule(() -> terminateLegacyTopics(term, backoff),
+                        backoff.next().toMillis(), TimeUnit.MILLISECONDS);
+            }
+        });
+    }
+
+    /**
+     * Terminate the topic that a legacy segment wraps, unless that has succeeded before. Completes with true once the
+     * topic can't take a message anymore, also because it doesn't exist, and with false if it may still take one. It
+     * doesn't complete exceptionally: the first failure is logged here, and the callers try again.
+     */
+    private CompletableFuture<Boolean> terminateLegacyTopic(SegmentInfo segment) {
+        String legacyTopic = segment.legacyTopicName();
+        CompletableFuture<Boolean> result = new CompletableFuture<>();
+        CompletableFuture<Boolean> requested = legacyTerminations.putIfAbsent(legacyTopic, result);
+        if (requested != null) {
+            return requested;
+        }
+        CompletableFuture<MessageId> request;
+        try {
+            request = brokerService.getPulsar().getAdminClient().topics().terminateTopicAsync(legacyTopic);
+        } catch (Exception e) {
+            request = CompletableFuture.failedFuture(e);
+        }
+        request.whenComplete((__, ex) -> {
+            Throwable cause = ex == null ? null : FutureUtil.unwrapCompletionException(ex);
+            boolean missing = cause instanceof PulsarAdminException.NotFoundException;
+            if (cause != null) {
+                // A missing topic isn't remembered either: it could be created again.
+                legacyTerminations.remove(legacyTopic, result);
+            }
+            if (cause == null || missing) {
+                if (failedLegacyTerminations.remove(legacyTopic)) {
+                    log.info().attr("legacyTopic", legacyTopic).log("Terminated the migrated topic");
+                }
+            } else if (failedLegacyTerminations.add(legacyTopic)) {
+                log.warn().attr("legacyTopic", legacyTopic).exceptionMessage(cause)
+                        .log("Failed to terminate a migrated topic, retrying; its segment is kept until then");
+            }
+            result.complete(cause == null || missing);
+        });
+        return result;
     }
 
     /**
@@ -1181,17 +1254,20 @@ public class ScalableTopicController {
      *
      * <p>A legacy segment is checked on the {@code persistent://} topic it wraps, which the
      * segment endpoints can't address. If that topic no longer exists (deleted out of band,
-     * e.g. by the inactive-topic GC), nothing is left to read on it: it counts as drained.
+     * e.g. by the inactive-topic GC), nothing is left to read on it: it counts as drained. A topic
+     * that isn't terminated is not drained, since it can take a message after the check.
      */
     private CompletableFuture<Boolean> isSegmentDrained(SegmentInfo segment, String subscription) {
         if (segment.isLegacy()) {
-            return legacySubscriptionBacklogs(segment).thenApply(backlogs -> backlogs
-                    .map(bySubscription -> {
-                        Long backlog = bySubscription.get(subscription);
-                        // No cursor: the subscription hasn't attached to the legacy topic yet.
-                        return backlog != null && backlog <= 0;
-                    })
-                    .orElse(true));
+            return terminateLegacyTopic(segment).thenCompose(terminated -> !terminated
+                    ? CompletableFuture.completedFuture(false)
+                    : legacySubscriptionBacklogs(segment).thenApply(backlogs -> backlogs
+                            .map(bySubscription -> {
+                                Long backlog = bySubscription.get(subscription);
+                                // No cursor: the subscription hasn't attached to the legacy topic yet.
+                                return backlog != null && backlog <= 0;
+                            })
+                            .orElse(true)));
         }
         String segmentTopicName = toSegmentPersistentName(segment);
         try {
@@ -1217,7 +1293,8 @@ public class ScalableTopicController {
     /**
      * The backlog of every durable subscription, other than the compaction cursor, of the
      * {@code persistent://} topic a legacy segment wraps, read through the regular topic stats
-     * endpoint. Empty if that topic no longer exists.
+     * endpoint. Empty if that topic no longer exists. Call only once the topic is terminated, see
+     * {@link #terminateLegacyTopic}: a backlog of zero means nothing before that.
      */
     private CompletableFuture<Optional<Map<String, Long>>> legacySubscriptionBacklogs(SegmentInfo segment) {
         final PulsarAdmin admin;
@@ -2687,11 +2764,13 @@ public class ScalableTopicController {
      */
     private CompletableFuture<Boolean> prunable(SegmentInfo seg, List<String> subs) {
         if (seg.isLegacy()) {
-            return legacySubscriptionBacklogs(seg).thenApply(backlogs -> backlogs
-                    .map(bySubscription -> bySubscription.keySet().containsAll(subs)
-                            && bySubscription.values().stream().allMatch(backlog -> backlog <= 0))
-                    // The topic is gone, and its data with it.
-                    .orElse(true));
+            return terminateLegacyTopic(seg).thenCompose(terminated -> !terminated
+                    ? CompletableFuture.completedFuture(false)
+                    : legacySubscriptionBacklogs(seg).thenApply(backlogs -> backlogs
+                            .map(bySubscription -> bySubscription.keySet().containsAll(subs)
+                                    && bySubscription.values().stream().allMatch(backlog -> backlog <= 0))
+                            // The topic is gone, and its data with it.
+                            .orElse(true)));
         }
         // The stats first: the cursors read after them from the metadata store include every durable subscription
         // in the stats, and a subscription created between the two reads is among the durable ones but not in the
