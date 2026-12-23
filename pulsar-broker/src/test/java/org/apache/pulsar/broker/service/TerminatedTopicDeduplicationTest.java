@@ -286,18 +286,37 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
         if (!firstMessage) {
             producer.send(bytes("answered"));
         }
-        CompletableFuture<Void> bookKeeperAnswer =
-                pulsarTestContext.getMockBookKeeper().addEntryResponseGate();
-        CompletableFuture<MessageId> send = producer.sendAsync(bytes("pending"));
-        Awaitility.await().untilAsserted(() -> assertThat(topic(topicName).getProducers()
-                .get(producer.getProducerName()).getPendingPublishAcks()).isEqualTo(1));
+        PersistentTopic topic = topic(topicName);
+        CompletableFuture<Void> bookKeeperAdd = pulsarTestContext.getMockBookKeeper().promiseAfter(0);
+        CompletableFuture<MessageId> send = sendWhoseAddIsPending(producer, topic);
 
         terminate(topicName);
 
         Awaitility.await().during(Duration.ofSeconds(1)).atMost(TIMEOUT)
                 .untilAsserted(() -> assertThat(send).isNotDone());
-        bookKeeperAnswer.complete(null);
+        bookKeeperAdd.completeExceptionally(BKException.create(BKException.Code.LedgerClosedException));
+        assertTerminated(List.of(send));
+        assertThat(topic(topicName)).as("topic").isSameAs(topic);
+    }
+
+    /** The ledger has the message, although its add isn't confirmed: the topic has to be loaded again to know it. */
+    @Test
+    public void testAnswersStoredMessageWhoseAddIsPending() throws Exception {
+        String topicName = newSegment();
+        ProducerImpl<byte[]> producer = newProducer(topicName, conf -> { });
+        PersistentTopic topic = topic(topicName);
+        CompletableFuture<Void> bookKeeperAnswer = pulsarTestContext.getMockBookKeeper().addEntryResponseGate();
+        CompletableFuture<MessageId> send = sendWhoseAddIsPending(producer, topic);
+        PulsarMockLedgerHandle ledger = pulsarTestContext.getMockBookKeeper().getLedgerMap()
+                .get(topic.getManagedLedger().getLastConfirmedEntry().getLedgerId());
+        Awaitility.await().untilAsserted(() -> assertThat(ledger.getLastAddConfirmed()).isZero());
+
+        terminate(topicName);
+
         assertStored(List.of(send));
+        assertThat(topic(topicName)).as("topic loaded again").isNotSameAs(topic);
+        assertThat(topic(topicName).getManagedLedger().getNumberOfEntries()).isEqualTo(1);
+        bookKeeperAnswer.complete(null);
     }
 
     /** A message that is rejected before a later one is stored isn't a duplicate. */
@@ -753,6 +772,14 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
             sends.add(producer.newMessage().sequenceId(sequenceId).value(bytes("" + sequenceId)).sendAsync());
         }
         return sends;
+    }
+
+    private static CompletableFuture<MessageId> sendWhoseAddIsPending(ProducerImpl<byte[]> producer,
+            PersistentTopic topic) {
+        CompletableFuture<MessageId> send = producer.sendAsync(bytes("pending"));
+        Awaitility.await().untilAsserted(() ->
+                assertThat(topic.getManagedLedger().getPendingAddEntriesCount()).isEqualTo(1));
+        return send;
     }
 
     /** The bookies store the message, and the recovery of the ledger finds it. */
