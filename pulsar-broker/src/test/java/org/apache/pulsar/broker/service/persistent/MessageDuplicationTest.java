@@ -250,9 +250,10 @@ public class MessageDuplicationTest extends BrokerTestBase {
 
         // off or on, while the topic is closed: the topic loaded again may use a cursor of the same name
         doReturn(true).when(topic).isClosingOrDeleting();
-        assertTrue(deduplication.checkStatus().isCompletedExceptionally());
+        deduplication.checkStatus();
+        assertEquals(deletes.size(), 1);
         doReturn(true).when(topic).isDeduplicationEnabled();
-        assertTrue(deduplication.checkStatus().isCompletedExceptionally());
+        deduplication.checkStatus();
         assertEquals(deletes.size(), 1);
         assertEquals(opens.size(), 0);
         assertEquals(deduplication.getStatus(), MessageDeduplication.Status.Failed);
@@ -285,9 +286,22 @@ public class MessageDuplicationTest extends BrokerTestBase {
 
         // on: there is no failed delete left to complete
         doReturn(true).when(topic).isDeduplicationEnabled();
-        deduplication.checkStatus();
+        enabled = deduplication.checkStatus();
         assertEquals(deletes.size(), 4);
         assertEquals(opens.size(), 2);
+        opens.get(1).openCursorComplete(cursor, null);
+        assertTrue(enabled.isDone());
+        assertEquals(deduplication.getStatus(), MessageDeduplication.Status.Enabled);
+
+        // off, while the topic is closing: nothing happens until the close has failed and the topic goes on
+        doReturn(false).when(topic).isDeduplicationEnabled();
+        doReturn(true).when(topic).isClosingOrDeleting();
+        deduplication.checkStatus();
+        assertEquals(deletes.size(), 4);
+        assertEquals(deduplication.getStatus(), MessageDeduplication.Status.Enabled);
+        doReturn(false).when(topic).isClosingOrDeleting();
+        deduplication.checkStatus();
+        assertEquals(deletes.size(), 5);
     }
 
     @Test

@@ -190,10 +190,9 @@ public class MessageDeduplication {
                 pulsar.getExecutor().schedule(this::checkStatus, 1, TimeUnit.MINUTES);
                 return CompletableFuture.completedFuture(null);
             }
-            if (cursorDeleteFailed && topic.isClosingOrDeleting()) {
-                // Don't delete the cursor again: the topic can be loaded again already, with a new cursor of this name
-                return CompletableFuture.failedFuture(
-                        new ManagedLedgerException.ManagedLedgerAlreadyClosedException("Topic is closed"));
+            if (topic.isClosingOrDeleting()) {
+                // The topic can be loaded again already, and deleting the cursor here would delete the one that it uses
+                return CompletableFuture.completedFuture(null);
             }
             if (status == Status.Initialized && !shouldBeEnabled) {
                 status = Status.Removing;

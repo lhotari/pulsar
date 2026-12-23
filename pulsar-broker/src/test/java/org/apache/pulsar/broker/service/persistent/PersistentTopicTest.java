@@ -847,17 +847,7 @@ public class PersistentTopicTest extends BrokerTestBase {
         producer.newMessage().sequenceId(5).value("again").send();
         assertThat(topic.getManagedLedger().getNumberOfEntries()).isEqualTo(2);
         // The new cursor can store snapshots, which a deleted one can't
-        Awaitility.await().untilAsserted(() -> assertThat(topic.getPendingNonMarkerWriteOps().get()).isZero());
-        topic.checkDeduplicationSnapshot();
-        Awaitility.await().untilAsserted(() ->
-                assertThat(deduplication.getManagedCursor().getPersistentMarkDeletedPosition())
-                        .isEqualTo(topic.getLastPosition()));
-
-        admin.topics().unload(topicName);
-        PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
-        assertThat(reloaded.getMessageDeduplication().getManagedCursor().getProperties())
-                .containsEntry("producer", 5L);
-        assertThat(reloaded.getLastPublishedSequenceId("producer")).isEqualTo(5);
+        assertSnapshotIsStored(topic, "producer", 5);
     }
 
     /**
@@ -886,8 +876,27 @@ public class PersistentTopicTest extends BrokerTestBase {
 
         CompletableFuture<Void> lateCheck = unloaded.checkDeduplicationStatus();
         Awaitility.await().until(lateCheck::isDone);
+
         assertThat(pulsar.getLocalMetadataStore().exists(cursorPath).get(10, TimeUnit.SECONDS)).isTrue();
-        assertThat(lateCheck).isCompletedExceptionally();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName)
+                .producerName("producer").enableBatching(false).create();
+        producer.newMessage().sequenceId(5).value("message").send();
+        assertSnapshotIsStored(reloaded, "producer", 5);
+    }
+
+    private void assertSnapshotIsStored(PersistentTopic topic, String producerName, long sequenceId) throws Exception {
+        Awaitility.await().untilAsserted(() -> assertThat(topic.getPendingNonMarkerWriteOps().get()).isZero());
+        topic.checkDeduplicationSnapshot();
+        Awaitility.await().untilAsserted(() ->
+                assertThat(topic.getMessageDeduplication().getManagedCursor().getPersistentMarkDeletedPosition())
+                        .isEqualTo(topic.getLastPosition()));
+        admin.topics().unload(topic.getName());
+        PersistentTopic reloaded =
+                (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic.getName()).get().get();
+        assertThat(reloaded.getMessageDeduplication().getManagedCursor().getProperties())
+                .containsEntry(producerName, sequenceId);
+        assertThat(reloaded.getLastPublishedSequenceId(producerName)).isEqualTo(sequenceId);
     }
 
     private void failNextDelete(String path) {
