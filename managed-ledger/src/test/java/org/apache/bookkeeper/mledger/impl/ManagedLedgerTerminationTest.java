@@ -30,6 +30,8 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -567,6 +569,42 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         assertThat(entries).extracting(Entry::getPosition)
                 .containsExactly(p0, PositionFactory.create(p0.getLedgerId(), 1), repeated);
         entries.forEach(Entry::release);
+    }
+
+    @DataProvider(name = "entriesBeforeTermination")
+    public Object[][] entriesBeforeTermination() {
+        return new Object[][] {{0, 0}, {0, 25}, {4, 0}, {5, 0}, {5, 25}};
+    }
+
+    /**
+     * With an empty or trimmed ledger, and with adds and rollovers in progress.
+     */
+    @Test(timeOut = 20000, dataProvider = "entriesBeforeTermination")
+    public void ordinaryTerminationDoesNotRequireReopen(int consumed, int inFlight) throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2);
+        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        config.setRetentionTime(0, TimeUnit.MILLISECONDS);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ManagedCursor cursor = ledger.openCursor("c1");
+        for (int i = 0; i < consumed; i++) {
+            cursor.markDelete(ledger.addEntry("consumed".getBytes()));
+        }
+        if (consumed > 0) {
+            Awaitility.await().untilAsserted(() -> {
+                ledger.trimConsumedLedgersInBackground(new CompletableFuture<>());
+                assertThat(ledger.getNumberOfEntries()).as("trimmed").isLessThan(consumed);
+            });
+        }
+        List<CompletableFuture<Position>> adds = new ArrayList<>();
+        for (int i = 0; i < inFlight; i++) {
+            adds.add(addEntryAsync(ledger, "in flight"));
+        }
+
+        terminateAsync(ledger).get(10, TimeUnit.SECONDS);
+        assertThat(ledger.isReopenRequired()).isFalse();
+        adds.forEach(add -> assertThat(add.handle((position, error) -> true)).succeedsWithin(Duration.ofSeconds(10)));
+        assertThat(ledger.isReopenRequired()).isFalse();
+        assertThat(cursor.getNumberOfEntriesInBacklog(false)).isEqualTo(cursor.getNumberOfEntriesInBacklog(true));
     }
 
     @Test(timeOut = 20000)

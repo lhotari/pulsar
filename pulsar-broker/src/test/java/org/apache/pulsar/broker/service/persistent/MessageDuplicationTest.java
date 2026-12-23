@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -55,6 +56,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -84,6 +86,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.SystemTopicNames;
+import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.compaction.CompactionServiceFactory;
 import org.awaitility.Awaitility;
@@ -222,6 +225,37 @@ public class MessageDuplicationTest extends BrokerTestBase {
             capped.setHighestSequencedPersisted("producer", 1);
             assertTrue(capped.snapshotPersistedSequenceIds().isEmpty());
         }
+    }
+
+    @Test
+    public void testTimedSnapshotIsSkippedWhenTheLedgerIsTerminatedWhileItStarts() {
+        ServiceConfiguration serviceConfiguration = new ServiceConfiguration();
+        serviceConfiguration.setBrokerDeduplicationMaxNumberOfProducers(BROKER_DEDUPLICATION_MAX_NUMBER_PRODUCERS);
+        serviceConfiguration.setReplicatorPrefix(REPLICATOR_PREFIX);
+        PulsarService pulsarService = mock(PulsarService.class);
+        doReturn(serviceConfiguration).when(pulsarService).getConfiguration();
+        HierarchyTopicPolicies policies = new HierarchyTopicPolicies();
+        policies.getDeduplicationSnapshotIntervalSeconds().updateBrokerValue(1);
+        PersistentTopic topic = mock(PersistentTopic.class);
+        doReturn(policies).when(topic).getHierarchyTopicPolicies();
+        // Ends the snapshot at the step after the one under test
+        doReturn(new AtomicLong(1)).when(topic).getPendingNonMarkerWriteOps();
+        // The position that the snapshot reads is the one that the recovery has just set
+        AtomicBoolean recovered = new AtomicBoolean();
+        ManagedLedger ledger = mock(ManagedLedger.class);
+        doAnswer(invocation -> {
+            recovered.set(true);
+            return PositionFactory.create(1, 1);
+        }).when(ledger).getLastConfirmedEntry();
+        doAnswer(invocation -> recovered.get()).when(ledger).isReopenRequired();
+        MessageDeduplication deduplication = spyWithClassAndConstructorArgs(MessageDeduplication.class,
+                pulsarService, topic, ledger);
+        doReturn(true).when(deduplication).isEnabled();
+
+        deduplication.takeSnapshot();
+
+        verify(ledger).getLastConfirmedEntry();
+        verify(topic, never()).getPendingNonMarkerWriteOps();
     }
 
     @Test

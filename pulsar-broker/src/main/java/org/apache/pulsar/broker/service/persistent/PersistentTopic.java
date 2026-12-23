@@ -3930,8 +3930,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 if (isReplicationBacklogExist()) {
                     if (!ledger.isMigrated()) {
                         log.info("applying migration with replication backlog");
-                        return ledger.asyncMigrate().thenCompose(position -> ledger.isReopenRequired()
-                                ? close() : CompletableFuture.completedFuture(null));
+                        return ledger.asyncMigrate().thenApply(position -> null);
                     }
                     log.debug("has replication backlog and applied migration");
                     return CompletableFuture.<Void>completedFuture(null);
@@ -3942,20 +3941,16 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 migrationSubsCreated = true;
                 CompletableFuture<?> migrated = !isMigrated() ? ledger.asyncMigrate()
                         : CompletableFuture.completedFuture(null);
-                return migrated.thenCompose(__ -> {
-                    if (ledger.isReopenRequired()) {
-                        // As in terminate(). The next check goes on with the topic loaded again.
-                        return close();
-                    }
+                return migrated.thenApply(__ -> {
                     subscriptions.forEach((name, sub) -> {
                         if (sub.isSubscriptionMigrated()) {
                             sub.getConsumers().forEach(consumer -> consumer.topicMigrated(clusterUrl));
                         }
                     });
-                    return checkAndDisconnectReplicators()
-                            .thenCompose(___ -> checkAndUnsubscribeSubscriptions())
-                            .thenCompose(___ -> checkAndDisconnectProducers());
-                });
+                    return null;
+                }).thenCompose(__ -> checkAndDisconnectReplicators())
+                        .thenCompose(__ -> checkAndUnsubscribeSubscriptions())
+                        .thenCompose(__ -> checkAndDisconnectProducers());
             });
         });
     }
@@ -5030,7 +5025,15 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         ledger.asyncTerminate(new TerminateCallback() {
             @Override
             public void terminateComplete(Position lastCommittedPosition, Object ctx) {
-                Position lastPosition = lastCommittedPosition;
+                try {
+                    handleTerminated(lastCommittedPosition);
+                } catch (Throwable t) {
+                    // The next call has to try again, instead of waiting for this future
+                    future.completeExceptionally(t);
+                }
+            }
+
+            private void handleTerminated(Position lastPosition) {
                 MessageId messageId = new MessageIdImpl(lastPosition.getLedgerId(), lastPosition.getEntryId(), -1);
 
                 if (ledger.isReopenRequired()) {
