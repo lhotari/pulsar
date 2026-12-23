@@ -369,10 +369,21 @@ public class ScalableTopics extends AdminResource {
                             if (ex != null) {
                                 // The topic is scalable now. Its controller retries the termination, so make
                                 // sure that there is one, also if no consumer or admin request creates it.
-                                pulsar().getBrokerService().getScalableTopicService()
-                                        .getOrCreateController(scalableName);
+                                createControllerAfterFailedMigration(scalableName);
                             }
                         }));
+    }
+
+    private void createControllerAfterFailedMigration(TopicName scalableName) {
+        CompletableFuture.completedFuture(null)
+                .thenCompose(__ -> pulsar().getBrokerService().getScalableTopicService()
+                        .getOrCreateController(scalableName))
+                .exceptionally(ex -> {
+                    log.warn().attr("topic", scalableName).exceptionMessage(ex)
+                            .log("Failed to create the controller after a failed migration,"
+                                    + " the old topics may stay writable until it is created");
+                    return null;
+                });
     }
 
     /**

@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service.scalable;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -28,6 +29,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
@@ -65,6 +67,11 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
     private volatile int failureStatus = 500;
     /** Only requests whose path contains this are failed. */
     private volatile String failingPath = "";
+    /** The first request whose path contains this is answered only once {@link #stuckRelease} is released. */
+    private volatile String stuckPath;
+    private volatile CountDownLatch stuckRelease;
+    /** Whether the request for all partitions, which the migration sends, is failed. */
+    private volatile boolean migrationTerminationFails;
 
     @BeforeMethod(alwaysRun = true)
     @Override
@@ -75,6 +82,9 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
         terminationRequests.set(0);
         failureStatus = 500;
         failingPath = "";
+        stuckPath = null;
+        stuckRelease = new CountDownLatch(1);
+        migrationTerminationFails = false;
         admin.namespaces().setRetention("my-property/my-ns", new RetentionPolicies(0, 0));
     }
 
@@ -228,21 +238,81 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
         assertThat(terminationRequests).hasValue(requests);
     }
 
-    /** Neither a consumer nor the GC looks at the partition that the migration failed to terminate. */
+    /**
+     * Neither a consumer nor the GC looks at the partitions that the migration failed to terminate. The first
+     * request for one partition isn't answered and several for the other fail: each is retried on its own, and
+     * the unanswered attempt expires.
+     */
     @Test
-    public void testFailedPartitionIsTerminated() throws Exception {
+    public void testEachFailedPartitionIsTerminated() throws Exception {
         String topic = newTopicName();
         admin.topics().createPartitionedTopic(topic, 2);
         @Cleanup
         org.apache.pulsar.client.api.Producer<String> v4Producer = v4Producer(topic);
+        stuckPath = "-partition-0/";
         failingPath = "-partition-1/";
-        migrate(topic, 1);
+        migrationTerminationFails = true;
+        CountDownLatch release = stuckRelease;
+        try {
+            migrate(topic, 3);
 
-        for (int i = 0; i < 2; i++) {
-            String partition = TopicName.get(topic).getPartition(i).toString();
-            Awaitility.await().untilAsserted(
-                    () -> assertThat(oldTopic(partition).getManagedLedger().isTerminated()).isTrue());
+            String stuck = TopicName.get(topic).getPartition(0).toString();
+            awaitTerminated(TopicName.get(topic).getPartition(1).toString());
+            assertThat(oldTopic(stuck).getManagedLedger().isTerminated()).isFalse();
+            Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(
+                    () -> assertThat(oldTopic(stuck).getManagedLedger().isTerminated()).isTrue());
+        } finally {
+            release.countDown();
         }
+    }
+
+    /** A 404 from the termination doesn't mean that the topic is gone while its stats are answered. */
+    @Test
+    public void testTopicNotFoundByTerminationButByStatsIsKept() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        PulsarClient v5 = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
+        @Cleanup
+        org.apache.pulsar.client.api.Producer<String> v4Producer = v4Producer(topic);
+        v4Producer.send("before");
+        failureStatus = 404;
+        migrate(topic, Integer.MAX_VALUE);
+
+        @Cleanup
+        StreamConsumer<String> consumer = streamConsumer(v5, topic);
+        receive(consumer, "before");
+        TopicName scalable = TopicName.get(topic).toScalableTopic();
+        Awaitility.await().untilAsserted(() -> assertThat(admin.topics().getStats(topic)
+                .getSubscriptions().get("stream-sub").getMsgBacklog()).isZero());
+        // The retry comes at the longest delay, and neither the GC nor the drain checks send a request.
+        int requests = terminationRequests.get();
+        for (int i = 0; i < 3; i++) {
+            controller(scalable).runGcTickAsync().get(30, TimeUnit.SECONDS);
+        }
+        @Cleanup
+        org.apache.pulsar.client.api.v5.Producer<String> v5Producer =
+                v5.newProducer(Schema.string()).topic(topic).create();
+        v5Producer.newMessage().value("child").send();
+        assertThat(consumer.receive(Duration.ofSeconds(5))).as("a child of an undrained segment").isNull();
+        assertThat(terminationRequests).hasValue(requests);
+        assertThat(admin.topics().getList("my-property/my-ns")).contains(topic);
+        assertThat(admin.scalableTopics().getMetadata(scalable.toString()).getSegments()).containsKey(0L);
+    }
+
+    @Test
+    public void testNoRetryAfterControllerIsReleased() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        org.apache.pulsar.client.api.Producer<String> v4Producer = v4Producer(topic);
+        migrate(topic, Integer.MAX_VALUE);
+        TopicName scalable = TopicName.get(topic).toScalableTopic();
+        controller(scalable);
+        pulsar.getBrokerService().getScalableTopicService().releaseController(scalable).get(10, TimeUnit.SECONDS);
+        // A request that was sent before the release is counted by now.
+        Thread.sleep(500);
+        int requests = terminationRequests.get();
+        Awaitility.await().during(Duration.ofSeconds(5)).atMost(Duration.ofSeconds(10))
+                .until(() -> terminationRequests.get() == requests);
     }
 
     @Test
@@ -255,7 +325,7 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
 
         TopicName scalable = TopicName.get(topic).toScalableTopic();
         // A retry can still be in flight for the first tick.
-        Awaitility.await().untilAsserted(() -> {
+        Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
             controller(scalable).runGcTickAsync().get(30, TimeUnit.SECONDS);
             assertThat(admin.scalableTopics().getMetadata(scalable.toString()).getSegments()).doesNotContainKey(0L);
         });
@@ -294,6 +364,9 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
         terminationsToFail.set(failures);
         assertThatThrownBy(() -> admin.scalableTopics().migrateToScalable(topic, true))
                 .isInstanceOf(PulsarAdminException.class);
+        // The migration was committed all the same.
+        assertThatCode(() -> admin.scalableTopics().getMetadata(TopicName.get(topic).toScalableTopic().toString()))
+                .doesNotThrowAnyException();
     }
 
     /** Whether the topic accepts the message: false if it is terminated, and any other failure is thrown. */
@@ -337,6 +410,21 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
         public void onFilter(ServletRequest request, ServletResponse response, FilterChain chain)
                 throws IOException, ServletException {
             String path = ((HttpServletRequest) request).getRequestURI();
+            if (migrationTerminationFails && path.endsWith("/terminate/partitions")) {
+                ((HttpServletResponse) response).sendError(500, "injected termination failure");
+                return;
+            }
+            String stuck = stuckPath;
+            if (stuck != null && path.endsWith("/terminate") && path.contains(stuck)) {
+                stuckPath = null;
+                try {
+                    stuckRelease.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                ((HttpServletResponse) response).sendError(500, "injected termination failure");
+                return;
+            }
             if (path.endsWith("/terminate")) {
                 terminationRequests.incrementAndGet();
                 if (path.contains(failingPath) && terminationsToFail.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
