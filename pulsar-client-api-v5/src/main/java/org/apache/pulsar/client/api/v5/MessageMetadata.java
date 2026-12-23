@@ -91,8 +91,13 @@ public interface MessageMetadata<T, BuilderT extends MessageMetadata<T, BuilderT
      *
      * <p>Each ID must be higher than those of all messages sent before it by the same producer, whatever
      * their keys. With deduplication enabled, a message with a lower ID can be taken for a duplicate: it
-     * is dropped although its send succeeds. After a send has failed, send that message and the ones after
-     * it again in the same order.
+     * is dropped although its send succeeds. Calls that overlap in time have no defined order, so threads
+     * that share a producer have to assign the IDs and call send one at a time.
+     *
+     * <p>When a send fails, other pending sends can fail with it. Send all messages that failed again in the
+     * order of their IDs, before any new message. This isn't safe with batching if the messages have keys:
+     * messages with different keys can be in different batches, so a message with a higher ID can have been
+     * stored although one with a lower ID failed, which is then dropped when it is sent again.
      *
      * <p>Either set the ID of every message of a producer or of none. The IDs that are assigned
      * automatically do not take the ones set here into account.
