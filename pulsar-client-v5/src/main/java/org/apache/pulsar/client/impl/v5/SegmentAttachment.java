@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.MessageId;
@@ -38,7 +39,46 @@ import org.apache.pulsar.common.util.FutureUtil;
  */
 final class SegmentAttachment<T> {
 
+    /** The stream consumer that attaches: one for a namespace's consumer and all its topics. */
+    static final class Owner {
+        final AtomicBoolean foreignPositionReported = new AtomicBoolean();
+    }
+
+    /**
+     * Identifies an attachment in the position vectors, which outlive it. Carries no reference to a consumer, so that
+     * message ids kept by the application don't keep consumers and undelivered messages in memory.
+     */
+    static final class Token {
+        final Owner owner;
+        /** Whether the attachment had only a part of the segment's messages. */
+        final boolean shared;
+
+        Token(Owner owner, boolean shared) {
+            this.owner = owner;
+            this.shared = shared;
+        }
+    }
+
+    enum State {
+        /** Delivering messages, or about to. */
+        OPEN,
+        /**
+         * PIP-486: being released. Nothing more is delivered, while the application acks what it was handed. A message
+         * received meanwhile stays unacked and is redelivered, in order, to the segment's next owner.
+         */
+        DRAINING,
+        /** Done with the segment. Acks of what was delivered have no effect any more. */
+        RETIRED
+    }
+
     final long segmentId;
+    final Token token;
+
+    /**
+     * Written while holding the consumer's delivery lock, under which it is also checked before a delivery: a delivery
+     * is either complete when a release starts, and part of what the release waits for, or it doesn't happen.
+     */
+    volatile State state = State.OPEN;
 
     /**
      * PIP-486: the entry-bucket ranges subscribed with, so that a change in ownership (a consumer joined or left)
@@ -50,16 +90,26 @@ final class SegmentAttachment<T> {
     final CompletableFuture<Consumer<T>> consumer = new CompletableFuture<>();
     private CompletableFuture<Void> closeResult;
 
-    /** PIP-486: whether a release is waiting for the application to ack what was delivered. */
-    volatile boolean draining;
+    /** The number of messages delivered, and the latest one. Written while holding the delivery lock. */
+    private volatile long deliveredCount;
+    private volatile MessageId lastDelivered;
 
     /**
      * PIP-486: for bucket-shared segments — Key_Shared under the hood, where cumulative acks are not
      * permitted — the ids delivered to this consumer and not yet acked, in delivery order. A cumulative
-     * ack up to a segment's vector position is translated into individually acking every tracked id up
-     * to that position. Null for whole-segment (Exclusive) consumers, which ack cumulatively.
+     * ack is translated into individually acking every tracked id that was delivered up to the point where
+     * the vector was captured. Null for whole-segment (Exclusive) consumers, which ack cumulatively.
      */
-    private final ConcurrentLinkedQueue<MessageId> unacked;
+    private final ConcurrentLinkedQueue<Delivery> unacked;
+
+    private record Delivery(long sequence, MessageId messageId) {
+
+        boolean isCoveredBy(SegmentPosition position) {
+            // A restored id doesn't know the order of delivery: all that is left is to compare the positions.
+            return position.attachment() != null ? sequence <= position.sequence()
+                    : messageId.compareTo(position.messageId()) <= 0;
+        }
+    }
 
     /**
      * PIP-486: for whole-segment (Exclusive) consumers, the highest position the application has
@@ -120,32 +170,52 @@ final class SegmentAttachment<T> {
      */
     private final Object cumulativeAckLock = new Object();
 
-    SegmentAttachment(long segmentId, List<HashRange> bucketRanges) {
+    SegmentAttachment(Owner owner, long segmentId, List<HashRange> bucketRanges) {
+        this.token = new Token(owner, !bucketRanges.isEmpty());
         this.segmentId = segmentId;
         this.bucketRanges = bucketRanges;
         this.unacked = bucketRanges.isEmpty() ? null : new ConcurrentLinkedQueue<>();
     }
 
-    /** Record a message about to be handed to the application. */
-    void recordDelivery(MessageId messageId) {
-        if (unacked != null) {
-            unacked.add(messageId);
+    /**
+     * Record a message about to be handed to the application. Called with the consumer's delivery lock held.
+     *
+     * @return the position to record in the vectors from this message on
+     */
+    SegmentPosition recordDelivery(MessageId messageId) {
+        if (lastDelivered != null && lastDelivered.compareTo(messageId) >= 0) {
+            // Delivery went backwards: the broker is redelivering (reconnect, seek, nack).
+            // Acks issued before it may never have reached the broker, so forget what this
+            // segment has covered and let the application's re-acks through.
+            resetAckWatermark();
         }
+        lastDelivered = messageId;
+        long sequence = deliveredCount + 1;
+        deliveredCount = sequence;
+        if (unacked != null) {
+            unacked.add(new Delivery(sequence, messageId));
+        }
+        return new SegmentPosition(messageId, token, sequence);
     }
 
     /**
-     * Ack up to the given position. Whole-segment (Exclusive) consumers ack
+     * Ack up to the given position, unless it is another attachment's. Whole-segment (Exclusive) consumers ack
      * cumulatively. PIP-486 bucket-shared segments are Key_Shared underneath, where cumulative acks
      * are not permitted — the ack is translated into individually acking every delivered-but-unacked
      * id up to the position (exactly the messages this consumer received: its buckets' share).
      */
-    void ackUpTo(MessageId position, Transaction txn, Runnable afterPlainAckIssuedHook) {
+    void ackUpTo(SegmentPosition position, Transaction txn, Runnable afterPlainAckIssuedHook) {
+        if (position.attachment() != null && position.attachment() != token) {
+            // An earlier attachment delivered it. What was acked there needs no ack here, and what wasn't is
+            // redelivered. In between, other consumers may have owned the segment, or a part of it.
+            return;
+        }
         if (unacked != null) {
             ackTrackedUpTo(position, txn);
         } else if (txn != null) {
-            ackCumulativelyInTransaction(position, txn);
+            ackCumulativelyInTransaction(position.messageId(), txn);
         } else {
-            ackCumulatively(position, afterPlainAckIssuedHook);
+            ackCumulatively(position.messageId(), afterPlainAckIssuedHook);
         }
     }
 
@@ -169,16 +239,16 @@ final class SegmentAttachment<T> {
         trackDrainAck(ack);
     }
 
-    private void ackTrackedUpTo(MessageId position, Transaction txn) {
-        // Redeliveries can enqueue ids out of order, so scan the whole queue rather than stopping at
-        // the first id past the position. Concurrent acks may race on an id; individually re-acking
-        // an already-acked id is a harmless no-op.
+    private void ackTrackedUpTo(SegmentPosition position, Transaction txn) {
+        // Concurrent acks may race on an id; individually re-acking an already-acked id is a harmless no-op.
         List<MessageId> toAck = new ArrayList<>();
         for (var it = unacked.iterator(); it.hasNext();) {
-            var msgId = it.next();
-            if (msgId.compareTo(position) <= 0) {
+            var delivery = it.next();
+            if (delivery.isCoveredBy(position)) {
                 it.remove();
-                toAck.add(msgId);
+                toAck.add(delivery.messageId());
+            } else if (position.attachment() != null) {
+                break;
             }
         }
         if (toAck.isEmpty()) {
@@ -276,14 +346,14 @@ final class SegmentAttachment<T> {
      * Forget what plain acks have covered and start a new delivery generation, so
      * completions of acks issued before this point can no longer count.
      */
-    void resetAckWatermark() {
+    private void resetAckWatermark() {
         synchronized (cumulativeAckLock) {
             cumulativeAckWatermark = new AckWatermark(cumulativeAckWatermark.generation() + 1, null);
         }
     }
 
     private void trackDrainAck(CompletableFuture<?> ackFuture) {
-        if (draining) {
+        if (state == State.DRAINING) {
             pendingDrainAcks.add(ackFuture.exceptionally(ex -> null));
         }
     }
@@ -295,7 +365,7 @@ final class SegmentAttachment<T> {
      * broker ack issued during the drain must have settled, so the close cannot overtake an ack
      * still in flight.
      */
-    boolean isDrained(MessageId latestDelivered) {
+    boolean isDrained() {
         for (var ack : pendingDrainAcks) {
             if (!ack.isDone()) {
                 return false;
@@ -304,6 +374,7 @@ final class SegmentAttachment<T> {
         if (unacked != null) {
             return unacked.isEmpty();
         }
+        MessageId latestDelivered = lastDelivered;
         if (latestDelivered == null) {
             return true; // nothing was ever handed to the application
         }

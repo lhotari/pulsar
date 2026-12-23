@@ -96,8 +96,8 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
      * visible up to that message. Updated, snapshotted and followed by the enqueue while holding
      * {@link #deliveryLock}.
      */
-    private final ConcurrentHashMap<String, Map<Long, org.apache.pulsar.client.api.MessageId>>
-            latestDeliveredPerTopicSegment = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Map<Long, SegmentPosition>> latestDeliveredPerTopicSegment =
+            new ConcurrentHashMap<>();
 
     /**
      * Makes publishing a topic's positions, snapshotting the cross-topic vector and enqueueing the message on
@@ -109,6 +109,9 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
     /** Test seam: runs under the delivery lock, once a message's position is published and before it is enqueued. */
     @VisibleForTesting
     volatile Consumer<MessageV5<T>> beforeEnqueueHook;
+
+    /** Shared by the topics' consumers, so that positions of a topic's earlier consumer are told from foreign ones. */
+    private final SegmentAttachment.Owner owner = new SegmentAttachment.Owner();
 
     private volatile boolean closed = false;
     private final AsyncStreamConsumerV5Multi asyncView;
@@ -221,7 +224,7 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         return session.start()
                 .thenCompose(initialAssignment -> ScalableStreamConsumer.createAsyncImpl(
                         client, v5Schema, perTopicConf(topicName), session,
-                        topicName, initialAssignment, sink))
+                        topicName, initialAssignment, sink, owner))
                 .thenAccept(sc -> {
                     // closeTopic cancels the state when the topic leaves the matching set
                     // while this attempt is in flight: close what it opened.
@@ -355,7 +358,7 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
 
     @Override
     public void acknowledgeCumulative(MessageId messageId) {
-        fanOutCumulativeAck(messageId, false, (sc, vector) -> sc.ackUpToVector(vector));
+        fanOutCumulativeAck(messageId, false, (sc, vector) -> sc.ackUpToVector(vector, null));
     }
 
     @Override
@@ -375,11 +378,11 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
      */
     private void fanOutCumulativeAck(MessageId messageId, boolean transactional,
                                      java.util.function.BiConsumer<ScalableStreamConsumer<T>,
-                                             Map<Long, org.apache.pulsar.client.api.MessageId>> action) {
+                                             Map<Long, SegmentPosition>> action) {
         if (!(messageId instanceof MessageIdV5 id)) {
             throw new IllegalArgumentException("Expected MessageIdV5, got: " + messageId.getClass());
         }
-        Map<String, Map<Long, org.apache.pulsar.client.api.MessageId>> vector = id.multiTopicVector();
+        Map<String, Map<Long, SegmentPosition>> vector = id.topicPositions();
         if (vector == null) {
             throw new IllegalStateException("MessageIdV5 missing multi-topic vector — was the"
                     + " message delivered through a multi-topic stream consumer?");
@@ -501,17 +504,14 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         synchronized (deliveryLock) {
             // Adopt the message's own (immutable) position vector as this topic's latest-delivered
             // slice. It already covers every live segment of the topic up to this message; segments
-            // that sealed or rebalanced away are gone from segmentConsumers, so acking them is a
+            // that sealed or rebalanced away are no longer attached, so acking them is a
             // no-op — dropping them here is observationally identical to the old accumulate-forever.
-            latestDeliveredPerTopicSegment.put(parentTopic, origId.positionVector());
+            latestDeliveredPerTopicSegment.put(parentTopic, origId.segmentPositions());
 
             // Shallow snapshot: O(topics), values are the shared immutable slices above.
-            Map<String, Map<Long, org.apache.pulsar.client.api.MessageId>> snapshot =
-                    new HashMap<>(latestDeliveredPerTopicSegment);
+            Map<String, Map<Long, SegmentPosition>> snapshot = new HashMap<>(latestDeliveredPerTopicSegment);
 
-            MessageIdV5 newId = new MessageIdV5(
-                    origId.v4MessageId(), origId.segmentId(),
-                    origId.positionVector(), parentTopic, snapshot);
+            MessageIdV5 newId = origId.withParentTopic(parentTopic, snapshot);
             MessageV5<T> message = new MessageV5<>(msg.v4Message(), newId, parentTopic);
             var hook = beforeEnqueueHook;
             if (hook != null) {

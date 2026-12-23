@@ -22,9 +22,9 @@ import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -97,12 +97,12 @@ final class ScalableStreamConsumer<T>
     private boolean deliveryStarted;
 
     /**
-     * Tracks the latest message ID delivered from each segment. {@link #startReceiveLoop} updates it, snapshots
+     * Tracks the latest position delivered from each segment. {@link #startReceiveLoop} updates it, snapshots
      * it into the message's {@link MessageIdV5} so cumulative acks cover all segments, and enqueues the message,
-     * all while holding {@link #deliveryLock}.
+     * all while holding {@link #deliveryLock}. A segment stays here while it is being released, so that an
+     * application that acks only its newest message, of any segment, completes the drain.
      */
-    private final ConcurrentHashMap<Long, org.apache.pulsar.client.api.MessageId> latestDelivered =
-            new ConcurrentHashMap<>();
+    private final Map<Long, SegmentPosition> latestDelivered = new HashMap<>();
 
     /**
      * Makes publishing a message's position, snapshotting the position vector and enqueueing the message one step.
@@ -120,20 +120,9 @@ final class ScalableStreamConsumer<T>
     @VisibleForTesting
     volatile Consumer<MessageV5<T>> beforeEnqueueHook;
 
-    /**
-     * PIP-486: segments paused for a release — their receive loops stop re-arming so what was
-     * already handed to the application can drain before the segment consumer is closed.
-     */
-    private final Set<Long> pausedSegments = ConcurrentHashMap.newKeySet();
-
-    /**
-     * PIP-486: per-segment receive epoch, bumped when a release drain starts. Each receive-loop
-     * arm captures the epoch, and a completion whose epoch is stale is discarded without touching
-     * the tracking maps or the application — the message stays unacked and redelivers, in order,
-     * to the segment's next owner. This fences the receive that was already in flight when the
-     * drain paused the segment.
-     */
-    private final ConcurrentHashMap<Long, Long> segmentReceiveEpoch = new ConcurrentHashMap<>();
+    /** Test seam: runs under the delivery lock, once a message is found to be from an open attachment. */
+    @VisibleForTesting
+    volatile Runnable afterOpenCheckHook;
 
     /** Latest controller assignment; {@link #reconcile()} converges the segment consumers onto it. */
     private volatile List<ActiveSegment> latestAssignment;
@@ -159,6 +148,8 @@ final class ScalableStreamConsumer<T>
      * queue, applying its own multi-topic position-vector capture in the process.
      */
     private final StreamMessageSink<T> messageSink;
+    /** Tells the message ids of this consumer from another one's. */
+    private final SegmentAttachment.Owner owner;
 
     private volatile boolean closed = false;
     private final AsyncStreamConsumerV5<T> asyncView;
@@ -168,7 +159,9 @@ final class ScalableStreamConsumer<T>
                                    ConsumerConfigurationData<T> consumerConf,
                                    ScalableConsumerClient session,
                                    String topicName,
-                                   StreamMessageSink<T> messageSink) {
+                                   StreamMessageSink<T> messageSink,
+                                   SegmentAttachment.Owner owner) {
+        this.owner = owner;
         this.client = client;
         this.v5Schema = v5Schema;
         this.v4Schema = SchemaAdapter.toV4(v5Schema);
@@ -214,8 +207,22 @@ final class ScalableStreamConsumer<T>
             String topicName,
             List<ActiveSegment> initialAssignment,
             StreamMessageSink<T> messageSink) {
+        return createAsyncImpl(client, v5Schema, consumerConf, session, topicName, initialAssignment, messageSink,
+                new SegmentAttachment.Owner());
+    }
+
+    /** Like the other {@code createAsyncImpl}, for a consumer that is a part of {@code owner}. */
+    static <T> CompletableFuture<ScalableStreamConsumer<T>> createAsyncImpl(
+            PulsarClientV5 client,
+            Schema<T> v5Schema,
+            ConsumerConfigurationData<T> consumerConf,
+            ScalableConsumerClient session,
+            String topicName,
+            List<ActiveSegment> initialAssignment,
+            StreamMessageSink<T> messageSink,
+            SegmentAttachment.Owner owner) {
         ScalableStreamConsumer<T> consumer = new ScalableStreamConsumer<>(
-                client, v5Schema, consumerConf, session, topicName, messageSink);
+                client, v5Schema, consumerConf, session, topicName, messageSink, owner);
         consumer.latestAssignment = initialAssignment;
         return consumer.subscribeInitialWithRetry(initialAssignment)
                 .thenApply(__ -> {
@@ -229,29 +236,40 @@ final class ScalableStreamConsumer<T>
     }
 
     /**
-     * Multi-topic ack hook. Synthesises a {@link MessageIdV5} carrying the supplied
-     * vector and routes it through the regular cumulative-ack path so segments are
-     * acked up to the recorded positions. Used by {@link MultiTopicStreamConsumer}
+     * Ack each segment up to its position in the vector. {@link MultiTopicStreamConsumer} calls this
      * to fan out a cumulative ack across every per-topic consumer.
      */
-    void ackUpToVector(java.util.Map<Long, org.apache.pulsar.client.api.MessageId> vector) {
-        ackUpToVector(vector, null);
+    void ackUpToVector(Map<Long, SegmentPosition> vector, Transaction txn) {
+        var v4Txn = txn != null ? TransactionV5.unwrap(txn) : null;
+        vector.forEach((segmentId, position) -> {
+            var attachment = attachments.get(segmentId);
+            var ackable = attachment != null ? ackablePosition(segmentId, position) : null;
+            if (ackable != null) {
+                attachment.ackUpTo(ackable, v4Txn, beforeAckWatermarkUpdateHook);
+            }
+        });
     }
 
-    void ackUpToVector(java.util.Map<Long, org.apache.pulsar.client.api.MessageId> vector, Transaction txn) {
-        if (vector == null || vector.isEmpty()) {
-            return;
+    /**
+     * What is left of a position that another consumer instance delivered, or null if it can't be acked. An application
+     * that has created its consumer anew can still hold such message ids.
+     */
+    private SegmentPosition ackablePosition(long segmentId, SegmentPosition position) {
+        var token = position.attachment();
+        if (token == null || token.owner == owner) {
+            return position;
         }
-        // The constructed id only needs the positionVector; v4MessageId / segmentId are
-        // unused on the cumulative-ack path. Pick any value for the non-vector slots —
-        // earliest is convenient and won't accidentally satisfy a peer's check.
-        var synthetic = new MessageIdV5(org.apache.pulsar.client.api.MessageId.earliest,
-                MessageIdV5.NO_SEGMENT, vector);
-        if (txn == null) {
-            acknowledgeCumulative(synthetic);
-        } else {
-            acknowledgeCumulative(synthetic, txn);
+        if (!token.shared) {
+            // It had the whole segment. Treated like a restored id, which doesn't know its attachment either.
+            return SegmentPosition.withoutAttachment(position.messageId());
         }
+        if (owner.foreignPositionReported.compareAndSet(false, true)) {
+            log.warn().attr("segmentId", segmentId)
+                    .log("Not acknowledging the messages of a segment with a message id of another consumer instance: "
+                            + "that instance shared the segment with other consumers, whose messages the ack could "
+                            + "cover. The messages will be redelivered. This is logged once per consumer");
+        }
+        return null;
     }
 
     @Override
@@ -291,9 +309,7 @@ final class ScalableStreamConsumer<T>
         }
 
         // Ack each segment up to the position recorded in the vector
-        for (var entry : id.positionVector().entrySet()) {
-            ackSegmentUpTo(entry.getKey(), entry.getValue(), null);
-        }
+        ackUpToVector(id.segmentPositions(), null);
     }
 
     @Override
@@ -301,19 +317,7 @@ final class ScalableStreamConsumer<T>
         if (!(messageId instanceof MessageIdV5 id)) {
             throw new IllegalArgumentException("Expected MessageIdV5, got: " + messageId.getClass());
         }
-        var v4Txn = TransactionV5.unwrap(txn);
-        for (var entry : id.positionVector().entrySet()) {
-            ackSegmentUpTo(entry.getKey(), entry.getValue(), v4Txn);
-        }
-    }
-
-    /** Ack one segment up to the given position, on its current attachment. */
-    private void ackSegmentUpTo(long segmentId, org.apache.pulsar.client.api.MessageId position,
-                                org.apache.pulsar.client.api.transaction.Transaction v4Txn) {
-        var attachment = attachments.get(segmentId);
-        if (attachment != null) {
-            attachment.ackUpTo(position, v4Txn, beforeAckWatermarkUpdateHook);
-        }
+        ackUpToVector(id.segmentPositions(), txn);
     }
 
     @Override
@@ -353,6 +357,7 @@ final class ScalableStreamConsumer<T>
         synchronized (deliveryLock) {
             closed = true;
             closing = List.copyOf(attachments.values());
+            closing.forEach(this::endDelivery);
         }
         receiveQueue.close();
         session.close();
@@ -440,7 +445,7 @@ final class ScalableStreamConsumer<T>
      * ranges) — and neither is retried at the v4 layer.
      *
      * <p>The next reconcile starts only once this one's releases have drained and its subscribes
-     * have settled. A segment's release state (drain bookkeeping, receive epoch, acked positions)
+     * have settled. A segment's release state (what is delivered and acked)
      * is keyed by segment id, so applying a newer assignment meanwhile could re-subscribe, or
      * release again, a segment that is still draining.
      */
@@ -506,7 +511,7 @@ final class ScalableStreamConsumer<T>
     private void evictFailedAttachments() {
         for (var attachment : attachments.values()) {
             if (attachment.consumer.isCompletedExceptionally()) {
-                attachments.remove(attachment.segmentId, attachment);
+                retire(attachment);
             }
         }
     }
@@ -534,8 +539,7 @@ final class ScalableStreamConsumer<T>
             if (!assignedIds.contains(attachment.segmentId)) {
                 log.info().attr("segmentId", attachment.segmentId)
                         .log("Releasing segment removed from assignment");
-                futures.add(drainAndClose(attachment)
-                        .whenComplete((__, ___) -> segmentReceiveEpoch.remove(attachment.segmentId)));
+                futures.add(drainAndClose(attachment));
             }
         }
 
@@ -573,20 +577,32 @@ final class ScalableStreamConsumer<T>
      * consumer closes.
      */
     private CompletableFuture<Void> drainAndClose(SegmentAttachment<T> attachment) {
-        long segmentId = attachment.segmentId;
-        // Fence the receive that may already be in flight: any completion armed under the old
-        // epoch is discarded, so nothing new can reach the application or the attachment
-        // once the drain is underway.
-        segmentReceiveEpoch.merge(segmentId, 1L, Long::sum);
-        attachment.draining = true;
-        pausedSegments.add(segmentId);
+        // Waits for a delivery in progress, which is then part of the drain. None happens from here on.
+        synchronized (deliveryLock) {
+            if (attachment.state == SegmentAttachment.State.OPEN) {
+                attachment.state = SegmentAttachment.State.DRAINING;
+            }
+        }
         return awaitReleaseDrained(attachment, 0, false)
                 .thenCompose(__ -> attachment.closeConsumer())
-                .whenComplete((__, ___) -> {
-                    pausedSegments.remove(segmentId);
-                    latestDelivered.remove(segmentId);
-                    attachments.remove(segmentId, attachment);
-                });
+                .whenComplete((__, ___) -> retire(attachment));
+    }
+
+    /** Forget an attachment, leaving alone the one that may have followed it. */
+    private void retire(SegmentAttachment<T> attachment) {
+        synchronized (deliveryLock) {
+            endDelivery(attachment);
+        }
+        attachments.remove(attachment.segmentId, attachment);
+    }
+
+    /** End what an attachment delivers. Called with {@link #deliveryLock} held. */
+    private void endDelivery(SegmentAttachment<T> attachment) {
+        attachment.state = SegmentAttachment.State.RETIRED;
+        var position = latestDelivered.get(attachment.segmentId);
+        if (position != null && position.attachment() == attachment.token) {
+            latestDelivered.remove(attachment.segmentId);
+        }
     }
 
     /**
@@ -600,7 +616,7 @@ final class ScalableStreamConsumer<T>
         if (closed) {
             return CompletableFuture.completedFuture(null);
         }
-        boolean drained = isReleaseDrained(attachment);
+        boolean drained = attachment.state == SegmentAttachment.State.RETIRED || attachment.isDrained();
         if (drained && drainedOnPreviousPoll) {
             return CompletableFuture.completedFuture(null);
         }
@@ -623,15 +639,9 @@ final class ScalableStreamConsumer<T>
         return result;
     }
 
-    /** Whether everything handed to the application is acked, or the segment has reached its end meanwhile. */
-    private boolean isReleaseDrained(SegmentAttachment<T> attachment) {
-        return attachments.get(attachment.segmentId) != attachment
-                || attachment.isDrained(latestDelivered.get(attachment.segmentId));
-    }
-
     /** Attach a segment that isn't attached, unless this consumer is closed. */
     private CompletableFuture<Void> attachSegment(ActiveSegment segment) {
-        var attachment = new SegmentAttachment<T>(segment.segmentId(), segment.ownedBucketRanges());
+        var attachment = new SegmentAttachment<T>(owner, segment.segmentId(), segment.ownedBucketRanges());
         synchronized (deliveryLock) {
             if (closed) {
                 return CompletableFuture.completedFuture(null);
@@ -653,8 +663,7 @@ final class ScalableStreamConsumer<T>
                         attachment.consumer.complete(v4Consumer);
                     }
                 })
-                .thenAccept(v4Consumer -> startReceiveLoopWhenDelivering(v4Consumer, attachment,
-                        segmentReceiveEpoch.getOrDefault(segment.segmentId(), 0L)));
+                .thenAccept(v4Consumer -> startReceiveLoopWhenDelivering(v4Consumer, attachment));
     }
 
     private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> createSegmentConsumerAsync(
@@ -707,19 +716,19 @@ final class ScalableStreamConsumer<T>
      * initial-subscribe retry that releases the segment would wait forever for its drain.
      */
     private void startReceiveLoopWhenDelivering(org.apache.pulsar.client.api.Consumer<T> v4Consumer,
-                                                SegmentAttachment<T> attachment, long armedEpoch) {
+                                                SegmentAttachment<T> attachment) {
         synchronized (deferredReceiveLoops) {
             if (!deliveryStarted) {
-                deferredReceiveLoops.add(() -> startReceiveLoop(v4Consumer, attachment, armedEpoch));
+                deferredReceiveLoops.add(() -> startReceiveLoop(v4Consumer, attachment));
                 return;
             }
         }
-        startReceiveLoop(v4Consumer, attachment, armedEpoch);
+        startReceiveLoop(v4Consumer, attachment);
     }
 
     /**
      * Starts the receive loops deferred during the initial subscribe. A loop whose segment was released in the
-     * meantime finds its consumer closed or its epoch stale, and stops.
+     * meantime finds its attachment retired, and stops.
      */
     private void startDelivery() {
         List<Runnable> loops;
@@ -741,38 +750,33 @@ final class ScalableStreamConsumer<T>
      * <p>These steps run under {@link #deliveryLock}, so that a message's vector covers only the messages enqueued
      * before it, and itself. Waking receivers and re-arming the loop happen after releasing it.
      *
-     * <p>{@code armedEpoch} is the segment's {@link #segmentReceiveEpoch} at arm time: a release
-     * drain bumps the epoch, so a completion carrying a stale epoch belongs to a consumer being
-     * (or already) released and is discarded — the message stays unacked and redelivers, in
-     * order, to the segment's next owner.
+     * <p>The loop belongs to one attachment, and ends with it: a message that it receives after a release has started
+     * is discarded. It stays unacked and redelivers, in order, to the segment's next owner.
      */
     private void startReceiveLoop(org.apache.pulsar.client.api.Consumer<T> v4Consumer,
-                                  SegmentAttachment<T> attachment, long armedEpoch) {
+                                  SegmentAttachment<T> attachment) {
+        if (attachment.state != SegmentAttachment.State.OPEN) {
+            return;
+        }
         long segmentId = attachment.segmentId;
         v4Consumer.receiveAsync().thenAccept(v4Msg -> {
             org.apache.pulsar.client.api.MessageId v4MsgId = v4Msg.getMessageId();
             boolean enqueued;
             synchronized (deliveryLock) {
-                if (segmentReceiveEpoch.getOrDefault(segmentId, 0L) != armedEpoch) {
+                if (attachment.state != SegmentAttachment.State.OPEN) {
                     return;
                 }
-                // Update the latest delivered position for this segment
-                var previous = latestDelivered.put(segmentId, v4MsgId);
-                if (previous != null && previous.compareTo(v4MsgId) >= 0) {
-                    // Delivery went backwards: the broker is redelivering (reconnect, seek, nack).
-                    // Acks issued before it may never have reached the broker, so forget what this
-                    // segment has covered and let the application's re-acks through.
-                    attachment.resetAckWatermark();
+                Runnable openHook = afterOpenCheckHook;
+                if (openHook != null) {
+                    openHook.run();
                 }
+                latestDelivered.put(segmentId, attachment.recordDelivery(v4MsgId));
 
-                attachment.recordDelivery(v4MsgId);
-
-                // Snapshot the position vector (all segments, including this one). Already immutable,
-                // so MessageIdV5's own defensive Map.copyOf() returns it as is instead of copying again.
-                Map<Long, org.apache.pulsar.client.api.MessageId> positionVector = Map.copyOf(latestDelivered);
+                // Snapshot the position vector (all segments, including this one).
+                Map<Long, SegmentPosition> positionVector = Map.copyOf(latestDelivered);
 
                 // Create the V5 message with the position vector embedded in the ID
-                var message = new MessageV5<>(v4Msg, new MessageIdV5(v4MsgId, segmentId, positionVector));
+                var message = new MessageV5<>(v4Msg, MessageIdV5.delivered(v4MsgId, segmentId, positionVector));
                 var hook = beforeEnqueueHook;
                 if (hook != null) {
                     hook.accept(message);
@@ -785,10 +789,10 @@ final class ScalableStreamConsumer<T>
             // Re-arm only once the sink has room, so a slow consumer pauses this segment's
             // receive loop (and the v4 flow-control permits) instead of buffering unboundedly.
             ready.thenRun(() -> {
-                // A paused segment is being released (PIP-486): stop pulling so the messages
+                // Stops here if the segment is being released (PIP-486), so that the messages
                 // already handed to the application can drain before the close.
-                if (!closed && !pausedSegments.contains(segmentId)) {
-                    startReceiveLoop(v4Consumer, attachment, armedEpoch);
+                if (!closed) {
+                    startReceiveLoop(v4Consumer, attachment);
                 }
             });
         }).exceptionally(ex -> {
@@ -808,15 +812,13 @@ final class ScalableStreamConsumer<T>
                 // the end and the entry is gone).
                 log.info().attr("segmentId", segmentId)
                         .log("Sealed segment drained, closing v4 consumer");
-                attachments.remove(segmentId, attachment);
-                latestDelivered.remove(segmentId);
-                segmentReceiveEpoch.remove(segmentId);
+                retire(attachment);
                 attachment.closeConsumer();
                 return null;
             }
             log.warn().attr("segmentId", segmentId)
                     .exception(ex).log("Error receiving from segment, retrying");
-            startReceiveLoop(v4Consumer, attachment, armedEpoch);
+            startReceiveLoop(v4Consumer, attachment);
             return null;
         });
     }
