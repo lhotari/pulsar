@@ -38,6 +38,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
+import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.PulsarClient;
@@ -88,9 +89,9 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
         builder.brokerInterceptor(new FailingTerminate());
     }
 
-    /** A STREAM consumer has drained the old segment when a v4 producer publishes to the old topic. */
+    /** The termination that the migrate request failed is repeated, and the old topic then refuses publishes. */
     @Test
-    public void testPublishAfterFailedTerminationReachesStreamConsumer() throws Exception {
+    public void testOldTopicRefusesPublishOnceTerminationIsRepeated() throws Exception {
         String topic = newTopicName();
         @Cleanup
         PulsarClient v5 = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
@@ -100,53 +101,73 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
 
         migrate(topic, 1);
 
+        // No consumer and no GC tick yet: the controller that the failed request created terminates.
+        awaitTerminated(topic);
+        assertThat(publish(v4Producer, "late")).isFalse();
         // A STREAM consumer can only subscribe once the topic is scalable.
         @Cleanup
         StreamConsumer<String> consumer = streamConsumer(v5, topic);
         receive(consumer, "before");
-
-        // The child segment is assigned only once the old segment is drained.
         @Cleanup
         org.apache.pulsar.client.api.v5.Producer<String> v5Producer =
                 v5.newProducer(Schema.string()).topic(topic).create();
         v5Producer.newMessage().value("child").send();
         receive(consumer, "child");
-
-        // The old topic refuses the publish, or the message is delivered.
-        if (publish(v4Producer, "late")) {
-            receive(consumer, "late");
-        }
-        Awaitility.await().untilAsserted(
-                () -> assertThat(oldTopic(topic).getManagedLedger().isTerminated()).isTrue());
-        assertThat(publish(v4Producer, "after termination")).isFalse();
     }
 
-    /** A durable subscription hasn't read what was published to the old topic when the GC runs. */
+    /** A message published while the termination fails is delivered, and its topic kept, once it succeeds. */
+    @Test
+    public void testPublishWhileTerminationFailsReachesStreamConsumer() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        PulsarClient v5 = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
+        @Cleanup
+        org.apache.pulsar.client.api.Producer<String> v4Producer = v4Producer(topic);
+        v4Producer.send("before");
+        migrate(topic, Integer.MAX_VALUE);
+        @Cleanup
+        StreamConsumer<String> consumer = streamConsumer(v5, topic);
+        receive(consumer, "before");
+
+        assertThat(publish(v4Producer, "late")).isTrue();
+        terminationsToFail.set(0);
+        awaitTerminated(topic);
+        TopicName scalable = TopicName.get(topic).toScalableTopic();
+        controller(scalable).runGcTickAsync().get(30, TimeUnit.SECONDS);
+        assertThat(admin.topics().getList("my-property/my-ns")).contains(topic);
+        receive(consumer, "late");
+        @Cleanup
+        org.apache.pulsar.client.api.v5.Producer<String> v5Producer =
+                v5.newProducer(Schema.string()).topic(topic).create();
+        v5Producer.newMessage().value("child").send();
+        receive(consumer, "child");
+    }
+
+    /** The GC keeps the old topic while a subscription hasn't read what was published to it. */
     @Test
     public void testGcKeepsUnreadMessageOfOldTopic() throws Exception {
         String topic = newTopicName();
         @Cleanup
         org.apache.pulsar.client.api.Producer<String> v4Producer = v4Producer(topic);
         admin.topics().createSubscription(topic, "unread-sub", org.apache.pulsar.client.api.MessageId.earliest);
+        migrate(topic, Integer.MAX_VALUE);
 
-        migrate(topic, 1);
-
-        boolean published = publish(v4Producer, "late");
+        assertThat(publish(v4Producer, "late")).isTrue();
         TopicName scalable = TopicName.get(topic).toScalableTopic();
         controller(scalable).runGcTickAsync().get(30, TimeUnit.SECONDS);
-        boolean exists = admin.topics().getList("my-property/my-ns").contains(topic);
-        System.out.println("REPRO gc: published=" + published + " oldTopicExists=" + exists);
-        if (published) {
-            assertThat(exists).as("the old topic still exists").isTrue();
-            @Cleanup
-            org.apache.pulsar.client.api.Consumer<String> consumer =
-                    pulsarClient.newConsumer(org.apache.pulsar.client.api.Schema.STRING)
-                            .topic(topic).subscriptionName("unread-sub")
-                            .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe();
-            var message = consumer.receive(10, TimeUnit.SECONDS);
-            assertThat(message).isNotNull();
-            assertThat(message.getValue()).isEqualTo("late");
-        }
+        terminationsToFail.set(0);
+        awaitTerminated(topic);
+        controller(scalable).runGcTickAsync().get(30, TimeUnit.SECONDS);
+        assertThat(admin.topics().getList("my-property/my-ns")).contains(topic);
+
+        @Cleanup
+        org.apache.pulsar.client.api.Consumer<String> consumer =
+                pulsarClient.newConsumer(org.apache.pulsar.client.api.Schema.STRING)
+                        .topic(topic).subscriptionName("unread-sub")
+                        .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe();
+        var message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+        assertThat(message.getValue()).isEqualTo("late");
     }
 
     /** With a termination that keeps failing, no segment is drained and nothing is deleted. */
@@ -268,10 +289,6 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
                 .subscribe();
     }
 
-    private void migrateWithFailingTermination(String topic) {
-        migrate(topic, 1);
-    }
-
     /** Migrate, with the first {@code failures} terminate requests failing. */
     private void migrate(String topic, int failures) {
         terminationsToFail.set(failures);
@@ -279,12 +296,13 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
                 .isInstanceOf(PulsarAdminException.class);
     }
 
-    private static boolean publish(org.apache.pulsar.client.api.Producer<String> producer, String value) {
+    /** Whether the topic accepts the message: false if it is terminated, and any other failure is thrown. */
+    private static boolean publish(org.apache.pulsar.client.api.Producer<String> producer, String value)
+            throws PulsarClientException {
         try {
-            System.out.println("REPRO published " + value + " as " + producer.send(value));
+            producer.send(value);
             return true;
-        } catch (Exception e) {
-            System.out.println("REPRO publish of " + value + " failed: " + e);
+        } catch (PulsarClientException.TopicTerminatedException e) {
             return false;
         }
     }
@@ -299,6 +317,11 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
     private PersistentTopic oldTopic(String topic) throws Exception {
         return (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic)
                 .get(10, TimeUnit.SECONDS).orElseThrow();
+    }
+
+    private void awaitTerminated(String topic) {
+        Awaitility.await().untilAsserted(
+                () -> assertThat(oldTopic(topic).getManagedLedger().isTerminated()).isTrue());
     }
 
     private ScalableTopicController controller(TopicName scalable) throws Exception {
