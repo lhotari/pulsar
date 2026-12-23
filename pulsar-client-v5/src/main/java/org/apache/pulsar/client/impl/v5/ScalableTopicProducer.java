@@ -901,7 +901,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * at this moment, and one that the application calls before it has seen the failure.
      */
     private void failWithWaitingSends(PendingSend<T> send, Throwable failure) {
-        for (var failedSend : claimWithWaitingSends(send, failure)) {
+        for (var failedSend : claimWithWaitingSends(send, failure, false)) {
             settle(failedSend, null, failure);
         }
     }
@@ -910,12 +910,17 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * The first part of {@link #failWithWaitingSends}: take over failing these sends, and keep the others
      * called so far from their segment producers.
      *
+     * @param unlessUpToFailed do nothing if an earlier failure covers {@code send}: see {@link #failIfUpToFailed}
      * @return the sends to {@link #settle}, in call order, or none if {@code send} was already finished
      */
-    private List<PendingSend<T>> claimWithWaitingSends(PendingSend<T> send, Throwable failure) {
+    private List<PendingSend<T>> claimWithWaitingSends(PendingSend<T> send, Throwable failure,
+                                                       boolean unlessUpToFailed) {
         List<PendingSend<T>> failed = new ArrayList<>();
         long upTo = -1;
         synchronized (orderLock) {
+            if (unlessUpToFailed && isUpToFailed(send)) {
+                return failed;
+            }
             // Claimed together with moving the limit: a dispatch that skips this send because it is
             // finished must find the sends behind it failed too. If its result came first, none fails.
             if (!send.finished.compareAndSet(false, true)) {
@@ -1152,7 +1157,13 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         if (registration == null || !registration.isCompletedExceptionally()) {
             return false;
         }
-        registration.whenComplete((__, failure) -> failWithWaitingSends(send, failure));
+        registration.whenComplete((__, failure) -> {
+            // The application may have sent messages again after an earlier failure that covers this one.
+            for (var failedSend : claimWithWaitingSends(send, failure, true)) {
+                settle(failedSend, null, failure);
+            }
+            failIfUpToFailed(send);
+        });
         return true;
     }
 
@@ -1850,6 +1861,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         while (true) {
             DispatchWaiter<T> waiter = null;
             DispatchWaiter<T> unregistered = null;
+            boolean dropped = false;
             boolean closing;
             synchronized (dispatchLock) {
                 closing = pending.stopped || isShuttingDown() || pending.head.isCompletedExceptionally();
@@ -1857,7 +1869,12 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                     var iterator = pending.waiters.iterator();
                     if (iterator.hasNext()) {
                         waiter = iterator.next();
-                        if (waiter.txn() != null && waiter.txn().doneRegistration(producer.getTopic()) == null) {
+                        if (waiter.txn() != null && !isActive(segmentId)) {
+                            // For a plain message, the closed producer's failure does the same. A transaction
+                            // would count that as a failed operation, and couldn't be committed.
+                            dropped = true;
+                        } else if (waiter.txn() != null
+                                && waiter.txn().doneRegistration(producer.getTopic()) == null) {
                             unregistered = waiter;
                         } else {
                             iterator.remove();
@@ -1876,6 +1893,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             }
             if (waiter == null) {
                 pending.head.complete(producer);
+                return;
+            }
+            if (dropped) {
+                failDroppedDispatch(segmentId, pending);
                 return;
             }
             if (unregistered != null) {
@@ -1952,6 +1973,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             }
             pending.pause = null;
         }
+        failDroppedDispatch(segmentId, pending);
+    }
+
+    private void failDroppedDispatch(long segmentId, PendingDispatch<T> pending) {
         pending.head.completeExceptionally(
                 new PulsarClientException("Segment " + segmentId + " " + SEGMENT_NOT_ACTIVE));
     }
@@ -1967,7 +1992,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             for (var waiter : waiters) {
                 PendingSend<T> send = waiter.queued().send.get();
                 if (send != null && failed.isEmpty()) {
-                    failed = claimWithWaitingSends(send, failure);
+                    failed = claimWithWaitingSends(send, failure, false);
                 }
             }
         }
@@ -2108,6 +2133,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                     // Claim under the same lock as the drainer: no selected head can start a batch
                     // between this snapshot and the exceptional completion outside the lock.
                     pending.stopped = true;
+                    pending.pause = null;
                     heads.add(pending);
                 }
             }

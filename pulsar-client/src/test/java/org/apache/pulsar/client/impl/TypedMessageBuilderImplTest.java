@@ -19,20 +19,36 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import io.netty.util.Timeout;
+import io.netty.util.Timer;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.Base64;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.HashingScheme;
+import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.PulsarClientException.TransactionHasOperationFailedException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.schema.SchemaDefinition;
+import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.schema.AvroSchema;
 import org.apache.pulsar.client.impl.schema.SchemaTestUtils;
+import org.apache.pulsar.client.impl.transaction.TransactionBuilderImpl;
+import org.apache.pulsar.client.impl.transaction.TransactionCoordinatorClientImpl;
+import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.common.schema.KeyValue;
 import org.apache.pulsar.common.schema.KeyValueEncodingType;
 import org.mockito.Mock;
@@ -409,4 +425,56 @@ public class TypedMessageBuilderImplTest {
         }
     }
 
+
+    /** The abort waits for the producer's result, and the topic isn't registered again. */
+    @Test
+    public void testSendWithRegisteredTopicIsAnOperationOfTheTransaction() {
+        ProducerBase<?> producer = mock(ProducerBase.class);
+        TransactionCoordinatorClientImpl coordinator = mock(TransactionCoordinatorClientImpl.class);
+        TransactionImpl txn = newTransaction(coordinator);
+        CompletableFuture<MessageId> result = new CompletableFuture<>();
+        when(producer.internalSendAsync(any())).thenReturn(result);
+
+        TypedMessageBuilderImpl<String> message = new TypedMessageBuilderImpl<>(producer, Schema.STRING, txn);
+        message.value("a");
+        CompletableFuture<MessageId> send = message.sendWithRegisteredTopicAsync();
+        assertThat(send).isNotDone();
+        CompletableFuture<Void> abort = txn.abort();
+        verify(coordinator, never()).abortAsync(any());
+
+        result.complete(MessageId.earliest);
+        assertThat(send).isCompletedWithValue(MessageId.earliest);
+        assertThat(abort).isCompleted();
+        verify(producer, never()).internalSendWithTxnAsync(any(), any());
+        verify(coordinator, never()).addPublishPartitionToTxnAsync(any(), any());
+    }
+
+    @Test
+    public void testSendWithRegisteredTopicFailsTheTransactionIfTheProducerThrows() {
+        ProducerBase<?> producer = mock(ProducerBase.class);
+        TransactionImpl txn = newTransaction(mock(TransactionCoordinatorClientImpl.class));
+        when(producer.internalSendAsync(any())).thenThrow(new IllegalStateException("from the producer"));
+
+        TypedMessageBuilderImpl<String> message = new TypedMessageBuilderImpl<>(producer, Schema.STRING, txn);
+        message.value("a");
+        CompletableFuture<MessageId> send = message.sendWithRegisteredTopicAsync();
+        assertThat(send).isCompletedExceptionally();
+        assertThat(txn.commit()).failsWithin(10, TimeUnit.SECONDS).withThrowableThat()
+                .havingCause().isInstanceOf(TransactionHasOperationFailedException.class);
+    }
+
+    private static TransactionImpl newTransaction(TransactionCoordinatorClientImpl coordinator) {
+        PulsarClientImpl client = mock(PulsarClientImpl.class);
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setEnableTransaction(true);
+        when(client.getConfiguration()).thenReturn(conf);
+        when(client.getTransactionCoordinatorClient()).thenReturn(coordinator);
+        Timer timer = mock(Timer.class);
+        when(client.getTimer()).thenReturn(timer);
+        when(timer.newTimeout(any(), anyLong(), any())).thenReturn(mock(Timeout.class));
+        when(coordinator.newTransactionAsync(anyLong(), any()))
+                .thenReturn(CompletableFuture.completedFuture(new TxnID(1, 2)));
+        when(coordinator.abortAsync(any())).thenReturn(CompletableFuture.completedFuture(null));
+        return (TransactionImpl) new TransactionBuilderImpl(client, coordinator).build().join();
+    }
 }

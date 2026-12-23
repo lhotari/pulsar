@@ -85,13 +85,13 @@ public class V5TransactionWaitingSendsTest extends MockedPulsarServiceBaseTest {
         super.internalCleanup();
     }
 
-    /** The first transactional send to a segment waits until the segment is registered with the transaction. */
     @DataProvider
     private Object[][] keys() {
         // Only the order of the messages of a key is guaranteed.
         return new Object[][] {{"key"}, {null}};
     }
 
+    /** The first transactional send to a segment waits until the segment is registered with the transaction. */
     @Test(dataProvider = "keys")
     public void testPlainMessageDoesNotOvertakeTheFirstTransactionalMessageToASegment(String key) throws Exception {
         String topic = newTopic(1);
@@ -136,12 +136,7 @@ public class V5TransactionWaitingSendsTest extends MockedPulsarServiceBaseTest {
         plainSend.get(10, TimeUnit.SECONDS);
         txn.commit();
 
-        List<String> received = new ArrayList<>();
-        for (Message<String> msg = consumer.receive(Duration.ofSeconds(10)); msg != null;
-                msg = consumer.receive(Duration.ofSeconds(2))) {
-            received.add(msg.value());
-        }
-        assertThat(received).containsExactly("1", "7", "8");
+        assertThat(receive(consumer, 3)).containsExactly("1", "7", "8");
     }
 
     /**
@@ -168,12 +163,22 @@ public class V5TransactionWaitingSendsTest extends MockedPulsarServiceBaseTest {
         txn.commit();
         assertThat(waiting).succeedsWithin(Duration.ofSeconds(10));
 
+        assertThat(receive(consumer, 2)).containsExactlyInAnyOrder("first", "second");
+    }
+
+    /** The next {@code count} messages, or less if they take too long, and any that follow them. */
+    private static List<String> receive(StreamConsumer<String> consumer, int count) throws Exception {
         List<String> received = new ArrayList<>();
-        for (Message<String> msg = consumer.receive(Duration.ofSeconds(10)); msg != null;
-                msg = consumer.receive(Duration.ofSeconds(2))) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (true) {
+            Duration timeout = received.size() < count
+                    ? Duration.ofNanos(Math.max(1_000_000, deadline - System.nanoTime())) : Duration.ofSeconds(1);
+            Message<String> msg = consumer.receive(timeout);
+            if (msg == null) {
+                return received;
+            }
             received.add(msg.value());
         }
-        assertThat(received).containsExactlyInAnyOrder("first", "second");
     }
 
     private String newTopic(int segments) throws Exception {

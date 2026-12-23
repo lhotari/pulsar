@@ -43,6 +43,7 @@ import org.apache.pulsar.common.schema.KeyValue;
 import org.apache.pulsar.common.schema.KeyValueEncodingType;
 import org.apache.pulsar.common.schema.SchemaIdUtil;
 import org.apache.pulsar.common.schema.SchemaType;
+import org.apache.pulsar.common.util.FutureUtil;
 
 public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
 
@@ -136,7 +137,8 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
         Message<T> message = getMessage();
         CompletableFuture<MessageId> sendFuture = new CompletableFuture<>();
         if (txn.checkIfOpen(sendFuture)) {
-            sendFuture = producer.internalSendAsync(message);
+            // An exception has to count as a failed operation of the transaction too.
+            sendFuture = FutureUtil.supplySafely(() -> producer.internalSendAsync(message));
         }
         txn.registerSendOp(sendFuture);
         return sendFuture;

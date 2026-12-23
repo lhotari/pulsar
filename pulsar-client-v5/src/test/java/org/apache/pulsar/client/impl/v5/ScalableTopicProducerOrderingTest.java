@@ -76,6 +76,7 @@ import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
 import org.apache.pulsar.common.api.proto.SegmentState;
 import org.apache.pulsar.common.naming.TopicName;
 import org.awaitility.Awaitility;
+import org.mockito.stubbing.Answer;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -122,6 +123,10 @@ public class ScalableTopicProducerOrderingTest {
     private volatile CompletableFuture<Void> segmentCloseResult;
     /** Runs once, while the next message is built for a segment producer. */
     private Runnable whileBuilding;
+    /** Runs once, when the last message was taken from the queue but its registration isn't checked yet. */
+    private Runnable afterTaken;
+    /** The values of the messages in a transaction that a closed segment producer was given. */
+    private final List<String> refused = Collections.synchronizedList(new ArrayList<>());
     private boolean batching;
     /** The transaction of the message that is being built for a segment producer. */
     private volatile TransactionImpl buildingIn;
@@ -137,6 +142,8 @@ public class ScalableTopicProducerOrderingTest {
         sendTimeouts.clear();
         closedSegments.clear();
         whileBuilding = null;
+        afterTaken = null;
+        refused.clear();
         batching = false;
         segmentCloseResult = CompletableFuture.completedFuture(null);
         for (var layout : List.of(L0, L1, L2, ALL_MERGED, MERGED, MERGED_THEN_SPLIT)) {
@@ -1331,8 +1338,10 @@ public class ScalableTopicProducerOrderingTest {
         assertClosedFailure(b);
         assertClosedFailure(c);
 
+        dispatchExecutor.paused = true;
         registration.complete(null);
-        dispatchExecutor.runAll();
+        awaitRegistered(test, 0);
+        assertThat(dispatchExecutor.tasks).isEmpty();
         assertThat(values(0)).containsExactly("a");
         assertThat(memory.currentUsage()).isZero();
     }
@@ -1359,6 +1368,92 @@ public class ScalableTopicProducerOrderingTest {
         var commit = test.txn.async().commit();
         completeAll();
         assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @DataProvider
+    private Object[][] registrationResults() {
+        return new Object[][] {{null}, {new IllegalStateException("no coordinator")}};
+    }
+
+    /** The registration ends first, but the queue goes on only after the split. */
+    @Test(dataProvider = "registrationResults")
+    public void aSplitRightAfterTheRegistrationKeepsTheMessageFromTheClosedProducer(Throwable failure) {
+        create(L0);
+        var test = new TestTransaction();
+        var registration = pendingRegistration(test, 0);
+        var a = send(KEY_A, "a", test);
+        var b = send(KEY_A, "b");
+        awaitRegistrationRequest(test, 1);
+        dispatchExecutor.paused = true;
+        if (failure == null) {
+            registration.complete(null);
+        } else {
+            registration.completeExceptionally(failure);
+        }
+        Awaitility.await().until(() -> !dispatchExecutor.tasks.isEmpty());
+        applyLayout(L1, L0);
+        dispatchExecutor.paused = false;
+        awaitValues(1, "a", "b");
+        assertThat(values(0)).isEmpty();
+        assertThat(refused).isEmpty();
+        var commit = test.txn.async().commit();
+        completeAll();
+        assertThat(a).isCompleted();
+        assertThat(b).isCompleted();
+        assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The queue waits for another transaction when the registration of the first one ends. */
+    @Test
+    public void aLateRegistrationDoesNotEndTheWaitForAnotherOne() {
+        create(L0, 1000);
+        var first = new TestTransaction();
+        var second = new TestTransaction();
+        var firstRegistration = pendingRegistration(first, 0);
+        var secondRegistration = pendingRegistration(second, 0);
+        var a = send(KEY_A, "a", first);
+        send(KEY_A, "b", second);
+        send(KEY_A, "c");
+        awaitRegistrationRequest(first, 1);
+        fire(sendTimeouts.get(0));
+        dispatchExecutor.runAll();
+        assertTimedOut(a);
+        awaitRegistrationRequest(second, 1);
+
+        dispatchExecutor.paused = true;
+        firstRegistration.complete(null);
+        awaitRegistered(first, 0);
+        assertThat(dispatchExecutor.tasks).isEmpty();
+        dispatchExecutor.paused = false;
+        assertThat(sent).isEmpty();
+
+        secondRegistration.complete(null);
+        awaitValues(0, "b", "c");
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** As {@link #aSequenceIdCoveredByAnEarlierFailureDoesNotFailTheOneSentAgain}, with a failed registration. */
+    @Test
+    public void aFailedRegistrationDoesNotFailTheSequenceIdSentAgain() {
+        create(L0, 1000);
+        var test = new TestTransaction();
+        var registration = pendingRegistration(test, 0);
+        var s7 = send(KEY_A, 7);
+        var s8 = send(KEY_A, 8, test);
+        awaitRegistrationRequest(test, 1);
+        // 8 was taken from the queue when 7 times out, and the application sends 7 again at once.
+        List<CompletableFuture<?>> retried = new ArrayList<>();
+        s7.whenComplete((__, ___) -> retried.add(send(KEY_A, 7)));
+        afterTaken = () -> fire(sendTimeouts.get(0));
+        registration.completeExceptionally(new IllegalStateException("no coordinator"));
+        awaitValues(0, "7", "7");
+        assertTimedOut(s7);
+        assertTimedOut(s8);
+        completeAll();
+        assertThat(retried).singleElement().satisfies(retry -> assertThat(retry).isCompleted());
         assertThat(memory.currentUsage()).isZero();
     }
 
@@ -1438,6 +1533,12 @@ public class ScalableTopicProducerOrderingTest {
         var registration = new CompletableFuture<Void>();
         test.registrations.put(segmentTopic(segmentId), registration);
         return registration;
+    }
+
+    /** Until the registration is done, and its callbacks have run. */
+    private void awaitRegistered(TestTransaction test, long segmentId) {
+        var registration = test.txn.registerTopic(segmentTopic(segmentId));
+        Awaitility.await().until(() -> registration.isDone() && registration.getNumberOfDependents() == 0);
     }
 
     private static void awaitRegistrationRequest(TestTransaction test, int count) {
@@ -1580,7 +1681,14 @@ public class ScalableTopicProducerOrderingTest {
     @SuppressWarnings("unchecked")
     private Producer<String> segmentProducer(long segmentId) {
         Producer<String> producer = mock(Producer.class);
-        when(producer.getTopic()).thenReturn(segmentTopic(segmentId));
+        when(producer.getTopic()).thenAnswer(__ -> {
+            Runnable action = afterTaken;
+            if (action != null && this.producer.queuedDispatchCount() == 0) {
+                afterTaken = null;
+                action.run();
+            }
+            return segmentTopic(segmentId);
+        });
         when(producer.newMessage(any(Transaction.class))).thenAnswer(invocation -> {
             TransactionImpl txn = invocation.getArgument(0);
             buildingIn = txn;
@@ -1608,19 +1716,29 @@ public class ScalableTopicProducerOrderingTest {
                 value[0] = new String(((EncodeData) invocation.getArgument(0)).data(), StandardCharsets.UTF_8);
                 return builder;
             });
-            when(builder.sendWithRegisteredTopicAsync()).thenAnswer(ignored -> builder.sendAsync());
-            when(builder.sendAsync()).thenAnswer(invocation -> {
-                if (closedSegments.contains(segmentId)) {
-                    return CompletableFuture.failedFuture(new AlreadyClosedException("closed"));
-                }
+            Answer<CompletableFuture<MessageId>> enqueue = invocation -> {
                 CompletableFuture<MessageId> result = new CompletableFuture<>();
+                if (closedSegments.contains(segmentId)) {
+                    result.completeExceptionally(new AlreadyClosedException("closed"));
+                    if (txn != null) {
+                        refused.add(value[0]);
+                        txn.registerSendOp(result);
+                    }
+                    return result;
+                }
                 if (txn != null) {
                     // As the real one, so that a commit or an abort waits for the segment producer.
                     txn.registerSendOp(result);
                 }
                 sent.add(new Sent(segmentId, key[0], value[0], result));
                 return result;
-            });
+            };
+            // A message in a transaction must not register the topic again: sendAsync() isn't stubbed for it.
+            if (txn == null) {
+                when(builder.sendAsync()).thenAnswer(enqueue);
+            } else {
+                when(builder.sendWithRegisteredTopicAsync()).thenAnswer(enqueue);
+            }
             return builder;
         });
         when(producer.closeAsync()).thenAnswer(__ -> {
