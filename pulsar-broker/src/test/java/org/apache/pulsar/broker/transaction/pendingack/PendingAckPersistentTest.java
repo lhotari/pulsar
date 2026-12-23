@@ -28,6 +28,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
+import static org.testng.AssertJUnit.assertEquals;
 import static org.testng.AssertJUnit.assertFalse;
 import static org.testng.AssertJUnit.assertNotNull;
 import static org.testng.AssertJUnit.assertTrue;
@@ -53,6 +54,7 @@ import org.apache.bookkeeper.client.api.BKException;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.collections4.map.LinkedMap;
 import org.apache.pulsar.PrometheusMetricsTestUtil;
 import org.apache.pulsar.broker.BrokerTestUtil;
@@ -70,6 +72,7 @@ import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleStat
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -1117,5 +1120,60 @@ public class PendingAckPersistentTest extends TransactionTestBase {
                 .map(loaded -> (PersistentSubscription) loaded.getSubscription(subscription))
                 .map(loaded -> (PendingAckHandleImpl) loaded.getPendingAckHandle())
                 .orElse(null);
+    }
+
+    @DataProvider
+    public static Object[][] endsWhileOtherOneHasCumulativeAck() {
+        return new Object[][] {{true, false}, {true, true}, {false, false}, {false, true}};
+    }
+
+    /** The end of a transaction with an individual ack, while another one has a cumulative ack of earlier messages. */
+    @Test(dataProvider = "endsWhileOtherOneHasCumulativeAck")
+    public void testEndOfTransactionWhileOtherOneHasCumulativeAck(boolean commit, boolean reload) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/individual-and-cumulative");
+        admin.topics().createNonPartitionedTopic(topic);
+        String subName = "sub";
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName(subName).subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        List<MessageId> messageIds = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            producer.send(("m-" + i).getBytes());
+            messageIds.add(consumer.receive().getMessageId());
+        }
+        Transaction individual = pulsarClient.newTransaction()
+                .withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
+        consumer.acknowledgeAsync(messageIds.get(3), individual).get();
+        Transaction cumulative = pulsarClient.newTransaction()
+                .withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
+        consumer.acknowledgeCumulativeAsync(messageIds.get(1), cumulative).get();
+        consumer.close();
+
+        if (commit) {
+            individual.commit().get();
+        } else {
+            individual.abort().get();
+        }
+        if (reload) {
+            admin.topics().unload(topic);
+        }
+        cumulative.commit().get();
+
+        // Once more, to see what is really acknowledged: the broker doesn't deliver messages with a pending ack
+        admin.topics().unload(topic);
+        @Cleanup
+        Consumer<byte[]> consumerAfterEnd = pulsarClient.newConsumer().topic(topic).subscriptionName(subName)
+                .subscribe();
+        List<String> deliveredAgain = new ArrayList<>();
+        Message<byte[]> message;
+        while ((message = consumerAfterEnd.receive(3, TimeUnit.SECONDS)) != null) {
+            deliveredAgain.add(new String(message.getData()));
+        }
+        assertEquals(commit ? List.of("m-2") : List.of("m-2", "m-3"), deliveredAgain);
+        Position last = PositionFactory.create(((MessageIdAdv) messageIds.get(3)).getLedgerId(),
+                ((MessageIdAdv) messageIds.get(3)).getEntryId());
+        PersistentTopic persistentTopic = (PersistentTopic) getPulsarServiceList().get(0).getBrokerService()
+                .getTopic(topic, false).get().orElseThrow();
+        assertEquals(commit, persistentTopic.getSubscription(subName).getCursor().isMessageDeleted(last));
     }
 }

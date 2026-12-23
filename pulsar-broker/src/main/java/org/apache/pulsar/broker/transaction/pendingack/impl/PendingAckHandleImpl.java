@@ -528,74 +528,88 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         acceptQueue.add(() -> internalCommitTxn(txnId, properties, lowWaterMark, completableFuture));
     }
 
+    /**
+     * Commits what the transaction itself holds: its cumulative ack, then its individual acks, each with a mark of its
+     * own. Each part is cleared after its own success, so that a retry after a failure does only the rest.
+     */
     private void internalCommitTxn(TxnID txnID, Map<String, Long> properties, long lowWaterMark,
                                    CompletableFuture<Void> commitFuture) {
-        // It's valid to create transaction then commit without doing any operation, which will cause
-        // pendingAckMessagesMap to be null.
-        if (this.cumulativeAckOfTransaction != null) {
-            if (cumulativeAckOfTransaction.getKey().equals(txnID)) {
-                pendingAckStoreFuture.thenAccept(pendingAckStore -> pendingAckStore
-                        .appendCommitMark(txnID, AckType.Cumulative).thenAcceptAsync(v -> {
-                            log.debug()
-                                    .attr("txnId", txnID)
-                                    .log("Transaction pending ack store commit cumulative success");
-                            persistentSubscription.acknowledgeMessageAsync(
-                                            Collections.singletonList(cumulativeAckOfTransaction.getValue()),
-                                            AckType.Cumulative, properties)
-                                    .thenRunAsync(() -> {
-                                        cumulativeAckOfTransaction = null;
-                                        commitFuture.complete(null);
-                                    }, internalPinnedExecutor).exceptionally(ackError -> {
-                                        commitFuture.completeExceptionally(ackError);
-                                        return null;
-                                    });
-                        }, internalPinnedExecutor).exceptionally(e -> {
-                            log.error()
-                                    .attr("txnId", txnID)
-                                    .exception(e)
-                                    .log("Transaction pending ack store commit fail!");
-                            commitFuture.completeExceptionally(e);
-                            return null;
-                        })).exceptionally(e -> {
-                    commitFuture.completeExceptionally(e);
-                    return null;
-                });
-            } else {
-                commitFuture.complete(null);
+        boolean hasCumulativeAck = hasCumulativeAck(txnID);
+        boolean hasIndividualAcks = hasIndividualAcks(txnID);
+        pendingAckStoreFuture.thenCompose(pendingAckStore -> {
+            CompletableFuture<Void> cumulativeAckCommitted = hasCumulativeAck
+                    ? commitCumulativeAck(pendingAckStore, txnID, properties)
+                    : CompletableFuture.completedFuture(null);
+            // It's valid to commit a transaction without any acks here
+            return hasCumulativeAck && !hasIndividualAcks ? cumulativeAckCommitted
+                    : cumulativeAckCommitted.thenCompose(__ ->
+                            commitIndividualAcks(pendingAckStore, txnID, properties));
+        }).whenComplete((__, e) -> {
+            if (e != null) {
+                log.error()
+                        .attr("txnId", txnID)
+                        .exception(e)
+                        .log("Transaction pending ack store commit fail!");
+                commitFuture.completeExceptionally(FutureUtil.unwrapCompletionException(e));
+                return;
             }
-        } else {
-            pendingAckStoreFuture.thenAccept(pendingAckStore ->
-                    pendingAckStore.appendCommitMark(txnID, AckType.Individual).thenAcceptAsync(v -> {
-                        synchronized (PendingAckHandleImpl.this) {
-                            if (individualAckOfTransaction != null && individualAckOfTransaction.containsKey(txnID)) {
-                                var pendingAckMessageForCurrentTxn = individualAckOfTransaction.get(txnID);
-                                    log.debug()
-                                            .attr("txnId", txnID)
-                                            .log("Transaction pending ack store commit individual success");
-                                individualAckCommitCommon(txnID, pendingAckMessageForCurrentTxn, properties)
-                                        .thenRun(() -> {
-                                            commitFuture.complete(null);
-                                            handleLowWaterMark(txnID, lowWaterMark);
-                                        }).exceptionally(ackError -> {
-                                            commitFuture.completeExceptionally(ackError);
-                                            return null;
-                                        });
-                            } else {
-                                commitFuture.complete(null);
-                            }
-                        }
-                    }, internalPinnedExecutor).exceptionally(e -> {
-                        log.error()
-                                .attr("txnId", txnID)
-                                .exception(e)
-                                .log("Transaction pending ack store commit fail!");
-                        commitFuture.completeExceptionally(e.getCause());
-                        return null;
-                    })).exceptionally(e -> {
-                commitFuture.completeExceptionally(e);
-                return null;
-            });
+            commitFuture.complete(null);
+            if (hasIndividualAcks) {
+                handleLowWaterMark(txnID, lowWaterMark);
+            }
+        });
+    }
+
+    private CompletableFuture<Void> commitCumulativeAck(PendingAckStore pendingAckStore, TxnID txnID,
+                                                        Map<String, Long> properties) {
+        return pendingAckStore.appendCommitMark(txnID, AckType.Cumulative).thenComposeAsync(__ -> {
+            log.debug()
+                    .attr("txnId", txnID)
+                    .log("Transaction pending ack store commit cumulative success");
+            // another commit or abort may have cleared it while the commit mark was being written
+            return hasCumulativeAck(txnID) ? acknowledgeCumulativeAckOfTransaction(properties)
+                    : CompletableFuture.<Void>completedFuture(null);
+        }, internalPinnedExecutor).thenRunAsync(() -> clearCumulativeAck(txnID), internalPinnedExecutor);
+    }
+
+    private CompletableFuture<Void> commitIndividualAcks(PendingAckStore pendingAckStore, TxnID txnID,
+                                                         Map<String, Long> properties) {
+        return pendingAckStore.appendCommitMark(txnID, AckType.Individual).thenComposeAsync(__ -> {
+            synchronized (PendingAckHandleImpl.this) {
+                log.debug()
+                        .attr("txnId", txnID)
+                        .log("Transaction pending ack store commit individual success");
+                return individualAckCommitCommon(txnID,
+                        hasIndividualAcks(txnID) ? individualAckOfTransaction.get(txnID) : null, properties);
+            }
+        }, internalPinnedExecutor);
+    }
+
+    private boolean hasCumulativeAck(TxnID txnID) {
+        return cumulativeAckOfTransaction != null && cumulativeAckOfTransaction.getKey().equals(txnID);
+    }
+
+    private synchronized boolean hasIndividualAcks(TxnID txnID) {
+        return individualAckOfTransaction != null && individualAckOfTransaction.containsKey(txnID);
+    }
+
+    private void clearCumulativeAck(TxnID txnID) {
+        if (hasCumulativeAck(txnID)) {
+            cumulativeAckOfTransaction = null;
         }
+    }
+
+    /**
+     * The mark-delete position may have passed the ack while it was pending, for example because messages expired. The
+     * cursor rejects such an ack, but there is nothing left to acknowledge.
+     */
+    private CompletableFuture<Void> acknowledgeCumulativeAckOfTransaction(Map<String, Long> properties) {
+        Position position = cumulativeAckOfTransaction.getValue();
+        if (position.compareTo(persistentSubscription.getCursor().getMarkDeletedPosition()) <= 0) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return persistentSubscription.acknowledgeMessageAsync(Collections.singletonList(position),
+                AckType.Cumulative, properties);
     }
 
     @Override
@@ -635,73 +649,67 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         acceptQueue.add(() -> internalAbortTxn(txnId, consumer, lowWaterMark, completableFuture));
     }
 
+    /**
+     * Releases what the transaction itself holds: its cumulative ack, then its individual acks, each with a mark of its
+     * own.
+     */
     private CompletableFuture<Void> internalAbortTxn(TxnID txnId, Consumer consumer,
                                  long lowWaterMark, CompletableFuture<Void> abortFuture) {
-        if (this.cumulativeAckOfTransaction != null) {
-            pendingAckStoreFuture.thenAccept(pendingAckStore ->
-                    pendingAckStore.appendAbortMark(txnId, AckType.Cumulative).thenAcceptAsync(v -> {
-                            log.debug()
-                                    .attr("txnId", txnId)
-                                    .log("Transaction pending ack store abort cumulative success");
-                        // another commit or abort may have cleared it while the abort mark was being written
-                        if (cumulativeAckOfTransaction != null && cumulativeAckOfTransaction.getKey().equals(txnId)) {
-                            cumulativeAckOfTransaction = null;
-                        }
-                        abortFuture.complete(null);
-
-                        // in cumulative ack with transaction, don't depend on server redeliver message,
-                        // it will cause the messages to be out of order
-                    }, internalPinnedExecutor).exceptionally(e -> {
-                        log.error()
-                                .attr("txnId", txnId)
-                                .exception(e)
-                                .log("Transaction pending ack store abort fail!");
-                        abortFuture.completeExceptionally(e);
-                        return null;
-                    })
-            ).exceptionally(e -> {
-                abortFuture.completeExceptionally(e);
-                return null;
-            });
-        } else if (this.individualAckOfTransaction != null) {
-            pendingAckStoreFuture.thenAccept(pendingAckStore ->
-                    pendingAckStore.appendAbortMark(txnId, AckType.Individual).thenAcceptAsync(v -> {
-                        synchronized (PendingAckHandleImpl.this) {
-                            var pendingAckMessageForCurrentTxn = individualAckOfTransaction.get(txnId);
-                            if (pendingAckMessageForCurrentTxn != null) {
-                                    log.debug()
-                                            .attr("txnId", txnId)
-                                            .log("Transaction pending ack store abort individual success");
-                                                                individualAckAbortCommon(txnId,
-                                                                        pendingAckMessageForCurrentTxn);
-                                List<Position> positionsToRedeliver =
-                                        new ArrayList<>(pendingAckMessageForCurrentTxn.keySet());
-                                releaseConsumersPendingAcks(positionsToRedeliver);
-                                persistentSubscription.redeliverUnacknowledgedMessages(consumer,
-                                        positionsToRedeliver);
-                                abortFuture.complete(null);
-                                handleLowWaterMark(txnId, lowWaterMark);
-                            } else {
-                                abortFuture.complete(null);
-                            }
-                        }
-                    }, internalPinnedExecutor).exceptionally(e -> {
-                        log.error()
-                                .attr("txnId", txnId)
-                                .exception(e)
-                                .log("Transaction pending ack store abort fail!");
-                        abortFuture.completeExceptionally(e);
-                        return null;
-                    })
-            ).exceptionally(e -> {
-                log.error().attr("txnId", txnId).exception(e).log("abortTxn");
-                abortFuture.completeExceptionally(e);
-                return null;
-            });
-        } else {
+        boolean hasCumulativeAck = hasCumulativeAck(txnId);
+        boolean hasIndividualAcks = hasIndividualAcks(txnId);
+        pendingAckStoreFuture.thenCompose(pendingAckStore -> {
+            CompletableFuture<Void> cumulativeAckAborted = hasCumulativeAck
+                    ? abortCumulativeAck(pendingAckStore, txnId)
+                    : CompletableFuture.completedFuture(null);
+            // The mark is also written without any acks: the store may have the record of an ack that was rejected,
+            // which a replay could restore.
+            return hasCumulativeAck && !hasIndividualAcks ? cumulativeAckAborted
+                    : cumulativeAckAborted.thenCompose(__ -> abortIndividualAcks(pendingAckStore, txnId, consumer));
+        }).whenComplete((__, e) -> {
+            if (e != null) {
+                log.error()
+                        .attr("txnId", txnId)
+                        .exception(e)
+                        .log("Transaction pending ack store abort fail!");
+                abortFuture.completeExceptionally(FutureUtil.unwrapCompletionException(e));
+                return;
+            }
             abortFuture.complete(null);
-        }
+            if (hasIndividualAcks) {
+                handleLowWaterMark(txnId, lowWaterMark);
+            }
+        });
         return abortFuture.whenComplete((__, t) -> this.handleStats.recordAbortTxn(t == null));
+    }
+
+    private CompletableFuture<Void> abortCumulativeAck(PendingAckStore pendingAckStore, TxnID txnId) {
+        return pendingAckStore.appendAbortMark(txnId, AckType.Cumulative).thenRunAsync(() -> {
+            log.debug()
+                    .attr("txnId", txnId)
+                    .log("Transaction pending ack store abort cumulative success");
+            clearCumulativeAck(txnId);
+            // in cumulative ack with transaction, don't depend on server redeliver message,
+            // it will cause the messages to be out of order
+        }, internalPinnedExecutor);
+    }
+
+    private CompletableFuture<Void> abortIndividualAcks(PendingAckStore pendingAckStore, TxnID txnId,
+                                                        Consumer consumer) {
+        return pendingAckStore.appendAbortMark(txnId, AckType.Individual).thenRunAsync(() -> {
+            synchronized (PendingAckHandleImpl.this) {
+                if (!hasIndividualAcks(txnId)) {
+                    return;
+                }
+                log.debug()
+                        .attr("txnId", txnId)
+                        .log("Transaction pending ack store abort individual success");
+                var pendingAckMessageForCurrentTxn = individualAckOfTransaction.get(txnId);
+                individualAckAbortCommon(txnId, pendingAckMessageForCurrentTxn);
+                List<Position> positionsToRedeliver = new ArrayList<>(pendingAckMessageForCurrentTxn.keySet());
+                releaseConsumersPendingAcks(positionsToRedeliver);
+                persistentSubscription.redeliverUnacknowledgedMessages(consumer, positionsToRedeliver);
+            }
+        }, internalPinnedExecutor);
     }
 
     @Override
@@ -805,16 +813,15 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
+    /**
+     * Replays an abort mark. An abort is final, so a mark of either type releases all acks of the transaction. The type
+     * can't be relied on: older versions wrote a cumulative mark for a transaction with individual acks when another
+     * transaction had a cumulative ack pending, which must stay.
+     */
     protected synchronized void handleAbort(TxnID txnID, AckType ackType) {
-        if (ackType == AckType.Cumulative) {
-            this.cumulativeAckOfTransaction = null;
-        } else {
-            if (this.individualAckOfTransaction != null) {
-                var pendingAckMessageForCurrentTxn = individualAckOfTransaction.get(txnID);
-                if (pendingAckMessageForCurrentTxn != null) {
-                    individualAckAbortCommon(txnID, pendingAckMessageForCurrentTxn);
-                }
-            }
+        clearCumulativeAck(txnID);
+        if (hasIndividualAcks(txnID)) {
+            individualAckAbortCommon(txnID, individualAckOfTransaction.get(txnID));
         }
     }
 
@@ -874,11 +881,11 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     protected synchronized void handleCommit(TxnID txnID, AckType ackType, Map<String, Long> properties) {
         if (ackType == AckType.Cumulative) {
-            if (this.cumulativeAckOfTransaction != null) {
-                persistentSubscription.acknowledgeMessageAsync(
-                        Collections.singletonList(this.cumulativeAckOfTransaction.getValue()),
-                        AckType.Cumulative, properties);
+            if (hasCumulativeAck(txnID)) {
+                acknowledgeCumulativeAckOfTransaction(properties);
             }
+            // The mark was written while this transaction had the pending cumulative ack. If the replay has restored
+            // the one of another transaction instead, that ack was rejected, and must be neither applied nor kept.
             this.cumulativeAckOfTransaction = null;
         } else if (individualAckOfTransaction != null) {
             var currentTxn = individualAckOfTransaction.get(txnID);

@@ -30,12 +30,14 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -43,8 +45,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.metadata.TxnEvent;
 import org.apache.pulsar.broker.transaction.metadata.TxnHeader;
@@ -54,6 +58,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
@@ -114,6 +119,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         subscription = mock(PersistentSubscription.class, RETURNS_DEEP_STUBS);
         when(subscription.getTopicName()).thenReturn(SEGMENT);
         when(subscription.getName()).thenReturn(SUB);
+        when(subscription.getLastCursorResetFuture()).thenReturn(null);
         // The cursor is before m0; both cumulative acks are past the mark-delete position.
         when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(2, -1));
         // The cursor ack completes at once, so a commit that gets applied is not held up by the mock.
@@ -226,6 +232,148 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
                 .isInstanceOf(ExecutionException.class)
                 .hasCauseInstanceOf(TransactionConflictException.class);
         verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    /**
+     * A segment that consumers shared has individual acks pending. One consumer gets the whole segment and acks
+     * cumulatively in the next transaction, while the previous one is still open.
+     */
+    @Test
+    public void testCommitAppliesIndividualAcksWhileOtherTransactionHoldsCumulativeAck() throws Exception {
+        releaseReconcile.complete(null);
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+
+        createOpenHeader(txn1);
+        handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(m1, 1))).get(10, TimeUnit.SECONDS);
+        createOpenHeader(txn2);
+        handle.cumulativeAcknowledgeMessage(txn2, List.of(m0)).get(10, TimeUnit.SECONDS);
+
+        handle.commitTxn(txn1, Map.of(), 0).get(10, TimeUnit.SECONDS);
+
+        verify(subscription).acknowledgeMessageAsync(eq(List.of(m1)), eq(AckType.Individual), any());
+    }
+
+    @Test
+    public void testAbortReleasesIndividualAcksWhileOtherTransactionHoldsCumulativeAck() throws Exception {
+        releaseReconcile.complete(null);
+        when(subscription.getType()).thenReturn(SubType.Exclusive);
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+
+        createOpenHeader(txn1);
+        handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(m1, 1))).get(10, TimeUnit.SECONDS);
+        createOpenHeader(txn2);
+        handle.cumulativeAcknowledgeMessage(txn2, List.of(m0)).get(10, TimeUnit.SECONDS);
+
+        handle.abortTxn(txn1, null, 0).get(10, TimeUnit.SECONDS);
+
+        // Nobody has the message any more, so another transaction can acknowledge it
+        handle.individualAcknowledgeMessage(new TxnID(3, 0), List.of(MutablePair.of(m1, 1)))
+                .get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testCommitAppliesIndividualAndCumulativeAcksOfOneTransaction() throws Exception {
+        releaseReconcile.complete(null);
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+
+        createOpenHeader(txn1);
+        handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(m1, 1))).get(10, TimeUnit.SECONDS);
+        handle.cumulativeAcknowledgeMessage(txn1, List.of(m0)).get(10, TimeUnit.SECONDS);
+
+        handle.commitTxn(txn1, Map.of(), 0).get(10, TimeUnit.SECONDS);
+
+        verify(subscription).acknowledgeMessageAsync(eq(List.of(m0)), eq(AckType.Cumulative), any());
+        verify(subscription).acknowledgeMessageAsync(eq(List.of(m1)), eq(AckType.Individual), any());
+    }
+
+    @Test
+    public void testAbortReleasesOnlyAcksOfTheTransaction() throws Exception {
+        releaseReconcile.complete(null);
+        when(subscription.getType()).thenReturn(SubType.Exclusive);
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+        Position m2 = PositionFactory.create(3, 2);
+
+        createOpenHeader(txn1);
+        handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(m1, 1))).get(10, TimeUnit.SECONDS);
+        handle.cumulativeAcknowledgeMessage(txn1, List.of(m0)).get(10, TimeUnit.SECONDS);
+        createOpenHeader(txn2);
+        handle.individualAcknowledgeMessage(txn2, List.of(MutablePair.of(m2, 1))).get(10, TimeUnit.SECONDS);
+
+        handle.abortTxn(txn1, null, 0).get(10, TimeUnit.SECONDS);
+
+        assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(m2);
+        handle.cumulativeAcknowledgeMessage(txn2, List.of(m0)).get(10, TimeUnit.SECONDS);
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    @Test
+    public void testCommitIsRetriedForTheRestAfterIndividualAcksFailed() throws Exception {
+        releaseReconcile.complete(null);
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any()))
+                .thenReturn(CompletableFuture.failedFuture(new ManagedLedgerException("injected")))
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        createOpenHeader(txn1);
+        handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(m1, 1))).get(10, TimeUnit.SECONDS);
+        handle.cumulativeAcknowledgeMessage(txn1, List.of(m0)).get(10, TimeUnit.SECONDS);
+
+        assertThatThrownBy(() -> handle.commitTxn(txn1, Map.of(), 0).get(10, TimeUnit.SECONDS))
+                .hasRootCauseMessage("injected");
+        handle.commitTxn(txn1, Map.of(), 0).get(10, TimeUnit.SECONDS);
+
+        verify(subscription).acknowledgeMessageAsync(eq(List.of(m0)), eq(AckType.Cumulative), any());
+        verify(subscription, times(2)).acknowledgeMessageAsync(eq(List.of(m1)), eq(AckType.Individual), any());
+    }
+
+    /** Messages can expire while the ack is pending. The cursor rejects an ack below the mark-delete position. */
+    @Test
+    public void testCommitOfCumulativeAckBelowMarkDeletePosition() throws Exception {
+        releaseReconcile.complete(null);
+        createOpenHeader(txn1);
+        handle.cumulativeAcknowledgeMessage(txn1, List.of(PositionFactory.create(3, 0))).get(10, TimeUnit.SECONDS);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 1));
+
+        handle.commitTxn(txn1, Map.of(), 0).get(10, TimeUnit.SECONDS);
+
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+        handle.cumulativeAcknowledgeMessage(txn2, List.of(PositionFactory.create(3, 2))).get(10, TimeUnit.SECONDS);
+    }
+
+    /** Older versions wrote this mark for a transaction with individual acks, if another one had a cumulative ack. */
+    @Test
+    public void testReplayOfCumulativeAbortMarkKeepsAckOfOtherTransaction() throws Exception {
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+        handle.handleIndividualAckRecover(txn1, List.of(MutablePair.of(m1, 1)));
+        handle.handleCumulativeAckRecover(txn2, m0);
+
+        handle.handleAbort(txn1, AckType.Cumulative);
+
+        assertThat(handle.getIndividualAckPositions()).isEmpty();
+        handle.commitTxn(txn2, Map.of(), 0).get(10, TimeUnit.SECONDS);
+        verify(subscription).acknowledgeMessageAsync(eq(List.of(m0)), eq(AckType.Cumulative), any());
+    }
+
+    /**
+     * The log also has the acks that were rejected. The replay restores one if it doesn't restore the ack that it was
+     * in conflict with, because the mark-delete position has passed that one.
+     */
+    @Test
+    public void testReplayOfCumulativeCommitMarkDropsRejectedAckOfOtherTransaction() throws Exception {
+        handle.handleCumulativeAckRecover(txn1, PositionFactory.create(2, -1));
+        handle.handleCumulativeAckRecover(txn2, PositionFactory.create(3, 1));
+
+        handle.handleCommit(txn1, AckType.Cumulative, Map.of());
+
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+        handle.cumulativeAcknowledgeMessage(new TxnID(3, 0), List.of(PositionFactory.create(3, 0)))
+                .get(10, TimeUnit.SECONDS);
     }
 
     // ---- helpers ----------------------------------------------------------
