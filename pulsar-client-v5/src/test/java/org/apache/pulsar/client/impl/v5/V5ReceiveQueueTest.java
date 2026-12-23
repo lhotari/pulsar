@@ -620,6 +620,150 @@ public class V5ReceiveQueueTest {
         }
     }
 
+    @Test(timeOut = 30_000)
+    public void cancelledReceiveMultiLeavesItsMessagesInOrder() throws Exception {
+        CompletableFuture<List<Message<Integer>>> batch = queue.receiveMultiAsync(3, Duration.ofSeconds(30));
+        Message<Integer> m1 = msg(1);
+        Message<Integer> m2 = msg(2);
+        Message<Integer> m3 = msg(3);
+        queue.offer(m1);
+        queue.offer(m2);
+        flush();
+        assertTrue(batch.cancel(false));
+        queue.offer(m3);
+        flush();
+        assertSame(queue.poll(Duration.ofSeconds(1)), m1);
+        assertSame(queue.receiveAsync(Duration.ofSeconds(1)).get(), m2);
+        assertSame(queue.receiveMulti(1, Duration.ofSeconds(1)).get(0), m3);
+    }
+
+    /** The cancellation comes while the executor is taking the message for the receive. */
+    @Test(timeOut = 30_000)
+    public void receiveCancelledDuringItsDeliveryDoesNotLoseTheMessage() throws Exception {
+        CompletableFuture<Message<Integer>> receive = queue.receiveAsync();
+        flush();
+        Message<Integer> m = msg(1);
+        ReentrantLock headLock = bufferHeadLock();
+        Thread canceller = new Thread(() -> receive.cancel(false), "v5-receive-canceller");
+        headLock.lock();
+        try {
+            queue.offer(m);
+            while (!headLock.hasQueuedThreads()) {
+                Thread.sleep(1);
+            }
+            canceller.start();
+            // The cancellation either takes effect now, or waits until the message has been taken.
+            while (canceller.isAlive() && canceller.getState() != Thread.State.BLOCKED) {
+                Thread.sleep(1);
+            }
+        } finally {
+            headLock.unlock();
+        }
+        canceller.join();
+        flush();
+        if (receive.isCancelled()) {
+            assertSame(queue.poll(Duration.ofSeconds(1)), m, "the cancelled receive took the message");
+        } else {
+            assertSame(receive.get(), m);
+        }
+    }
+
+    /** Whatever the interleaving, each message is returned by exactly one receive, in order. */
+    @Test(timeOut = 60_000)
+    public void receivesRacingWithTheirCancellationReturnEveryMessageInOrder() throws Exception {
+        int next = 0;
+        for (int i = 0; i < 20_000; i++) {
+            CompletableFuture<?> receive = i % 2 == 0 ? queue.receiveAsync()
+                    : queue.receiveMultiAsync(1, Duration.ofSeconds(30));
+            queue.offer(msg(i));
+            if (!receive.cancel(false)) {
+                Object result = receive.get();
+                Message<?> received = (Message<?>) (result instanceof List<?> batch ? batch.get(0) : result);
+                assertEquals(received.value(), next++);
+            }
+            while (next <= i) {
+                Message<Integer> left = queue.poll(Duration.ofSeconds(5));
+                assertNotNull(left, "message " + next + " was lost");
+                assertEquals(left.value(), Integer.valueOf(next++));
+            }
+        }
+    }
+
+    /** A message must not be held back by an unfinished batch while a later one can be received. */
+    @Test(timeOut = 30_000)
+    public void unfinishedReceiveMultiHoldsNoMessages() throws Exception {
+        CompletableFuture<List<Message<Integer>>> batch = queue.receiveMultiAsync(2, Duration.ofSeconds(30));
+        flush();
+        Message<Integer> m1 = msg(1);
+        Message<Integer> m2 = msg(2);
+        Message<Integer> m3 = msg(3);
+        queue.offer(m1);
+        flush();
+        assertSame(queue.poll(Duration.ofSeconds(1)), m1);
+        queue.offer(m2);
+        queue.offer(m3);
+        assertEquals(batch.get(10, TimeUnit.SECONDS), List.of(m2, m3));
+    }
+
+    @Test(timeOut = 30_000)
+    public void interruptedReceiveMultiLeavesItsMessages() throws Exception {
+        Message<Integer> m = msg(1);
+        queue.offer(m);
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread receiver = new Thread(() -> {
+            try {
+                queue.receiveMulti(2, Duration.ofSeconds(30));
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        }, "v5-batch-receiver");
+        receiver.start();
+        while (receiver.getState() != Thread.State.WAITING) {
+            Thread.sleep(1);
+        }
+        flush();
+        receiver.interrupt();
+        receiver.join();
+        assertTrue(thrown.get() instanceof PulsarClientException, "unexpected: " + thrown.get());
+        assertSame(queue.poll(Duration.ofSeconds(1)), m);
+    }
+
+    /** The batch waits in the buffer, whose limit must not keep it from filling up. */
+    @Test(timeOut = 30_000)
+    public void receiveMultiLargerThanTheReceiverQueueFillsUp() throws Exception {
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(executor, timer, 4);
+        for (int i = 0; i < 3; i++) {
+            q.offer(msg(i)).get(5, TimeUnit.SECONDS);
+        }
+        CompletableFuture<Void> paused = q.offer(msg(3));
+        flush();
+        assertTrue(!paused.isDone());
+        CompletableFuture<List<Message<Integer>>> batch = q.receiveMultiAsync(20, Duration.ofSeconds(30));
+        paused.get(5, TimeUnit.SECONDS);
+        for (int i = 4; i < 20; i++) {
+            q.offer(msg(i)).get(5, TimeUnit.SECONDS);
+        }
+        List<Message<Integer>> received = batch.get(5, TimeUnit.SECONDS);
+        assertEquals(received.size(), 20);
+        for (int i = 0; i < 20; i++) {
+            assertEquals(received.get(i).value(), Integer.valueOf(i));
+        }
+    }
+
+    /** Once a batch receive is cancelled, the buffer has its usual limit again. */
+    @Test(timeOut = 30_000)
+    public void cancelledReceiveMultiRestoresTheBufferLimit() throws Exception {
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(executor, timer, 2);
+        CompletableFuture<List<Message<Integer>>> batch = q.receiveMultiAsync(20, Duration.ofSeconds(30));
+        flush();
+        assertTrue(batch.cancel(false));
+        flush();
+        q.offer(msg(1)).get(5, TimeUnit.SECONDS);
+        CompletableFuture<Void> paused = q.offer(msg(2));
+        flush();
+        assertTrue(!paused.isDone());
+    }
+
     /** Block the single executor thread until the returned latch is counted down. */
     private CountDownLatch stallExecutor() {
         CountDownLatch gate = new CountDownLatch(1);

@@ -24,11 +24,14 @@ import io.netty.util.Timer;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
@@ -45,10 +48,16 @@ import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
  * client's external executor provider, so one thread per consumer), and every async receive
  * future is completed there, so user continuations chained on it never run on a netty IO thread.
  *
+ * <p>A message leaves the buffer only for a receive that is certain to return it: taking it and claiming the
+ * receive's future are one step, with which a cancellation competes. A batch receive leaves its messages in the
+ * buffer until it completes. A cancelled receive therefore leaves the messages for the next one, in order. This
+ * matters most for a stream consumer, whose next cumulative ack would acknowledge a message that got lost here.
+ *
  * <p>Backpressure: {@link #offer} returns a future that completes only when the buffer has room.
  * Producers gate re-arming on it, so the buffer is bounded by {@code receiverQueueSize} plus one
  * in-flight message per producer (each producer offers at most one message before observing the
- * pause) — modelled on v4 {@code MultiTopicsConsumerImpl}'s pause/resume of sub-consumers,
+ * pause) and the size of the largest batch being waited for — modelled on v4
+ * {@code MultiTopicsConsumerImpl}'s pause/resume of sub-consumers,
  * including its fairness rule: once any producer is paused, further offers pause at the half-way
  * mark too, so active producers can't hold the buffer above the resume threshold and starve the
  * paused ones.
@@ -60,6 +69,8 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
 
     private final ExecutorService executor;
     private final Timer timer;
+    /** Called with each message as it is handed to the application, before the receive returns or completes. */
+    private final Consumer<Message<T>> onHandoff;
     /** Producers pause once the buffer reaches this size, and resume once it drains to half. */
     private final int highWatermark;
     private final int lowWatermark;
@@ -70,8 +81,10 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
      */
     private final GrowableArrayBlockingQueue<Message<T>> buffer = new GrowableArrayBlockingQueue<>();
 
-    // Both touched only on `executor`, so plain (non-concurrent) collections are safe.
-    private final ArrayDeque<CompletableFuture<Message<T>>> pendingReceives = new ArrayDeque<>();
+    // Touched only on `executor`, so plain (non-concurrent) collections are safe.
+    private final ArrayDeque<ReceiveFuture<Message<T>>> pendingReceives = new ArrayDeque<>();
+    /** Batch receives waiting for their batch to fill up, or for their timeout. */
+    private final ArrayDeque<BatchFuture<T>> pendingBatches = new ArrayDeque<>();
     // Capacity futures handed back to producers that were paused because the buffer was full.
     private final ArrayDeque<CompletableFuture<Void>> capacityWaiters = new ArrayDeque<>();
 
@@ -79,6 +92,9 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
     // the hot paths can decide without a hop. Written only on `executor` (except `closed`).
     /** True while {@link #pendingReceives} may hold a future that the next message belongs to. */
     private volatile boolean hasPendingReceives = false;
+    /** The sizes of the smallest and the largest of {@link #pendingBatches}, 0 if there is none. */
+    private volatile int smallestPendingBatch = 0;
+    private volatile int largestPendingBatch = 0;
     private volatile boolean producersPaused = false;
     private volatile boolean closed = false;
 
@@ -87,8 +103,13 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
     volatile Runnable beforePausePublishedHook;
 
     V5ReceiveQueue(ExecutorService executor, Timer timer, int receiverQueueSize) {
+        this(executor, timer, receiverQueueSize, __ -> { });
+    }
+
+    V5ReceiveQueue(ExecutorService executor, Timer timer, int receiverQueueSize, Consumer<Message<T>> onHandoff) {
         this.executor = executor;
         this.timer = timer;
+        this.onHandoff = onHandoff;
         this.highWatermark = Math.max(1, receiverQueueSize);
         this.lowWatermark = highWatermark / 2;
     }
@@ -124,16 +145,17 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
     /** Wake asynchronous receivers and apply backpressure after a successful buffer handoff. */
     @Override
     public CompletableFuture<Void> afterEnqueue() {
-        if (hasPendingReceives) {
+        int batch = smallestPendingBatch;
+        if (hasPendingReceives || (batch > 0 && buffer.size() >= batch)) {
             // A receiver registering concurrently re-checks the buffer after publishing the
-            // flag, and we read the flag after appending, so one side always sees the other.
+            // flag or batch size, and we read them after appending, so one side always sees the other.
             executor.execute(this::drainToPendingReceives);
         }
         // Fast path, decided on the caller thread: while the buffer is below the high watermark
         // and nobody is paused, grant capacity with a shared completed future so the hot path
         // pays no allocation and no serialized hop through our executor before the segment
         // loop re-arms.
-        if (!producersPaused && buffer.size() < highWatermark) {
+        if (!producersPaused && buffer.size() < withPendingBatch(highWatermark)) {
             return READY;
         }
         CompletableFuture<Void> capacity = new CompletableFuture<>();
@@ -146,8 +168,8 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
         // Pause when full — or, once any producer is paused, already at the half-way mark, so
         // active producers can't keep the buffer hovering above the resume threshold while the
         // paused ones starve (v4 MultiTopicsConsumerImpl's fairness clause).
-        if (!closed && (buffer.size() >= highWatermark
-                || (!capacityWaiters.isEmpty() && buffer.size() > lowWatermark))) {
+        if (!closed && (buffer.size() >= withPendingBatch(highWatermark)
+                || (!capacityWaiters.isEmpty() && buffer.size() > withPendingBatch(lowWatermark)))) {
             Runnable hook = beforePausePublishedHook;
             if (hook != null) {
                 hook.run();
@@ -164,9 +186,17 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
         }
     }
 
+    /**
+     * A pending batch leaves its messages in the buffer, so the watermark applies to the messages beyond it:
+     * otherwise, a batch larger than the receiver queue could never fill up.
+     */
+    private int withPendingBatch(int watermark) {
+        return (int) Math.min(Integer.MAX_VALUE, (long) watermark + largestPendingBatch);
+    }
+
     /** Resume paused producers once the buffer has drained to the low watermark. */
     private void maybeResumeProducers() {
-        if (buffer.size() <= lowWatermark && !capacityWaiters.isEmpty()) {
+        if (buffer.size() <= withPendingBatch(lowWatermark) && !capacityWaiters.isEmpty()) {
             CompletableFuture<Void> capacity;
             while ((capacity = capacityWaiters.poll()) != null) {
                 // Post each completion as its own task (as v4 does) instead of completing
@@ -181,32 +211,15 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
 
     /** After a receive pulled straight from the buffer: resume producers once it drained enough. */
     private void afterDirectPoll() {
-        if (producersPaused && buffer.size() <= lowWatermark) {
+        if (producersPaused && buffer.size() <= withPendingBatch(lowWatermark)) {
             executor.execute(this::maybeResumeProducers);
         }
     }
 
     /** Receive a message, completing as soon as one is available. Never blocks a thread. */
     CompletableFuture<Message<T>> receiveAsync() {
-        CompletableFuture<Message<T>> result = new CompletableFuture<>();
-        executor.execute(() -> {
-            if (closed) {
-                result.completeExceptionally(alreadyClosed());
-                return;
-            }
-            if (result.isDone()) {
-                // Cancelled before we got here: it must not consume a message that has since
-                // been appended straight to the buffer.
-                return;
-            }
-            Message<T> msg = pollBehindPendingReceives(result);
-            if (msg != null) {
-                result.complete(msg);
-                maybeResumeProducers();
-            } else if (!result.isDone()) {
-                addPendingReceive(result);
-            }
-        });
+        ReceiveFuture<Message<T>> result = new ReceiveFuture<>();
+        executor.execute(() -> register(result));
         return result;
     }
 
@@ -215,66 +228,47 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
      * The timeout is armed on the client timer; no thread is parked while waiting.
      */
     CompletableFuture<Message<T>> receiveAsync(Duration timeout) {
-        CompletableFuture<Message<T>> result = new CompletableFuture<>();
+        ReceiveFuture<Message<T>> result = new ReceiveFuture<>();
         executor.execute(() -> {
-            if (closed) {
-                result.completeExceptionally(alreadyClosed());
-                return;
-            }
-            if (result.isDone()) {
-                // Cancelled before we got here: it must not consume a message that has since
-                // been appended straight to the buffer.
-                return;
-            }
-            Message<T> msg = pollBehindPendingReceives(result);
-            if (msg != null) {
-                result.complete(msg);
-                maybeResumeProducers();
-                return;
-            }
-            if (result.isDone()) {
+            register(result);
+            if (result.isClaimed()) {
                 return;
             }
             long millis = timeout.toMillis();
             if (millis <= 0) {
-                result.complete(null);
+                expireReceive(result);
                 return;
             }
-            Timeout t = timer.newTimeout(ignored -> executor.execute(() -> {
-                if (!result.isDone()) {
-                    pendingReceives.remove(result);
-                    hasPendingReceives = !pendingReceives.isEmpty();
-                    result.complete(null);
-                }
-            }), millis, TimeUnit.MILLISECONDS);
+            Timeout t = timer.newTimeout(ignored -> executor.execute(() -> expireReceive(result)),
+                    millis, TimeUnit.MILLISECONDS);
             // Cancel the timer when the message is handed off (or on close) so it doesn't linger.
             result.whenComplete((r, e) -> t.cancel());
-            addPendingReceive(result);
         });
         return result;
     }
 
     /**
-     * Runs on {@code executor}: the next buffered message for a new receive — unless older
-     * receives are still waiting. Messages are appended to the buffer without going through the
-     * executor, so a message can sit there while an older receive is parked; that receive was
-     * registered first and must be served first, so hand the older ones what is buffered and
-     * report nothing for the newcomer while any of them remains. Completing an older receive runs
-     * its continuations inline, and one of them may cancel the newcomer: it must then not consume
-     * a message either.
+     * Runs on {@code executor}: serve a new receive from the buffer, or park it until the next message arrives.
+     * Messages are appended to the buffer without going through the executor, so a message can sit there while an
+     * older receive is parked; that receive was registered first and is served first.
      */
-    private Message<T> pollBehindPendingReceives(CompletableFuture<?> newcomer) {
-        if (!pendingReceives.isEmpty()) {
-            drainToPendingReceives();
-            if (!pendingReceives.isEmpty() || newcomer.isDone()) {
-                return null;
+    private void register(ReceiveFuture<Message<T>> result) {
+        if (closed) {
+            result.completeExceptionally(alreadyClosed());
+            return;
+        }
+        if (pendingReceives.isEmpty()) {
+            Message<T> msg = pollFor(result);
+            if (msg != null) {
+                handOff(result, msg);
+                maybeResumeProducers();
+                return;
             }
         }
-        return buffer.poll();
-    }
-
-    /** Runs on {@code executor}: park an async receive until the next message arrives. */
-    private void addPendingReceive(CompletableFuture<Message<T>> result) {
+        if (result.isClaimed()) {
+            // Cancelled before we got here.
+            return;
+        }
         pendingReceives.add(result);
         hasPendingReceives = true;
         // A producer that appended between our poll and this flag store saw the flag clear and
@@ -282,69 +276,157 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
         drainToPendingReceives();
     }
 
-    /** Runs on {@code executor}: hand buffered messages to pending async receives, in order. */
-    private void drainToPendingReceives() {
-        CompletableFuture<Message<T>> waiter;
-        while ((waiter = pollWaiter()) != null) {
-            Message<T> msg = buffer.poll();
-            if (msg == null) {
-                pendingReceives.addFirst(waiter);
-                break;
-            }
-            waiter.complete(msg);
+    /** Runs on {@code executor}: the receive's timeout has elapsed. */
+    private void expireReceive(ReceiveFuture<Message<T>> result) {
+        if (result.complete(null)) {
+            pendingReceives.remove(result);
+            hasPendingReceives = !pendingReceives.isEmpty();
         }
-        hasPendingReceives = !pendingReceives.isEmpty();
-        maybeResumeProducers();
+    }
+
+    /** Take the next message for the receive, unless the receive has been cancelled or there is no message. */
+    private Message<T> pollFor(ReceiveFuture<Message<T>> receive) {
+        synchronized (receive) {
+            if (receive.claimed) {
+                return null;
+            }
+            Message<T> msg = buffer.poll();
+            receive.claimed = msg != null;
+            return msg;
+        }
     }
 
     /**
-     * Receive up to {@code maxMessages}, blocking (asynchronously) up to {@code timeout} for
-     * the batch. Waits for the first message, then opportunistically drains whatever else is
-     * already buffered, repeating until the batch is full or the deadline passes.
+     * Take the batch's messages, unless it has been cancelled, or isn't full and still has time left. A blocking
+     * receive can take some of the messages meanwhile, so the batch may turn out smaller even then.
+     */
+    private List<Message<T>> pollFor(BatchFuture<T> receive, boolean expired) {
+        synchronized (receive) {
+            if (receive.claimed || (!expired && buffer.size() < receive.maxMessages)) {
+                return null;
+            }
+            List<Message<T>> batch = new ArrayList<>();
+            Message<T> msg;
+            while (batch.size() < receive.maxMessages && (msg = buffer.poll()) != null) {
+                batch.add(msg);
+            }
+            receive.claimed = expired || !batch.isEmpty();
+            return receive.claimed ? batch : null;
+        }
+    }
+
+    private void handOff(ReceiveFuture<Message<T>> receive, Message<T> msg) {
+        onHandoff.accept(msg);
+        receive.completeClaimed(msg);
+    }
+
+    private void handOff(BatchFuture<T> receive, List<Message<T>> batch) {
+        batch.forEach(onHandoff);
+        receive.completeClaimed(batch);
+    }
+
+    /**
+     * Runs on {@code executor}: hand buffered messages to pending async receives, in order, then to the batch
+     * receives that they fill. Completing a receive runs its continuations inline, and one of them may cancel
+     * another receive.
+     */
+    private void drainToPendingReceives() {
+        ReceiveFuture<Message<T>> receive;
+        while ((receive = pendingReceives.peek()) != null) {
+            Message<T> msg = pollFor(receive);
+            if (msg == null && !receive.isClaimed()) {
+                break;
+            }
+            pendingReceives.remove();
+            if (msg != null) {
+                handOff(receive, msg);
+            }
+        }
+        while (serveOnePendingBatch()) {
+            // Look again from the start: the continuations may have changed what is pending.
+        }
+        hasPendingReceives = !pendingReceives.isEmpty();
+        publishPendingBatchSizes();
+        maybeResumeProducers();
+    }
+
+    private boolean serveOnePendingBatch() {
+        for (Iterator<BatchFuture<T>> it = pendingBatches.iterator(); it.hasNext();) {
+            BatchFuture<T> receive = it.next();
+            List<Message<T>> batch = pollFor(receive, false);
+            if (batch != null) {
+                it.remove();
+                handOff(receive, batch);
+                return true;
+            }
+            if (receive.isClaimed()) {
+                it.remove();
+            }
+        }
+        return false;
+    }
+
+    private void publishPendingBatchSizes() {
+        int smallest = 0;
+        int largest = 0;
+        for (BatchFuture<T> receive : pendingBatches) {
+            smallest = smallest == 0 ? receive.maxMessages : Math.min(smallest, receive.maxMessages);
+            largest = Math.max(largest, receive.maxMessages);
+        }
+        smallestPendingBatch = smallest;
+        largestPendingBatch = largest;
+    }
+
+    /**
+     * Receive up to {@code maxMessages}, waiting (asynchronously) up to {@code timeout} for the batch to fill up.
+     * The messages stay in the buffer until then, so another receive can take them first, and a batch receive that
+     * is cancelled doesn't take any.
      */
     CompletableFuture<List<Message<T>>> receiveMultiAsync(int maxMessages, Duration timeout) {
-        long deadlineNanos = System.nanoTime() + timeout.toNanos();
-        CompletableFuture<List<Message<T>>> result = new CompletableFuture<>();
-        collectMulti(new ArrayList<>(), maxMessages, deadlineNanos, result);
+        if (maxMessages <= 0) {
+            return CompletableFuture.completedFuture(new ArrayList<>());
+        }
+        BatchFuture<T> result = new BatchFuture<>(maxMessages);
+        executor.execute(() -> {
+            if (closed) {
+                result.completeExceptionally(alreadyClosed());
+                return;
+            }
+            result.whenComplete((r, e) -> {
+                if (e != null) {
+                    // Cancelled: stop keeping room for the batch.
+                    executor.execute(this::drainToPendingReceives);
+                }
+            });
+            pendingBatches.add(result);
+            // Published before the drain looks at the buffer, like the flag of a single receive.
+            publishPendingBatchSizes();
+            drainToPendingReceives();
+            if (result.isClaimed()) {
+                return;
+            }
+            long millis = timeout.toMillis();
+            if (millis <= 0) {
+                expireBatch(result);
+                return;
+            }
+            Timeout t = timer.newTimeout(ignored -> executor.execute(() -> expireBatch(result)),
+                    millis, TimeUnit.MILLISECONDS);
+            result.whenComplete((r, e) -> t.cancel());
+        });
         return result;
     }
 
-    private void collectMulti(List<Message<T>> batch, int max, long deadlineNanos,
-                              CompletableFuture<List<Message<T>>> result) {
-        if (batch.size() >= max) {
-            result.complete(batch);
-            return;
-        }
-        long remainingNanos = deadlineNanos - System.nanoTime();
-        if (remainingNanos <= 0) {
-            result.complete(batch);
-            return;
-        }
-        receiveAsync(Duration.ofNanos(remainingNanos)).whenComplete((msg, ex) -> {
-            if (ex != null) {
-                result.completeExceptionally(ex);
-            } else if (msg == null) {
-                result.complete(batch);
-            } else {
-                batch.add(msg);
-                drainReady(batch, max, result).thenRun(() -> collectMulti(batch, max, deadlineNanos, result));
-            }
-        });
-    }
-
-    /** Move whatever is already buffered into {@code batch} (up to {@code max} total). */
-    private CompletableFuture<Void> drainReady(List<Message<T>> batch, int max,
-                                               CompletableFuture<List<Message<T>>> result) {
-        CompletableFuture<Void> done = new CompletableFuture<>();
-        executor.execute(() -> {
-            Message<T> m;
-            while (batch.size() < max && !result.isDone() && (m = pollBehindPendingReceives(result)) != null) {
-                batch.add(m);
-            }
+    /** Runs on {@code executor}: the batch's timeout has elapsed, so it completes with what there is. */
+    private void expireBatch(BatchFuture<T> result) {
+        drainToPendingReceives();
+        List<Message<T>> batch = pollFor(result, true);
+        if (batch != null) {
+            pendingBatches.remove(result);
+            handOff(result, batch);
+            publishPendingBatchSizes();
             maybeResumeProducers();
-            done.complete(null);
-        });
-        return done;
+        }
     }
 
     // --- Blocking views, for the synchronous receive() API. Pull straight from the buffer on the
@@ -367,6 +449,7 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
             throw alreadyClosed();
         }
         afterDirectPoll();
+        onHandoff.accept(msg);
         return msg;
     }
 
@@ -388,14 +471,24 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
             return null;
         }
         afterDirectPoll();
+        onHandoff.accept(msg);
         return msg;
     }
 
     List<Message<T>> receiveMulti(int maxMessages, Duration timeout) throws PulsarClientException {
+        CompletableFuture<List<Message<T>>> receive = receiveMultiAsync(maxMessages, timeout);
         try {
-            return receiveMultiAsync(maxMessages, timeout).get();
+            return receive.get();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            if (!receive.cancel(false)) {
+                // The batch has just been taken from the buffer: return it, or its messages would be lost.
+                try {
+                    return receive.join();
+                } catch (CompletionException ignored) {
+                    // Closed meanwhile, so there is no batch.
+                }
+            }
             throw new PulsarClientException("Receive interrupted", e);
         } catch (ExecutionException e) {
             throw unwrap(e);
@@ -408,13 +501,15 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
         // Wake blocking receivers parked on the buffer; anything offered from now on is dropped.
         buffer.terminate(null);
         executor.execute(() -> {
-            CompletableFuture<Message<T>> waiter;
+            CompletableFuture<?> waiter;
             while ((waiter = pendingReceives.poll()) != null) {
-                if (!waiter.isDone()) {
-                    waiter.completeExceptionally(alreadyClosed());
-                }
+                waiter.completeExceptionally(alreadyClosed());
+            }
+            while ((waiter = pendingBatches.poll()) != null) {
+                waiter.completeExceptionally(alreadyClosed());
             }
             hasPendingReceives = false;
+            publishPendingBatchSizes();
             // Release any paused producers so their receive loops re-arm and observe the close.
             CompletableFuture<Void> capacity;
             while ((capacity = capacityWaiters.poll()) != null) {
@@ -423,17 +518,6 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
             producersPaused = false;
             buffer.clear();
         });
-    }
-
-    private CompletableFuture<Message<T>> pollWaiter() {
-        CompletableFuture<Message<T>> waiter;
-        // Skip futures already completed by cancellation or timeout.
-        while ((waiter = pendingReceives.poll()) != null) {
-            if (!waiter.isDone()) {
-                return waiter;
-            }
-        }
-        return null;
     }
 
     private static PulsarClientException alreadyClosed() {
@@ -446,5 +530,53 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
             return pce;
         }
         return new PulsarClientException(cause != null ? cause : e);
+    }
+
+    /**
+     * The future of a receive, completed once by whoever claims it first: the queue, which claims it together with
+     * taking a message from the buffer, or its owner by cancelling it, or completing it in another way such as
+     * {@link CompletableFuture#orTimeout}.
+     */
+    private static class ReceiveFuture<R> extends CompletableFuture<R> {
+        /** Guarded by {@code this}, which is never held while the future is completed. */
+        boolean claimed;
+
+        synchronized boolean isClaimed() {
+            return claimed;
+        }
+
+        private synchronized boolean claim() {
+            boolean first = !claimed;
+            claimed = true;
+            return first;
+        }
+
+        /** Complete a future that the queue has claimed. */
+        void completeClaimed(R value) {
+            super.complete(value);
+        }
+
+        @Override
+        public boolean complete(R value) {
+            return claim() && super.complete(value);
+        }
+
+        @Override
+        public boolean completeExceptionally(Throwable ex) {
+            return claim() && super.completeExceptionally(ex);
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            return claim() ? super.cancel(mayInterruptIfRunning) : isCancelled();
+        }
+    }
+
+    private static final class BatchFuture<T> extends ReceiveFuture<List<Message<T>>> {
+        private final int maxMessages;
+
+        BatchFuture(int maxMessages) {
+            this.maxMessages = maxMessages;
+        }
     }
 }
