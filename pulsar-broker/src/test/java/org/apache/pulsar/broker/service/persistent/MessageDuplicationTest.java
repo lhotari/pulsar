@@ -91,6 +91,7 @@ import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -223,6 +224,48 @@ public class MessageDuplicationTest extends BrokerTestBase {
             capped.setHighestSequencedPersisted("producer", 1);
             assertTrue(capped.snapshotPersistedSequenceIds().isEmpty());
         }
+    }
+
+    @DataProvider(name = "cursorIsMissing")
+    public Object[][] cursorIsMissing() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /**
+     * Once turning deduplication off has succeeded, turning it on has no failed delete to complete.
+     */
+    @Test(dataProvider = "cursorIsMissing")
+    public void testFailedDeleteIsForgottenAfterDeduplicationIsDisabled(boolean cursorIsMissing) {
+        ServiceConfiguration serviceConfiguration = new ServiceConfiguration();
+        serviceConfiguration.setReplicatorPrefix(REPLICATOR_PREFIX);
+        PulsarService pulsarService = mock(PulsarService.class);
+        doReturn(serviceConfiguration).when(pulsarService).getConfiguration();
+        PersistentTopic topic = mock(PersistentTopic.class);
+        ManagedLedger ledger = mock(ManagedLedger.class);
+        List<AsyncCallbacks.DeleteCursorCallback> deletes = new ArrayList<>();
+        doAnswer(invocation -> deletes.add(invocation.getArgument(1))).when(ledger)
+                .asyncDeleteCursor(any(), any(), any());
+        List<AsyncCallbacks.OpenCursorCallback> opens = new ArrayList<>();
+        doAnswer(invocation -> opens.add(invocation.getArgument(1))).when(ledger)
+                .asyncOpenCursor(any(), any(AsyncCallbacks.OpenCursorCallback.class), any());
+        MessageDeduplication deduplication = new MessageDeduplication(pulsarService, topic, ledger);
+        deduplication.checkStatus();
+        deletes.get(0).deleteCursorFailed(new ManagedLedgerException("failed to delete the cursor"), null);
+        assertEquals(deduplication.getStatus(), MessageDeduplication.Status.Failed);
+
+        deduplication.checkStatus();
+        if (cursorIsMissing) {
+            deletes.get(1).deleteCursorFailed(
+                    new ManagedLedgerException.CursorNotFoundException("the cursor is missing"), null);
+        } else {
+            deletes.get(1).deleteCursorComplete(null);
+        }
+        assertEquals(deduplication.getStatus(), MessageDeduplication.Status.Disabled);
+
+        doReturn(true).when(topic).isDeduplicationEnabled();
+        deduplication.checkStatus();
+        assertEquals(deletes.size(), 2);
+        assertEquals(opens.size(), 1);
     }
 
     /**
