@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Optional;
@@ -31,7 +32,9 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
+import org.apache.pulsar.common.api.proto.CommandError;
 import org.apache.pulsar.common.api.proto.CommandSuccess;
+import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.naming.TopicName;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
@@ -116,6 +119,43 @@ public class ProducerCloseTest extends SharedPulsarBaseTest {
         producer.getClientCnx().handleSuccess(commandSuccess);
         Thread.sleep(3000);
         Assert.assertEquals(completableFuture.isDone(), true);
+    }
+
+    /**
+     * The close request fails, as on a request timeout, while the connection stays up. The send timeout is off, so
+     * nothing else would complete the pending send.
+     */
+    @Test(timeOut = 30_000)
+    public void testFailedCloseRequestFailsPendingSends() throws Exception {
+        @Cleanup
+        PulsarClient client = newPulsarClient();
+        PulsarClientImpl clientImpl = (PulsarClientImpl) client;
+        @Cleanup
+        ProducerImpl<byte[]> producer = (ProducerImpl<byte[]>) client.newProducer()
+                .topic(newTopicName())
+                .sendTimeout(0, TimeUnit.SECONDS)
+                .enableBatching(false)
+                .create();
+        ClientCnx cnx = producer.getClientCnx();
+        // The broker's answers stay unread.
+        cnx.channel().config().setAutoRead(false);
+        CompletableFuture<MessageId> send =
+                producer.newMessage().value("test-msg".getBytes(StandardCharsets.UTF_8)).sendAsync();
+        CompletableFuture<Void> close = producer.closeAsync();
+        CommandError error = new CommandError()
+                .setRequestId(clientImpl.newRequestId() - 1)
+                .setError(ServerError.UnknownError)
+                .setMessage("close failed");
+        cnx.channel().eventLoop().submit(() -> cnx.handleError(error)).get(10, TimeUnit.SECONDS);
+
+        // The caller still learns that the close request has failed.
+        assertThat(close).failsWithin(Duration.ofSeconds(10));
+        assertThat(cnx.channel().isActive()).isTrue();
+        assertThat(send).failsWithin(Duration.ofSeconds(5)).withThrowableThat()
+                .havingCause().isInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        assertThat(producer.getState()).isEqualTo(HandlerState.State.Closed);
+        assertThat(clientImpl.producersCount()).isZero();
+        assertThat(clientImpl.getMemoryLimitController().currentUsage()).isZero();
     }
 
     @Test(timeOut = 10_000)

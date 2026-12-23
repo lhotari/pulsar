@@ -1495,6 +1495,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 closeInterceptors();
                 closeFuture.complete(null);
             } else {
+                // The producer is removed from the connection and closing it isn't tried again, so nothing else would
+                // complete its pending messages.
+                closeAndClearPendingMessages();
                 closeInterceptors();
                 closeFuture.completeExceptionally(exception);
             }
