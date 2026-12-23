@@ -122,7 +122,7 @@ public class ProducerCloseTest extends SharedPulsarBaseTest {
     }
 
     /**
-     * The close request fails, as on a request timeout, while the connection stays up. The send timeout is off, so
+     * The close request fails with an error of the broker while the connection stays up. The send timeout is off, so
      * nothing else would complete the pending send.
      */
     @Test(timeOut = 30_000)
@@ -148,8 +148,9 @@ public class ProducerCloseTest extends SharedPulsarBaseTest {
                 .setMessage("close failed");
         cnx.channel().eventLoop().submit(() -> cnx.handleError(error)).get(10, TimeUnit.SECONDS);
 
-        // The caller still learns that the close request has failed.
-        assertThat(close).failsWithin(Duration.ofSeconds(10));
+        // The caller still gets the error of the close request.
+        assertThat(close).failsWithin(Duration.ofSeconds(10)).withThrowableThat()
+                .havingCause().isInstanceOf(PulsarClientException.class).withMessageContaining("close failed");
         assertThat(cnx.channel().isActive()).isTrue();
         assertThat(send).failsWithin(Duration.ofSeconds(5)).withThrowableThat()
                 .havingCause().isInstanceOf(PulsarClientException.AlreadyClosedException.class);
