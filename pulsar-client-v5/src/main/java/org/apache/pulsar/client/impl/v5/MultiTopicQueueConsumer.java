@@ -42,6 +42,7 @@ import org.apache.pulsar.client.api.v5.async.AsyncQueueConsumer;
 import org.apache.pulsar.client.api.v5.config.DeadLetterPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
+import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 
@@ -194,7 +195,8 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
         };
         return dagWatch.start()
                 .thenCompose(layout -> ScalableQueueConsumer.createAsyncImpl(
-                        client, v5Schema, perTopicConf(topicName), dagWatch, layout, sink, dlqPolicy))
+                        client, v5Schema, perTopicConf(topicName), dagWatch, layout, sink, dlqPolicy,
+                        qc -> state.latestConsumer = qc))
                 .thenAccept(qc -> {
                     // closeTopic cancels the state when the topic leaves the matching set
                     // while this attempt is in flight: close what it opened.
@@ -337,7 +339,24 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
 
     @Override
     public void acknowledge(MessageId messageId, Transaction txn) {
-        routeAck(messageId, ptc -> ptc.acknowledge(messageId, txn));
+        TransactionV5 v5Txn = TransactionV5.of(txn);
+        if (v5Txn == null) {
+            acknowledge(messageId);
+            return;
+        }
+        MessageIdV5 id = checkMessageId(messageId);
+        v5Txn.acknowledge(v4Txn -> acknowledgeInTransaction(id, v4Txn));
+    }
+
+    /** Unlike a plain ack, one in a transaction isn't dropped if the topic has left: the commit has to fail. */
+    private CompletableFuture<Void> acknowledgeInTransaction(MessageIdV5 id, TransactionImpl v4Txn) {
+        PerTopicState<T> state = perTopic.get(id.parentTopic());
+        ScalableQueueConsumer<T> consumer = state != null ? state.latestConsumer : null;
+        if (consumer == null) {
+            return CompletableFuture.failedFuture(new PulsarClientException("Can't acknowledge message " + id
+                    + " in a transaction: the consumer is closed or not attached to topic " + id.parentTopic()));
+        }
+        return consumer.acknowledgeInTransaction(id, v4Txn);
     }
 
     @Override
@@ -345,8 +364,7 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
         routeAck(messageId, ptc -> ptc.negativeAcknowledge(messageId));
     }
 
-    /** Look up the per-topic consumer via the parent topic tag and delegate. */
-    private void routeAck(MessageId messageId, java.util.function.Consumer<QueueConsumer<T>> action) {
+    private static MessageIdV5 checkMessageId(MessageId messageId) {
         if (!(messageId instanceof MessageIdV5 id)) {
             throw new IllegalArgumentException("Expected MessageIdV5, got: " + messageId.getClass());
         }
@@ -355,8 +373,14 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
             throw new IllegalStateException("MessageIdV5 missing parent topic — was the message"
                     + " delivered through a multi-topic consumer?");
         }
+        return id;
+    }
+
+    /** Look up the per-topic consumer via the parent topic tag and delegate. */
+    private void routeAck(MessageId messageId, java.util.function.Consumer<QueueConsumer<T>> action) {
+        String parent = checkMessageId(messageId).parentTopic();
         PerTopicState<T> state = perTopic.get(parent);
-        ScalableQueueConsumer<T> consumer = state != null ? state.attachedConsumer() : null;
+        ScalableQueueConsumer<T> consumer = state != null ? state.latestConsumer : null;
         if (consumer == null) {
             // Topic was removed between deliver and ack. Fine — broker has dropped the
             // session for that topic. Drop the ack silently.
@@ -457,6 +481,11 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
          */
         private final CompletableFuture<ScalableQueueConsumer<T>> consumer = new CompletableFuture<>();
         private volatile Timeout retry;
+        /**
+         * The consumer of the latest attempt, for the acks: set before it can deliver a message, which it does while
+         * other segments are still being subscribed. If the attempt fails, that consumer is closed.
+         */
+        private volatile ScalableQueueConsumer<T> latestConsumer;
 
         /** The per-topic consumer, or null while the topic isn't attached. */
         ScalableQueueConsumer<T> attachedConsumer() {

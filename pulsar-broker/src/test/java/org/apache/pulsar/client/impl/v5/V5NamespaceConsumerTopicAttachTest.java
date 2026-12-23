@@ -40,10 +40,13 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.Producer;
+import org.apache.pulsar.client.api.v5.PulsarClient;
 import org.apache.pulsar.client.api.v5.QueueConsumer;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
+import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.V5ClientBaseTest;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.ConnectionPool;
@@ -84,6 +87,7 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
         private final List<ScalableTopicsWatcher> watchers;
         private final Set<String> failingTopics = ConcurrentHashMap.newKeySet();
         private final Set<String> heldTopics = ConcurrentHashMap.newKeySet();
+        private final Set<String> topicsWithHeldSegment = ConcurrentHashMap.newKeySet();
         private final CompletableFuture<Void> attachAllowed = new CompletableFuture<>();
         private final Map<String, AtomicInteger> attachRequests = new ConcurrentHashMap<>();
         private final Map<String, AtomicInteger> settledAttaches = new ConcurrentHashMap<>();
@@ -122,6 +126,11 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
 
         void hold(String topic) {
             heldTopics.add(topic);
+        }
+
+        /** Hold back only the subscription to segment 1 of the topic. */
+        void holdSegment1(String topic) {
+            topicsWithHeldSegment.add(topic);
         }
 
         void allowAttach() {
@@ -186,8 +195,10 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
                 attach = CompletableFuture.failedFuture(
                         new PulsarClientException.ConnectException("Injected segment subscribe failure"));
             } else {
+                boolean held = heldTopics.contains(topic)
+                        || topicsWithHeldSegment.contains(topic) && conf.getSingleTopic().endsWith("-1");
                 CompletableFuture<Void> allowed =
-                        heldTopics.contains(topic) ? attachAllowed : CompletableFuture.completedFuture(null);
+                        held ? attachAllowed : CompletableFuture.completedFuture(null);
                 attach = allowed.thenCompose(__ -> super.subscribeSegmentAsync(conf, schema))
                         .thenApply(consumer -> {
                             segmentConsumers.computeIfAbsent(topic, __ -> new CopyOnWriteArrayList<>())
@@ -385,7 +396,98 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
         });
     }
 
+    /** The messages of a segment are delivered while another segment of the topic is still being subscribed. */
+    @Test
+    public void testQueueConsumerAcknowledgesInATransactionWhileTheTopicIsBeingAttached() throws Exception {
+        newScalableTopic(1);
+        String topic = newScalableTopicName();
+        PulsarClientV5 client = newFaultyClient();
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        faulty.holdSegment1(topic);
+        @Cleanup
+        QueueConsumer<String> consumer = client.newQueueConsumer(Schema.string())
+                .namespace(getNamespace())
+                .subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+        admin.scalableTopics().createScalableTopic(topic, 2);
+        Awaitility.await().until(() -> faulty.attachRequests(topic) == 2);
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create();
+        Set<String> sent = new HashSet<>();
+        for (int i = 0; i < 20; i++) {
+            producer.newMessage().key("key-" + i).value("value-" + i).send();
+            sent.add("value-" + i);
+        }
+
+        PulsarClient txnClient = newTxnClient();
+        Transaction txn = txnClient.newTransaction();
+        Set<String> acknowledged = new HashSet<>();
+        for (Message<String> msg = consumer.receive(Duration.ofSeconds(10)); msg != null;
+                msg = consumer.receive(Duration.ofSeconds(1))) {
+            consumer.acknowledge(msg.id(), txn);
+            acknowledged.add(msg.value());
+        }
+        assertThat(((MultiTopicQueueConsumer<String>) consumer).attachedTopicsForTesting()).doesNotContain(topic);
+        assertThat(acknowledged).as("messages of segment 0").isNotEmpty().isNotEqualTo(sent);
+        txn.commit();
+        faulty.allowAttach();
+        consumer.close();
+
+        @Cleanup
+        QueueConsumer<String> next = v5Client.newQueueConsumer(Schema.string()).topic(topic)
+                .subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+        Set<String> remaining = new HashSet<>(sent);
+        remaining.removeAll(acknowledged);
+        Set<String> received = new HashSet<>();
+        for (Message<String> msg = next.receive(Duration.ofSeconds(10)); msg != null;
+                msg = next.receive(Duration.ofSeconds(1))) {
+            received.add(msg.value());
+        }
+        assertThat(received).isEqualTo(remaining);
+    }
+
+    @Test
+    public void testCommitFailsForAMessageOfATopicThatLeftTheFilter() throws Exception {
+        Map<String, String> filter = Map.of("team", "a");
+        String topic = newScalableTopic(filter);
+        PulsarClientV5 client = newFaultyClient();
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        @Cleanup
+        QueueConsumer<String> consumer = client.newQueueConsumer(Schema.string())
+                .namespace(getNamespace(), filter)
+                .subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+        send(topic, "value");
+        Message<String> msg = consumer.receive(Duration.ofSeconds(10));
+        assertThat(msg).isNotNull();
+        setProperties(topic, Map.of("team", "b"));
+        awaitRemovedFromMatchingSet(faulty, topic);
+        Awaitility.await().until(() -> faulty.attachedTopics().isEmpty());
+
+        Transaction txn = newTxnClient().newTransaction();
+        consumer.acknowledge(msg.id(), txn);
+        assertThatThrownBy(txn::commit).isInstanceOf(
+                org.apache.pulsar.client.api.v5.PulsarClientException.TransactionConflictException.class);
+
+        setProperties(topic, filter);
+        Message<String> redelivered = consumer.receive(Duration.ofSeconds(20));
+        assertThat(redelivered).as("the message, once the topic is back").isNotNull();
+        assertThat(redelivered.value()).isEqualTo("value");
+    }
+
     // --- Helpers ---
+
+    /** The faulty client has no coordinator client, but its consumers can use a transaction of another client. */
+    private PulsarClient newTxnClient() throws Exception {
+        return track(PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .transactionPolicy(TransactionPolicy.builder().timeout(Duration.ofMinutes(1)).build())
+                .build());
+    }
 
     private PulsarClientV5 newFaultyClient() throws Exception {
         return track(new PulsarClientV5(FaultyClient.create(getBrokerServiceUrl()), "faulty-client", null));

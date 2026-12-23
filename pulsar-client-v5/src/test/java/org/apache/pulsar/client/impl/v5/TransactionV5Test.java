@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientException.CoordinatorNotFoundException;
 import org.apache.pulsar.client.api.v5.PulsarClientException.TransactionConflictException;
 import org.apache.pulsar.client.api.v5.Transaction.State;
+import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -142,6 +143,77 @@ public class TransactionV5Test {
         assertConflict(test.txn.async().commit());
         test.txn.sendSettled(true);
         verify(test.coordinator, never()).commitAsync(any());
+    }
+
+    /** The segment's consumer hasn't registered the ack with the v4 transaction yet when another thread commits. */
+    @Test
+    public void aCommitWaitsForAnAckThatIsBeingIssued() {
+        var test = new TestTransaction();
+        List<CompletableFuture<Void>> commit = new ArrayList<>();
+        CompletableFuture<Void> ack = new CompletableFuture<>();
+        test.txn.acknowledge(v4Txn -> {
+            commit.add(test.txn.async().commit());
+            verify(test.coordinator, never()).commitAsync(any());
+            v4Txn.registerAckOp(ack);
+            return ack;
+        });
+        verify(test.coordinator, never()).commitAsync(any());
+        assertThat(commit.get(0)).isNotDone();
+        ack.complete(null);
+        assertThat(commit.get(0)).succeedsWithin(TIMEOUT);
+        verify(test.coordinator).commitAsync(any());
+    }
+
+    @Test
+    public void anAckWhileACommitWaitsMakesItFail() {
+        var test = new TestTransaction();
+        test.txn.registerSend();
+        var commit = test.txn.async().commit();
+        test.txn.acknowledge(TransactionV5Test::unexpectedAck);
+        assertThat(commit).isNotDone();
+        test.txn.sendSettled(false);
+        assertConflict(commit);
+        assertThat(test.txn.state()).isEqualTo(State.ABORTED);
+        verify(test.coordinator, never()).commitAsync(any());
+    }
+
+    /** The coordinator may have committed the transaction, although it didn't answer. */
+    @Test
+    public void anAckAfterTheCommitHasDecidedChangesNothing() {
+        var test = new TestTransaction();
+        test.commitResult = new CompletableFuture<>();
+        var commit = test.txn.async().commit();
+        verify(test.coordinator).commitAsync(any());
+        test.txn.acknowledge(TransactionV5Test::unexpectedAck);
+        test.commitResult.completeExceptionally(new CoordinatorNotFoundException("not found"));
+        assertThat(commit).failsWithin(TIMEOUT);
+
+        test.txn.acknowledge(TransactionV5Test::unexpectedAck);
+        test.commitResult = CompletableFuture.completedFuture(null);
+        assertThat(test.txn.async().commit()).succeedsWithin(TIMEOUT);
+        assertThat(test.txn.state()).isEqualTo(State.COMMITTED);
+        verify(test.coordinator, never()).abortAsync(any());
+    }
+
+    @Test
+    public void anAckAfterAnAbortOrTheTimeoutIsNotIssued() {
+        var aborted = new TestTransaction();
+        assertThat(aborted.txn.async().abort()).succeedsWithin(TIMEOUT);
+        var timedOut = new TestTransaction();
+        timedOut.timeOut();
+        for (var test : List.of(aborted, timedOut)) {
+            var issued = new AtomicInteger();
+            test.txn.acknowledge(v4Txn -> {
+                issued.incrementAndGet();
+                return CompletableFuture.completedFuture(null);
+            });
+            assertThat(issued).hasValue(0);
+            assertConflict(test.txn.async().commit());
+        }
+    }
+
+    private static CompletableFuture<Void> unexpectedAck(TransactionImpl v4Txn) {
+        throw new AssertionError("The ack must not be issued");
     }
 
     @DataProvider

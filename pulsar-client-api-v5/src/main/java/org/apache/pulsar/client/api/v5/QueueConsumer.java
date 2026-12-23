@@ -88,6 +88,11 @@ public interface QueueConsumer<T> extends AutoCloseable {
      * Acknowledge within a transaction. The acknowledgment becomes effective when the
      * transaction is committed.
      *
+     * <p>If the acknowledgment can't be made, for example because this consumer is closed, no longer consumes from
+     * the message's topic or isn't connected to the message's segment, this method doesn't report it. The transaction
+     * can't be committed then: the commit fails and the transaction is aborted. This is always the case for a message
+     * from a topic that isn't a scalable topic.
+     *
      * @param messageId the ID of the message to acknowledge
      * @param txn       the transaction to associate the acknowledgment with
      */

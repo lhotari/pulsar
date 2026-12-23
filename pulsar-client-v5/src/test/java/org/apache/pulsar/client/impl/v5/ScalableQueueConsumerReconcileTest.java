@@ -224,9 +224,8 @@ public class ScalableQueueConsumerReconcileTest {
      */
     @Test
     public void closesSegmentConsumerCreatedAfterCloseAsyncTookItsSnapshot() throws Exception {
-        // Segment 1's subscribe is held inside the mapping function of
-        // segmentConsumers.computeIfAbsent: reconcile() has passed its closed check, but the new
-        // segment is not in the map yet — the window between the check and the put.
+        // Segment 1's subscribe is held: reconcile() has passed its closed check, and the new segment's consumer
+        // doesn't exist yet.
         CountDownLatch splitSubscribeStarted = new CountDownLatch(1);
         CountDownLatch releaseSplitSubscribe = new CountDownLatch(1);
         CountDownLatch initialSegmentClosed = new CountDownLatch(1);
@@ -256,7 +255,7 @@ public class ScalableQueueConsumerReconcileTest {
             assertTrue(splitSubscribeStarted.await(30, TimeUnit.SECONDS),
                     "the split's subscribe must start");
             // closeAsync() runs completely — snapshot, closes, map clear — while the reconcile
-            // thread sits between its closed check and the put into segmentConsumers.
+            // thread sits between its closed check and the end of the subscribe.
             Future<CompletableFuture<Void>> closing = closer.submit(consumer::closeAsync);
             // The snapshot closes segment 0, the only map entry at that point. If closeAsync()
             // instead waits for the in-flight reconcile before snapshotting (an alternative
