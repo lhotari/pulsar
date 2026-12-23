@@ -19,6 +19,14 @@
 package org.apache.pulsar.tests.performance.launcher;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
 import org.testng.annotations.Test;
 
 public class BrokerMetricsTest {
@@ -53,5 +61,46 @@ public class BrokerMetricsTest {
         assertThat(metrics.row("segment://public/default/iot-0/0000-7fff-1", "app-0"))
                 .isEqualTo("segment://public/default/iot-0/0000-7fff-1,app-0,,,,");
         assertThat(metrics.backlog(SEGMENT, "app-0")).isNull();
+    }
+
+    @Test(timeOut = 30_000)
+    public void failsWithoutAnyStatsWhenTheResponseIsNotCompleteInTime() throws Exception {
+        String sample = "pulsar_in_messages_total{" + TOPIC_LABELS + "} 1200\n";
+        byte[] body = sample.getBytes(StandardCharsets.UTF_8);
+        CountDownLatch done = new CountDownLatch(1);
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        // The headers and a whole line, and then nothing more of the body
+        server.createContext("/stalled/metrics/", exchange -> {
+            exchange.sendResponseHeaders(200, 2L * body.length);
+            exchange.getResponseBody().write(body);
+            exchange.getResponseBody().flush();
+            try {
+                done.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.close();
+        });
+        server.createContext("/complete/metrics/", exchange -> {
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        String url = "http://" + server.getAddress().getAddress().getHostAddress() + ":"
+                + server.getAddress().getPort();
+        server.start();
+        try {
+            BrokerMetrics metrics = new BrokerMetrics();
+            metrics.read(BrokerMetrics.httpClient(), url + "/complete");
+            assertThat(metrics.messagesIn(SEGMENT)).isEqualTo(1200);
+
+            BrokerMetrics stalled = new BrokerMetrics();
+            assertThatThrownBy(() -> stalled.read(BrokerMetrics.httpClient(), url + "/stalled",
+                    Duration.ofMillis(500))).isInstanceOf(IOException.class).hasMessageContaining("within 500 ms");
+            assertThat(stalled.messagesIn(SEGMENT)).isNull();
+        } finally {
+            done.countDown();
+            server.stop(0);
+        }
     }
 }

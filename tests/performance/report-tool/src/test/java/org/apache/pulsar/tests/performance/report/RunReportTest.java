@@ -101,8 +101,9 @@ public class RunReportTest {
                 .contains("## Catch-up")
                 // the threshold that the application wrote
                 .contains("within 500 ms of its publishing")
-                .contains("| `app-1` | 20.0 s | 570,000 | 10.0 s | 150,000 msg/s | 100.0 s |")
-                .contains("| `app-2` | 40.0 s | 1,170,000 | 80.4 s, after the gateways finished | 49,751 msg/s"
+                .contains("| `app-1` | 20.0 s | 570,000 (1.0 s before) | 10.0 s | 150,000 msg/s | 100.0 s |")
+                .contains("| `app-2` | 40.0 s | 1,170,000 (1.0 s before) | 80.4 s, after the gateways finished |"
+                        + " 49,751 msg/s"
                         + " | 100.0 s |")
                 .contains("| `app-3` | 0.5 s | – | not caught up | 30,769 msg/s until its last message | 149.5 s |")
                 .contains("| `app-4` | 60.0 s | – | not caught up | – | – |")
@@ -472,8 +473,8 @@ public class RunReportTest {
         // Seconds 1–2 and 2–3 are the measurement without its first and last second. sub-1 dispatches nothing in
         // the first and catches up in the second, so the total's minimum drops to 100,000.
         assertThat(report).contains("| Dispatched msg/s, all subscriptions | 250,000 | 100,000 |");
-        assertThat(report).contains("| `sub-1` | 100,000 | 2 s | 50,000 |");
-        assertThat(report).contains("| `sub-0` | 0 | 0 s | 0 |");
+        assertThat(report).contains("| `sub-1` | 100,000 | 2 s | 50,000 (0.0 s after) |");
+        assertThat(report).contains("| `sub-0` | 0 | 0 s | 0 (0.0 s after) |");
         // Only sub-1 had entries in replay, sampled at most 4,000
         assertThat(report).containsPattern("\\| `sub-1` \\| [0-9,]+ \\| 0 \\| 4,000 \\|\n");
         assertThat(report).contains("](replay.svg)");
@@ -885,8 +886,8 @@ public class RunReportTest {
 
         RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
 
-        assertThat(samples.total(samples.backlog())).containsExactly(10.0, 21.0, Double.NaN);
-        assertThat(samples.total(samples.dispatched())).containsOnly(Double.NaN);
+        assertThat(samples.totalBacklog()).containsExactly(10.0, 21.0, Double.NaN);
+        assertThat(samples.totalDispatched()).containsOnly(Double.NaN);
     }
 
     @Test
@@ -1021,5 +1022,49 @@ public class RunReportTest {
                         + " not recorded |")
                 .contains("| `t` | not recorded | | |")
                 .contains("Whether the layout changed is unknown");
+        // a run of a version that didn't record the entry buckets
+        Files.writeString(run.resolve(RunReport.SCALABLE_TOPICS_FILE), "{\"topics\": [{\"topic\": \"t\","
+                + " \"before\": {\"epoch\": 0, \"segments\": [{\"segmentId\": 0, \"state\": \"ACTIVE\"}]},"
+                + " \"after\": {\"epoch\": 0, \"segments\": []}}]}");
+        report.setLength(0);
+        RunReport.appendScalableTopics(report, run, mapper);
+        assertThat(report.toString()).contains("| 0 | 1 active (0); entry buckets per segment: unknown | 0 | ;"
+                + " entry buckets per segment: unknown |");
+    }
+
+    @Test
+    public void leavesTheRatesUnknownWhileATopicIsMissing() throws IOException {
+        // t-1 is missing in the second and third rounds, between which t-0's messages aren't those of both
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000,t-0,a,1,0,0,0\n1000,t-1,a,1,0,0,0\n2000,t-0,a,1,100,100,0\n3000,t-0,a,1,200,200,0\n"
+                + "4000,t-0,a,1,300,300,0\n4000,t-1,a,1,300,300,0\n"
+                + "5000,t-0,a,1,400,400,0\n5000,t-1,a,1,400,400,0\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        double[] rates = {Double.NaN, Double.NaN, Double.NaN, Double.NaN, 200};
+        assertThat(samples.published()).containsExactly(rates);
+        assertThat(samples.dispatched().get("a")).containsExactly(rates);
+        assertThat(samples.totalDispatched()).containsExactly(rates);
+        assertThat(samples.totalBacklog()).containsExactly(2.0, Double.NaN, Double.NaN, 2.0, 2.0);
+    }
+
+    @Test
+    public void totalsTheSubscriptionsThatExistWhenReadersRestart() throws IOException {
+        // The reader r-1 is replaced by r-2 after the second round, and the topic isn't sampled in the fifth
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000,t,a,1,0,0,0\n1000,t,r-1,2,0,0,0\n2000,t,a,1,10,10,0\n2000,t,r-1,2,10,20,0\n"
+                + "3000,t,a,1,20,20,0\n3000,t,r-2,3,20,5,0\n4000,t,a,1,30,30,0\n4000,t,r-2,3,30,25,0\n"
+                + "5000,u,a,1,0,0,0\n6000,t,a,1,50,50,0\n6000,t,r-2,3,50,45,0\n6000,u,a,1,0,0,0\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        assertThat(samples.totalBacklog()).containsExactly(3.0, 3.0, 4.0, 4.0, Double.NaN, 5.0);
+        // unknown in the round of the change, since r-1 received messages after its last sample
+        assertThat(samples.totalDispatched()).containsExactly(Double.NaN, 30.0, Double.NaN, 30.0, Double.NaN,
+                Double.NaN);
+        assertThat(samples.removed("r-1", 1)).isFalse();
+        assertThat(samples.removed("r-1", 2)).isTrue();
+        assertThat(samples.removed("a", 5)).isFalse();
     }
 }

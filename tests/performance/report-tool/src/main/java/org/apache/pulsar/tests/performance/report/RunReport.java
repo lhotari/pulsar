@@ -34,7 +34,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -363,25 +362,44 @@ public final class RunReport {
      *
      * @param replay the entries in each subscription's replay queue, a batch counting once, empty for files sampled
      *               before they were
+     * @param firstRounds the first round that has each subscription, 0 when it isn't there
+     * @param lastRounds the last round before each subscription was removed, the last one when it isn't there
      */
     record Samples(long[] epochMillis, double[] published, Map<String, double[]> dispatched,
-                   Map<String, double[]> backlog, Map<String, double[]> replay, Map<String, Integer> firstRounds) {
+                   Map<String, double[]> backlog, Map<String, double[]> replay, Map<String, Integer> firstRounds,
+                   Map<String, Integer> lastRounds) {
         Samples(long[] epochMillis, double[] published, Map<String, double[]> dispatched,
                 Map<String, double[]> backlog) {
-            this(epochMillis, published, dispatched, backlog, Map.of(), Map.of());
+            this(epochMillis, published, dispatched, backlog, Map.of(), Map.of(), Map.of());
+        }
+
+        /** The backlog of all subscriptions, unknown, NaN, in a round that doesn't know that of one of them. */
+        double[] totalBacklog() {
+            return total(backlog, 0);
         }
 
         /**
-         * The sum of all subscriptions' values, unknown, NaN, in a round where one of them is unknown. A subscription
-         * counts from the first round that has it, since it doesn't exist before.
+         * The rate of all subscriptions, unknown, NaN, in a round that doesn't know that of one of them, as in the
+         * round where a subscription appears, and in the one after its last, since it received messages until then.
          */
-        double[] total(Map<String, double[]> bySubscription) {
+        double[] totalDispatched() {
+            return total(dispatched, 1);
+        }
+
+        /** Whether the subscription was removed before the round, such as that of a reader that closed. */
+        boolean removed(String subscription, int round) {
+            return round > lastRounds.getOrDefault(subscription, epochMillis.length - 1);
+        }
+
+        // A subscription counts while it exists: from its first round to the given number of rounds after its last
+        private double[] total(Map<String, double[]> bySubscription, int roundsAfterLast) {
             double[] total = nanArray(epochMillis.length);
             for (int round = 0; round < total.length; round++) {
                 double sum = 0;
                 boolean any = false;
                 for (Map.Entry<String, double[]> values : bySubscription.entrySet()) {
-                    if (round >= firstRounds.getOrDefault(values.getKey(), 0)) {
+                    if (round >= firstRounds.getOrDefault(values.getKey(), 0)
+                            && !removed(values.getKey(), round - roundsAfterLast)) {
                         sum += values.getValue()[round];
                         any = true;
                     }
@@ -956,6 +974,12 @@ public final class RunReport {
         }
     }
 
+    /** A sampled backlog with the time between the moment that it is reported for and its sample. */
+    private static String sampled(double backlog, double secondsAfter) {
+        return String.format(Locale.ROOT, "%,.0f (%.1f s %s)", backlog, Math.abs(secondsAfter),
+                secondsAfter < 0 ? "before" : "after");
+    }
+
     /**
      * The applications that joined after the measurement started ({@code applications.joinSeconds}): when each
      * joined, its subscription's backlog then, from the sampled topic stats, how long it took to catch up, and its
@@ -998,7 +1022,7 @@ public final class RunReport {
             if (backlogs != null) {
                 for (int round = samples.epochMillis().length - 1; round >= 0; round--) {
                     if (samples.epochMillis()[round] <= joined && !Double.isNaN(backlogs[round])) {
-                        backlog = String.format(Locale.ROOT, "%,.0f", backlogs[round]);
+                        backlog = sampled(backlogs[round], (samples.epochMillis()[round] - joined) / 1000.0);
                         break;
                     }
                 }
@@ -1413,23 +1437,32 @@ public final class RunReport {
         }
         Map<String, List<String>> segments = new TreeMap<>();
         TreeSet<Integer> buckets = new TreeSet<>();
+        // An earlier version didn't record them
+        boolean unknownBuckets = layout.path("segments").isEmpty();
         for (JsonNode segment : layout.path("segments")) {
-            buckets.add(segment.path("entryBuckets").asInt());
+            if (segment.path("entryBuckets").isNumber()) {
+                buckets.add(segment.path("entryBuckets").asInt());
+            } else {
+                unknownBuckets = true;
+            }
             segments.computeIfAbsent(segment.path("state").asText().toLowerCase(Locale.ROOT),
                     state -> new ArrayList<>()).add(segment.path("segmentId").asText());
         }
         return layout.path("epoch").asLong() + " | " + segments.entrySet().stream()
                 .map(state -> state.getValue().size() + " " + state.getKey() + " ("
                         + String.join(", ", state.getValue()) + ")").collect(Collectors.joining(", "))
-                + "; entry buckets per segment: " + (buckets.first().equals(buckets.last()) ? buckets.first()
-                : buckets.first() + " to " + buckets.last());
+                + "; entry buckets per segment: " + (unknownBuckets ? "unknown"
+                : buckets.first().equals(buckets.last()) ? buckets.first() : buckets.first() + " to " + buckets.last());
     }
 
     // Where the topic stats come from, and what sampling the brokers' metrics took
     private static String sampling(Path runDirectory) throws IOException {
         Path file = runDirectory.resolve(TOPIC_STATS_SAMPLING_FILE);
         if (!Files.isRegularFile(file)) {
-            return "the broker's topic stats once per second, or every topics / 100 seconds with more than 100 topics";
+            // An earlier version didn't write the file, and sampled scalable topics only from the metrics
+            return Files.isRegularFile(runDirectory.resolve(SCALABLE_TOPICS_FILE)) ? "the brokers' Prometheus metrics"
+                    : "the broker's topic stats once per second, or every topics / 100 seconds with"
+                    + " more than 100 topics";
         }
         JsonNode sampling = new ObjectMapper().readTree(file.toFile());
         return String.format(Locale.ROOT, "the brokers' Prometheus metrics %d s after the previous sample (%d samples"
@@ -1452,12 +1485,6 @@ public final class RunReport {
             seconds[round] = (samples.epochMillis()[round] - measurementStart) / 1000.0;
         }
         double finished = (measurementEnd - measurementStart) / 1000.0;
-        double[] totalDispatched = new double[rounds];
-        for (double[] rates : samples.dispatched().values()) {
-            for (int round = 0; round < rounds; round++) {
-                totalDispatched[round] += rates[round];
-            }
-        }
         report.append("\n## Backlog and rates\n\nSampled from ").append(sampling(runDirectory))
                 .append("; the rates are the deltas of its message counters"
                 + " per second between samples, and a sampled maximum is not the exact peak between samples."
@@ -1472,9 +1499,9 @@ public final class RunReport {
                 .append("\n\n")
                 .append("| Measure | Median | Minimum |\n|---|---:|---:|\n")
                 .append(rateRow("Published msg/s", samples.published(), seconds, finished))
-                .append(rateRow("Dispatched msg/s, all subscriptions", totalDispatched, seconds, finished))
+                .append(rateRow("Dispatched msg/s, all subscriptions", samples.totalDispatched(), seconds, finished))
                 .append("\n| Subscription | Sampled maximum backlog during the measurement | At |"
-                        + " Backlog when the gateways finished |\n|---|---:|---:|---:|\n");
+                        + " Backlog when the gateways finished (time of its sample) |\n|---|---:|---:|---:|\n");
         for (Map.Entry<String, double[]> entry : samples.backlog().entrySet()) {
             double[] backlog = entry.getValue();
             int atFinish = rounds - 1;
@@ -1497,8 +1524,9 @@ public final class RunReport {
                 continue;
             }
             report.append(String.format(Locale.ROOT, "| `%s` | %,.0f | %.0f s | %s |%n", entry.getKey(),
-                    backlog[peak], seconds[peak], Double.isNaN(backlog[atFinish]) ? "unknown"
-                            : String.format(Locale.ROOT, "%,.0f", backlog[atFinish])));
+                    backlog[peak], seconds[peak], samples.removed(entry.getKey(), atFinish) ? "–"
+                            : Double.isNaN(backlog[atFinish]) ? "unknown"
+                            : sampled(backlog[atFinish], seconds[atFinish] - finished)));
         }
         ChartTimeline timeline = chartTimeline(samples.epochMillis(), measurementStart, cooldowns);
         List<TimeSeriesRenderer.Series> throughput = new ArrayList<>();
@@ -1869,7 +1897,10 @@ public final class RunReport {
      * and the backlogs are those of each subscription, summed over its topics: an application consumes all of its
      * topics through one subscription, and a line for each topic and subscription would make the charts and the
      * backlog table unreadable for many topics. {@code topic-stats.csv} keeps the values of each topic. A sum over
-     * the topics is unknown, NaN, when a topic's value is empty, which the sampler couldn't read.
+     * the topics is unknown, NaN, when a topic's value is empty or its row is missing, which the sampler couldn't read,
+     * and a rate also when the previous round's is. A topic is expected in every round after its first, but for a
+     * segment, which goes away for good once it's sealed and drained. A subscription is expected on its topics until
+     * they are sampled without it for good, as after a reader closed.
      */
     static Samples readSamples(Path csv) throws IOException {
         // epoch -> topic -> in counter; epoch -> [topic, subscription] -> [backlog, out counter]
@@ -1888,105 +1919,90 @@ public final class RunReport {
         }
         long[] epochs = inCounters.keySet().stream().mapToLong(Long::longValue).toArray();
         int rounds = epochs.length;
-        double[] published = new double[rounds];
-        Arrays.fill(published, Double.NaN);
+        double[] published = nanArray(rounds);
         Map<String, double[]> dispatched = new TreeMap<>();
         Map<String, double[]> backlog = new TreeMap<>();
         Map<String, double[]> replay = new TreeMap<>();
         Map<String, Integer> firstRounds = new HashMap<>();
-        // The topics of each subscription that a round must have, or its sums would be partial
-        Map<String, Set<String>> expected = new HashMap<>();
-        Map<List<String>, Integer> lastRounds = new HashMap<>();
+        Map<String, Integer> lastRounds = new HashMap<>();
+        // The last round of each topic, and of each subscription on a topic
+        Map<String, Integer> lastTopicRounds = new HashMap<>();
+        Map<List<String>, Integer> lastKeyRounds = new HashMap<>();
         for (int round = 0; round < rounds; round++) {
             for (List<String> key : subscriptions.get(epochs[round]).keySet()) {
-                lastRounds.put(key, round);
+                lastTopicRounds.put(key.get(0), round);
+                lastKeyRounds.put(key, round);
             }
         }
+        // What the previous round had to have, and has: a sum without one of them would be partial
+        Set<String> previousTopics = Set.of();
+        Set<List<String>> previousKeys = Set.of();
         for (int round = 0; round < rounds; round++) {
+            Map<String, Long> currentIn = inCounters.get(epochs[round]);
             Map<List<String>, long[]> current = subscriptions.get(epochs[round]);
+            int currentRound = round;
+            Set<String> topics = new HashSet<>(previousTopics);
+            topics.addAll(currentIn.keySet());
+            topics.removeIf(topic -> topic.startsWith(SEGMENT_DOMAIN) && lastTopicRounds.get(topic) < currentRound);
+            Set<List<String>> keys = new HashSet<>(previousKeys);
+            keys.addAll(current.keySet());
+            keys.removeIf(key -> lastKeyRounds.get(key) < currentRound
+                    && (!topics.contains(key.get(0)) || currentIn.containsKey(key.get(0))));
             Map<String, Double> backlogs = new HashMap<>();
             Map<String, Double> replays = new HashMap<>();
-            for (Map.Entry<List<String>, long[]> entry : current.entrySet()) {
-                String subscription = entry.getKey().get(1);
-                backlogs.merge(subscription, statOrNaN(entry.getValue()[0]), Double::sum);
+            for (List<String> key : keys) {
+                String subscription = key.get(1);
+                long[] values = current.get(key);
+                backlogs.merge(subscription, values != null ? statOrNaN(values[0]) : Double.NaN, Double::sum);
                 if (hasReplay) {
-                    replays.merge(subscription, statOrNaN(entry.getValue()[2]), Double::sum);
+                    replays.merge(subscription, values != null ? statOrNaN(values[2]) : Double.NaN, Double::sum);
                 }
                 dispatched.computeIfAbsent(subscription, k -> nanArray(rounds));
                 firstRounds.putIfAbsent(subscription, round);
-                expected.computeIfAbsent(subscription, k -> new HashSet<>()).add(entry.getKey().get(0));
+                lastRounds.put(subscription, round);
             }
-            // A topic that this round couldn't sample makes the sums unknown. Only a segment goes away for good, once
-            // it's sealed and drained
-            for (Map.Entry<String, Set<String>> topics : expected.entrySet()) {
-                String subscription = topics.getKey();
-                for (Iterator<String> topic = topics.getValue().iterator(); topic.hasNext();) {
-                    List<String> key = List.of(topic.next(), subscription);
-                    if (current.containsKey(key)) {
-                        continue;
-                    }
-                    if (key.get(0).startsWith(SEGMENT_DOMAIN) && lastRounds.get(key) < round) {
-                        topic.remove();
-                    } else {
-                        backlogs.put(subscription, Double.NaN);
-                        if (hasReplay) {
-                            replays.put(subscription, Double.NaN);
-                        }
-                    }
+            backlogs.forEach((subscription, sum) ->
+                    backlog.computeIfAbsent(subscription, k -> nanArray(rounds))[currentRound] = sum);
+            replays.forEach((subscription, sum) ->
+                    replay.computeIfAbsent(subscription, k -> nanArray(rounds))[currentRound] = sum);
+            if (round > 0) {
+                double elapsed = (epochs[round] - epochs[round - 1]) / 1000.0;
+                Map<String, Long> previousIn = inCounters.get(epochs[round - 1]);
+                Map<List<String>, long[]> previous = subscriptions.get(epochs[round - 1]);
+                // What only one of the two rounds has makes the rate unknown too: the messages of a topic or a
+                // subscription that went away since the previous round are missing from this one
+                Set<String> rateTopics = new HashSet<>(previousTopics);
+                rateTopics.addAll(topics);
+                double messages = 0;
+                for (String topic : rateTopics) {
+                    messages += delta(previousIn.get(topic), currentIn.get(topic));
                 }
-            }
-            for (Map.Entry<String, Double> sum : backlogs.entrySet()) {
-                backlog.computeIfAbsent(sum.getKey(), k -> nanArray(rounds))[round] = sum.getValue();
-            }
-            for (Map.Entry<String, Double> sum : replays.entrySet()) {
-                replay.computeIfAbsent(sum.getKey(), k -> nanArray(rounds))[round] = sum.getValue();
-            }
-            if (round == 0) {
-                continue;
-            }
-            double elapsed = (epochs[round] - epochs[round - 1]) / 1000.0;
-            Map<String, Long> previousIn = inCounters.get(epochs[round - 1]);
-            Map<String, Long> currentIn = inCounters.get(epochs[round]);
-            if (previousIn.keySet().equals(currentIn.keySet()) && !previousIn.containsValue(MISSING_STAT)
-                    && !currentIn.containsValue(MISSING_STAT)) {
-                long delta = 0;
-                boolean restarted = false;
-                for (Map.Entry<String, Long> entry : currentIn.entrySet()) {
-                    long topicDelta = entry.getValue() - previousIn.get(entry.getKey());
-                    // The counter restarted, for example after the topic was reloaded, which the other topics' deltas
-                    // would hide in the sum
-                    restarted |= topicDelta < 0;
-                    delta += topicDelta;
+                published[round] = messages / elapsed;
+                Set<List<String>> rateKeys = new HashSet<>(previousKeys);
+                rateKeys.addAll(keys);
+                Map<String, Double> dispatches = new HashMap<>();
+                for (List<String> key : rateKeys) {
+                    long[] before = previous.get(key);
+                    long[] after = current.get(key);
+                    dispatches.merge(key.get(1),
+                            delta(before != null ? before[1] : null, after != null ? after[1] : null), Double::sum);
                 }
-                published[round] = restarted ? Double.NaN : delta / elapsed;
+                dispatches.forEach((subscription, sum) ->
+                        dispatched.get(subscription)[currentRound] = sum / elapsed);
             }
-            // A subscription's rate is known when every one of its topics has a rate, so that a partial sum isn't
-            // mistaken for a drop in the rate
-            Map<List<String>, long[]> previous = subscriptions.get(epochs[round - 1]);
-            Map<String, Double> rates = new HashMap<>();
-            Set<String> incomplete = new HashSet<>();
-            // The messages of a topic that only the previous round has are missing from this round's sum
-            for (List<String> key : previous.keySet()) {
-                if (!current.containsKey(key)) {
-                    incomplete.add(key.get(1));
-                }
-            }
-            for (Map.Entry<List<String>, long[]> entry : current.entrySet()) {
-                String subscription = entry.getKey().get(1);
-                long[] before = previous.get(entry.getKey());
-                if (before != null && before[1] != MISSING_STAT && entry.getValue()[1] >= before[1]) {
-                    rates.merge(subscription, (entry.getValue()[1] - before[1]) / elapsed, Double::sum);
-                } else {
-                    incomplete.add(subscription);
-                }
-            }
-            for (Map.Entry<String, Double> rate : rates.entrySet()) {
-                if (!incomplete.contains(rate.getKey())) {
-                    dispatched.get(rate.getKey())[round] = rate.getValue();
-                }
-            }
+            previousTopics = topics;
+            previousKeys = keys;
         }
-        return new Samples(epochs, published, dispatched, backlog, replay, firstRounds);
+        return new Samples(epochs, published, dispatched, backlog, replay, firstRounds, lastRounds);
+    }
+
+    /**
+     * The messages that a counter counted between two rounds. Unknown, NaN, when either round lacks it, or when it
+     * restarted, for example after the topic was reloaded, which the other topics' messages would hide in a sum.
+     */
+    private static double delta(Long before, Long after) {
+        return before == null || after == null || before == MISSING_STAT || after == MISSING_STAT || after < before
+                ? Double.NaN : after - before;
     }
 
     // An empty column is a value that the sampler couldn't read, which mustn't pass for 0

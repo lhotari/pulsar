@@ -56,7 +56,7 @@ public class ContainerStatsReportTest {
                 + "12000,broker-0,4.000,3000.0,300.0\n"
                 + "11000,bookie-0,1.000,500.0,10.0\n"
                 + "12000,bookie-0,1.000,500.0,10.0\n"
-                + "13000,broker-0,9.000,1.0,1.0\n");
+                + "13000,broker-0,9.000,1.0,1.0\n13000,bookie-0,2.000,1.0,1.0\n");
         // broker-0: 3 CPUs of task-clock per second, 6 G cycles and 10 G instructions per second on average
         Files.writeString(run.resolve(RunReport.PERF_STAT_FILE), RunReport.PERF_STAT_HEADER + "\n"
                 + "11000,broker-0,2000,1500,10,5,4000000000,8000000000,20000000,5000000,40000000,10000000\n"
@@ -77,9 +77,8 @@ public class ContainerStatsReportTest {
                         + "disk nvme0n1 read 1 MB/s and wrote 500 MB/s, busy 50.0 %")
                 // 3 CPUs on average for 2 s, over one million messages, and 9 CPUs for the 0.5 s to the last receipt
                 .contains("| broker-0 | 3.00 | 6.0 | 10.5 | 2,000 | 200 | 20 | 10 |")
-                // bookie-0 has no row after the measurement, as a container that exited
-                .contains("| bookie-0 | 1.00 | 2.0 | 2.0 | 500")
-                .contains("| **All containers** | 4.00 | 8.0 | 12.5 | 2,500 | 210 | 22 | 11 |")
+                .contains("| bookie-0 | 1.00 | 2.0 | 3.0 | 500")
+                .contains("| **All containers** | 4.00 | 8.0 | 13.5 | 2,500 | 210 | 22 | 11 |")
                 // 6 G cycles in 3 s of CPU per second; 10 G instructions; 5 M LLC misses of 20 M references
                 .contains("| broker-0 | 2.00 | 1.67 | 0.50 | 25.0 | 4.00 | 1.00 |")
                 // bookie-0's host has no CPU counters, so its efficiency columns are empty
@@ -92,7 +91,7 @@ public class ContainerStatsReportTest {
         assertThat(summary.path("containers").path("bookie-0").has("instructionsPerCycle")).isFalse();
         assertThat(summary.path("allContainers").path("cpuSecondsPerMillionMessages").asDouble()).isEqualTo(8.0);
         assertThat(summary.path("allContainers").path("cpuSecondsPerMillionMessagesUntilLastReceipt").asDouble())
-                .isEqualTo(12.5);
+                .isEqualTo(13.5);
     }
 
     @Test
@@ -109,6 +108,35 @@ public class ContainerStatsReportTest {
             assertThat(broker.has("cpuSecondsPerMillionMessages")).isTrue();
             assertThat(broker.has("cpuSecondsPerMillionMessagesUntilLastReceipt")).isFalse();
         }
+    }
+
+    @Test
+    public void countsEachContainersCpuUseUntilTheLastReceipt() throws IOException {
+        // The rows are off the measurement's bounds, 10,000 to 12,000 ms, and the last receipt is at 13,000 ms
+        String broker = "10500,broker-0,1.000,0,0\n11500,broker-0,2.000,0,0\n13500,broker-0,4.000,0,0\n";
+        Files.writeString(run.resolve(RunReport.CONTAINER_STATS_FILE), RunReport.CONTAINER_STATS_HEADER + "\n"
+                + broker
+                // exited after their work, with a row of an earlier version for the time after it
+                + "10500,gateways,1.000,0,0\n11500,gateways,1.000,0,0\n12500,gateways,0.000,0,0\n"
+                + "10500,applications,1.000,0,0\n11500,applications,1.000,0,0\n12600,applications,2.000,0,0\n"
+                // a bookie whose samples stop before the last receipt, and applications that disappeared early
+                + "10500,bookie-0,1.000,0,0\n11500,bookie-0,1.000,0,0\n12500,bookie-0,1.000,0,0\n"
+                + "10500,remote-applications,1.000,0,0\n11400,remote-applications,1.000,0,0\n"
+                + "11500,broker-1,1.000,0,0\n13500,broker-1,1.000,0,0\n");
+        ContainerStatsReport.append(new StringBuilder(), run, 10_000, 12_000, 13_000, 1_000_000);
+        JsonNode summary = new ObjectMapper().readTree(run.resolve(RunReport.CONTAINER_SUMMARY_FILE).toFile());
+
+        String field = "cpuSecondsPerMillionMessagesUntilLastReceipt";
+        // 0.5 s at 1 CPU, 1 s at 2, and 1.5 s at 4 in a sample that covers one that failed
+        assertThat(summary.at("/containers/broker-0").path(field).asDouble()).isEqualTo(8.5);
+        assertThat(summary.at("/containers/gateways").path(field).asDouble()).isEqualTo(2.0);
+        // 1.5 s at 1 CPU, and 1.1 s and the 0.4 s without a sample at 2
+        assertThat(summary.at("/containers/applications").path(field).asDouble()).isEqualTo(4.5);
+        for (String name : new String[] {"bookie-0", "remote-applications", "broker-1"}) {
+            assertThat(summary.path("containers").has(name)).isTrue();
+            assertThat(summary.path("containers").path(name).has(field)).as(name).isFalse();
+        }
+        assertThat(summary.path("allContainers").has(field)).isFalse();
     }
 
     @Test
