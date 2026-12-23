@@ -26,6 +26,7 @@ import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -1116,7 +1117,7 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(commit).isNotDone();
 
         complete(0, null);
-        assertThat(values(1)).containsExactly("b", "c");
+        awaitValues(1, "b", "c");
         assertThat(commit).isNotDone();
         assertThat(flushed).isNotDone();
         completeAll();
@@ -1175,7 +1176,7 @@ public class ScalableTopicProducerOrderingTest {
         Awaitility.await().until(() -> producer.waitingSendCount() == 1);
         var commit = test.txn.async().commit();
         complete(0, null);
-        assertThat(values(1)).containsExactly("b");
+        awaitValues(1, "b");
         assertThat(commit).isNotDone();
         completeAll();
         assertThat(sentB).succeedsWithin(10, TimeUnit.SECONDS);
@@ -1192,6 +1193,7 @@ public class ScalableTopicProducerOrderingTest {
         var b = send(KEY_A, "b", test);
         assertThat(b).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
                 .havingCause().isInstanceOf(TransactionConflictException.class);
+        awaitValues(0, "a");
         completeAll();
         assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
         assertThat(values(0)).containsExactly("a");
@@ -1204,6 +1206,7 @@ public class ScalableTopicProducerOrderingTest {
         create(L0);
         var test = new TestTransaction();
         var committed = send(KEY_A, "a", test).thenCompose(__ -> test.txn.async().commit());
+        awaitValues(0, "a");
         completeAll();
         assertThat(committed).succeedsWithin(10, TimeUnit.SECONDS);
     }
@@ -1224,7 +1227,7 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(s7).isNotDone();
 
         complete(0, null);
-        assertThat(values(1)).containsExactly("7");
+        awaitValues(1, "7");
         completeAll();
         assertThat(s7).isCompleted();
         assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
@@ -1243,8 +1246,7 @@ public class ScalableTopicProducerOrderingTest {
         verify(test.coordinator, never()).commitAsync(any());
 
         creation.complete(segmentProducer(0));
-        dispatchExecutor.runAll();
-        assertThat(values(0)).containsExactly("a");
+        awaitValues(0, "a");
         assertThat(commit).isNotDone();
         completeAll();
         assertThat(a).isCompleted();
@@ -1261,12 +1263,193 @@ public class ScalableTopicProducerOrderingTest {
         send(KEY_A, "a", test);
         assertThat(send(KEY_A, "b", test)).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
                 .havingCause().isInstanceOf(MemoryBufferIsFullException.class);
+        awaitValues(0, "a");
         completeAll();
         var b = send(KEY_A, "b", test);
         completeAll();
         assertThat(b).isCompleted();
         assertThat(test.txn.async().commit()).succeedsWithin(10, TimeUnit.SECONDS);
         assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** Until segment 0 is registered with the transaction, the first message to it waits, and so do the others. */
+    @Test
+    public void nothingOvertakesTheFirstMessageOfATransactionToASegment() {
+        create(L0);
+        send(KEY_A, "a");
+        var test = new TestTransaction();
+        var registration = pendingRegistration(test, 0);
+        send(KEY_A, "b", test);
+        send(KEY_A, "c");
+        send(KEY_A, "d", test);
+        awaitRegistrationRequest(test, 1);
+        assertThat(values(0)).containsExactly("a");
+        assertThat(producer.queuedDispatchCount()).isEqualTo(3);
+
+        registration.complete(null);
+        awaitValues(0, "a", "b", "c", "d");
+        assertThat(producer.queuedDispatchCount()).isZero();
+        // It's registered: no more waiting.
+        send(KEY_A, "e", test);
+        assertThat(values(0)).endsWith("e");
+        awaitRegistrationRequest(test, 1);
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void theTimeoutOfAMessageThatWaitsForItsRegistrationLetsTheOthersGo() {
+        create(L0, 1000);
+        var test = new TestTransaction();
+        var registration = pendingRegistration(test, 0);
+        var a = send(KEY_A, "a", test);
+        send(KEY_A, "b");
+        awaitRegistrationRequest(test, 1);
+        fire(sendTimeouts.get(0));
+        dispatchExecutor.runAll();
+        assertTimedOut(a);
+        assertThat(values(0)).containsExactly("b");
+
+        registration.complete(null);
+        dispatchExecutor.runAll();
+        assertThat(values(0)).containsExactly("b");
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void closeEndsTheWaitForARegistration() {
+        create(L0);
+        send(KEY_A, "a");
+        complete(0, null);
+        var test = new TestTransaction();
+        var registration = pendingRegistration(test, 0);
+        var b = send(KEY_A, "b", test);
+        var c = send(KEY_A, "c");
+        awaitRegistrationRequest(test, 1);
+        assertThat(producer.closeAsync()).isCompleted();
+        assertClosedFailure(b);
+        assertClosedFailure(c);
+
+        registration.complete(null);
+        dispatchExecutor.runAll();
+        assertThat(values(0)).containsExactly("a");
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The registration of the dropped segment never has to end. */
+    @Test
+    public void aSplitEndsTheWaitForARegistration() {
+        create(L0);
+        var test = new TestTransaction();
+        var registration = pendingRegistration(test, 0);
+        send(KEY_A, "a", test);
+        send(KEY_A, "b");
+        send(KEY_B, "c", test);
+        awaitRegistrationRequest(test, 1);
+        applyLayout(L1, L0);
+        send(KEY_A, "d");
+        awaitValues(1, "a", "b", "d");
+        awaitValues(2, "c");
+        assertThat(producer.waitingSendCount()).isZero();
+
+        registration.complete(null);
+        dispatchExecutor.runAll();
+        assertThat(sent).hasSize(4);
+        var commit = test.txn.async().commit();
+        completeAll();
+        assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aFailedRegistrationFailsOnlyTheMessagesOfItsTransaction() {
+        create(L0);
+        var test = new TestTransaction();
+        var registration = pendingRegistration(test, 0);
+        var a = send(KEY_A, "a", test);
+        var b = send(KEY_A, "b");
+        var c = send(KEY_A, "c", test);
+        registration.completeExceptionally(new IllegalStateException("no coordinator"));
+        awaitValues(0, "b");
+        assertThat(a).isCompletedExceptionally();
+        assertThat(c).isCompletedExceptionally();
+        completeAll();
+        assertThat(b).isCompleted();
+        // The segment's producer is fine.
+        send(KEY_A, "d", new TestTransaction());
+        awaitValues(0, "b", "d");
+        assertConflict(test.txn.async().commit());
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aFailedRegistrationFailsTheWaitingSequenceIds() {
+        create(L0);
+        var test = new TestTransaction();
+        var registration = pendingRegistration(test, 0);
+        var s7 = producer.sendInternalAsync(KEY_A, "7", null, null, 7L, null, null, null, test.txn);
+        dispatchExecutor.runAll();
+        var s8 = send(KEY_A, 8);
+        registration.completeExceptionally(new IllegalStateException("no coordinator"));
+        Awaitility.await().pollInSameThread().until(() -> {
+            dispatchExecutor.runAll();
+            return s7.isDone() && s8.isDone();
+        });
+        assertThat(s7).isCompletedExceptionally();
+        assertThat(s8).isCompletedExceptionally();
+        assertThat(sent).isEmpty();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void producersThatShareATransactionKeepTheirOrder() {
+        create(L0);
+        var first = producer;
+        create(L0);
+        var test = new TestTransaction();
+        var registration = pendingRegistration(test, 0);
+        first.sendInternalAsync(KEY_A, "a1", null, null, null, null, null, null, test.txn);
+        first.sendInternalAsync(KEY_A, "a2", null, null, null, null, null, null, null);
+        dispatchExecutor.runAll();
+        send(KEY_A, "b1", test);
+        send(KEY_A, "b2");
+        awaitRegistrationRequest(test, 1);
+        assertThat(sent).isEmpty();
+        registration.complete(null);
+        Awaitility.await().pollInSameThread().until(() -> {
+            dispatchExecutor.runAll();
+            return sent.size() == 4;
+        });
+        assertThat(values(0)).containsSubsequence("a1", "a2").containsSubsequence("b1", "b2");
+        awaitRegistrationRequest(test, 1);
+        completeAll();
+        first.closeAsync();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    private String segmentTopic(long segmentId) {
+        return segmentIds.entrySet().stream().filter(entry -> entry.getValue() == segmentId)
+                .findFirst().orElseThrow().getKey();
+    }
+
+    private CompletableFuture<Void> pendingRegistration(TestTransaction test, long segmentId) {
+        var registration = new CompletableFuture<Void>();
+        test.registrations.put(segmentTopic(segmentId), registration);
+        return registration;
+    }
+
+    private static void awaitRegistrationRequest(TestTransaction test, int count) {
+        verify(test.coordinator, timeout(10_000).times(count)).addPublishPartitionToTxnAsync(any(), any());
+    }
+
+    /** The registration with a transaction is started on another thread, and then goes on in the dispatch executor. */
+    private void awaitValues(long segmentId, String... expected) {
+        Awaitility.await().pollInSameThread().untilAsserted(() -> {
+            dispatchExecutor.runAll();
+            assertThat(values(segmentId)).containsExactly(expected);
+        });
     }
 
     private static void assertConflict(CompletableFuture<Void> commit) {
@@ -1397,6 +1580,7 @@ public class ScalableTopicProducerOrderingTest {
     @SuppressWarnings("unchecked")
     private Producer<String> segmentProducer(long segmentId) {
         Producer<String> producer = mock(Producer.class);
+        when(producer.getTopic()).thenReturn(segmentTopic(segmentId));
         when(producer.newMessage(any(Transaction.class))).thenAnswer(invocation -> {
             TransactionImpl txn = invocation.getArgument(0);
             buildingIn = txn;
@@ -1424,6 +1608,7 @@ public class ScalableTopicProducerOrderingTest {
                 value[0] = new String(((EncodeData) invocation.getArgument(0)).data(), StandardCharsets.UTF_8);
                 return builder;
             });
+            when(builder.sendWithRegisteredTopicAsync()).thenAnswer(ignored -> builder.sendAsync());
             when(builder.sendAsync()).thenAnswer(invocation -> {
                 if (closedSegments.contains(segmentId)) {
                     return CompletableFuture.failedFuture(new AlreadyClosedException("closed"));

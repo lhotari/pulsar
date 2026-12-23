@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -38,10 +39,12 @@ import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
- * Transactional sends that wait in the client until they can be handed to a segment's producer.
+ * Transactional sends that wait in the client: until their segment is registered with the transaction, or until
+ * they can be handed to a segment's producer.
  */
 public class V5TransactionWaitingSendsTest extends MockedPulsarServiceBaseTest {
 
@@ -80,6 +83,65 @@ public class V5TransactionWaitingSendsTest extends MockedPulsarServiceBaseTest {
             v5Client = null;
         }
         super.internalCleanup();
+    }
+
+    /** The first transactional send to a segment waits until the segment is registered with the transaction. */
+    @DataProvider
+    private Object[][] keys() {
+        // Only the order of the messages of a key is guaranteed.
+        return new Object[][] {{"key"}, {null}};
+    }
+
+    @Test(dataProvider = "keys")
+    public void testPlainMessageDoesNotOvertakeTheFirstTransactionalMessageToASegment(String key) throws Exception {
+        String topic = newTopic(1);
+        @Cleanup
+        Producer<String> producer = newProducer(topic);
+        producer.newMessage().value("warm-up").send();
+        Transaction txn = v5Client.newTransaction();
+
+        var txnMessage = producer.async().newMessage().transaction(txn).value("txn");
+        var plainMessage = producer.async().newMessage().value("plain");
+        if (key != null) {
+            txnMessage.key(key);
+            plainMessage.key(key);
+        }
+        var txnSend = txnMessage.send();
+        var plainSend = plainMessage.send();
+        MessageId txnId = txnSend.get(10, TimeUnit.SECONDS);
+        MessageId plainId = plainSend.get(10, TimeUnit.SECONDS);
+        txn.commit();
+        assertThat(txnId).isLessThan(plainId);
+    }
+
+    /** The same with sequence IDs of the application and deduplication: here the overtaken message is lost. */
+    @Test
+    public void testOvertakenTransactionalMessageIsNotDroppedAsADuplicate() throws Exception {
+        admin.namespaces().setDeduplicationStatus(myNamespace, true);
+        String topic = newTopic(1);
+        @Cleanup
+        Producer<String> producer = newProducer(topic);
+        @Cleanup
+        StreamConsumer<String> consumer = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+        producer.newMessage().sequenceId(1).value("1").send();
+        Transaction txn = v5Client.newTransaction();
+
+        var txnSend = producer.async().newMessage().sequenceId(7).transaction(txn).value("7").send();
+        var plainSend = producer.async().newMessage().sequenceId(8).value("8").send();
+        txnSend.get(10, TimeUnit.SECONDS);
+        plainSend.get(10, TimeUnit.SECONDS);
+        txn.commit();
+
+        List<String> received = new ArrayList<>();
+        for (Message<String> msg = consumer.receive(Duration.ofSeconds(10)); msg != null;
+                msg = consumer.receive(Duration.ofSeconds(2))) {
+            received.add(msg.value());
+        }
+        assertThat(received).containsExactly("1", "7", "8");
     }
 
     /**

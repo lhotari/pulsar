@@ -127,6 +127,21 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
         }
     }
 
+    /**
+     * {@link #sendAsync} for a message in a transaction that the producer's topic is already registered with
+     * ({@link TransactionImpl#registerProducedTopic}). The message is enqueued before this returns, so that it
+     * keeps its place before the messages sent after it.
+     */
+    public CompletableFuture<MessageId> sendWithRegisteredTopicAsync() {
+        Message<T> message = getMessage();
+        CompletableFuture<MessageId> sendFuture = new CompletableFuture<>();
+        if (txn.checkIfOpen(sendFuture)) {
+            sendFuture = producer.internalSendAsync(message);
+        }
+        txn.registerSendOp(sendFuture);
+        return sendFuture;
+    }
+
     @Override
     public CompletableFuture<MessageId> sendAsync() {
         Message<T> message = getMessage();
