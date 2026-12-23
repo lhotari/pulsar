@@ -3927,7 +3927,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 if (isReplicationBacklogExist()) {
                     if (!ledger.isMigrated()) {
                         log.info("applying migration with replication backlog");
-                        return ledger.asyncMigrate().thenApply(position -> null);
+                        return ledger.asyncMigrate().thenCompose(position -> ledger.isReopenRequired()
+                                ? close() : CompletableFuture.completedFuture(null));
                     }
                     log.debug("has replication backlog and applied migration");
                     return CompletableFuture.<Void>completedFuture(null);
@@ -3938,16 +3939,20 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 migrationSubsCreated = true;
                 CompletableFuture<?> migrated = !isMigrated() ? ledger.asyncMigrate()
                         : CompletableFuture.completedFuture(null);
-                return migrated.thenApply(__ -> {
+                return migrated.thenCompose(__ -> {
+                    if (ledger.isReopenRequired()) {
+                        // As in terminate(). The next check goes on with the topic loaded again.
+                        return close();
+                    }
                     subscriptions.forEach((name, sub) -> {
                         if (sub.isSubscriptionMigrated()) {
                             sub.getConsumers().forEach(consumer -> consumer.topicMigrated(clusterUrl));
                         }
                     });
-                    return null;
-                }).thenCompose(__ -> checkAndDisconnectReplicators())
-                        .thenCompose(__ -> checkAndUnsubscribeSubscriptions())
-                        .thenCompose(__ -> checkAndDisconnectProducers());
+                    return checkAndDisconnectReplicators()
+                            .thenCompose(___ -> checkAndUnsubscribeSubscriptions())
+                            .thenCompose(___ -> checkAndDisconnectProducers());
+                });
             });
         });
     }
@@ -5003,16 +5008,29 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return !shadowReplicators.isEmpty();
     }
 
+    /**
+     * Terminates the topic. A termination that had to recover the last ledger can find messages whose publish had
+     * failed. The topic is closed then: loading it again accounts for them in all of its state, such as the backlog of
+     * the subscriptions, the deduplication and the transaction buffer. The termination completes after the close,
+     * since the caller may delete a terminated topic whose subscriptions have no backlog.
+     */
     public CompletableFuture<MessageId> terminate() {
         CompletableFuture<MessageId> future = new CompletableFuture<>();
         ledger.asyncTerminate(new TerminateCallback() {
             @Override
             public void terminateComplete(Position lastCommittedPosition, Object ctx) {
-                producers.values().forEach(Producer::disconnect);
-                subscriptions.forEach((name, sub) -> sub.topicTerminated());
-
                 Position lastPosition = lastCommittedPosition;
                 MessageId messageId = new MessageIdImpl(lastPosition.getLedgerId(), lastPosition.getEntryId(), -1);
+
+                if (ledger.isReopenRequired()) {
+                    log.info().attr("messageId", messageId)
+                            .log("Topic terminated with recovered messages, closing it to load them");
+                    FutureUtil.completeAfter(future, close().thenApply(__ -> messageId));
+                    return;
+                }
+
+                producers.values().forEach(Producer::disconnect);
+                subscriptions.forEach((name, sub) -> sub.topicTerminated());
 
                 log.info().attr("messageId", messageId).log("Topic terminated at");
                 brokerService.onTopicTerminated(PersistentTopic.this);
@@ -5022,6 +5040,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             @Override
             public void terminateFailed(ManagedLedgerException exception, Object ctx) {
                 future.completeExceptionally(exception);
+                if (ledger.isReopenRequired()) {
+                    // The ledger was recovered, but storing the termination failed, and there may be no retry
+                    close();
+                }
             }
         }, null);
 

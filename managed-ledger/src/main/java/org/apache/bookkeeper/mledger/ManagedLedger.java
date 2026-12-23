@@ -463,6 +463,16 @@ public interface ManagedLedger {
 
     CompletableFuture<Position> asyncMigrate();
 
+    /**
+     * Whether this managed ledger has to be closed and opened again, since terminating it recovered entries whose add
+     * hadn't succeeded. They are part of the terminated managed ledger, but its in-memory state doesn't account for
+     * them: the backlog of the cursors is too low by their number, and the waiting reads weren't notified of them.
+     *
+     * @return true if the managed ledger has to be opened again
+     */
+    default boolean isReopenRequired() {
+        return false;
+    }
 
     /**
      * Add a property to the specified LedgerInfo.
