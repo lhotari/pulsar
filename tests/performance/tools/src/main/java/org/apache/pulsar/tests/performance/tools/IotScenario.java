@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.common.naming.TopicName;
 
 /**
  * Configuration selected from the {@code workloads.iotTelemetry} scenario subtree.
@@ -126,10 +127,15 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *                                 {@code batchingEnabled: false}
      * @param memoryLimitMb with {@code gateways.clientCount}, each client's memory limit in MiB; null for the client's
      *                      default, 64
+     * @param keyRouting with partitioned topics and string keys, {@code segmentRanges} routes each key to the partition
+     *                   with the index of the segment that a scalable topic with as many segments routes it to, by the
+     *                   Murmur3 hash; null for the client's default, the Java string hash modulo the partitions
      */
     public record Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
                            boolean precreate, Integer precreateConcurrency, Integer batchingMaxPublishDelayMillis,
-                           Integer chunkMaxMessageSizeBytes, Integer memoryLimitMb) {
+                           Integer chunkMaxMessageSizeBytes, Integer memoryLimitMb, String keyRouting) {
+        /** Routes the keys as a scalable topic with as many segments as the partitions does. */
+        public static final String SEGMENT_RANGES = "segmentRanges";
         /** The default of {@code precreateConcurrency}, for scenarios written before it existed. */
         public static final int DEFAULT_PRECREATE_CONCURRENCY = 32;
 
@@ -143,7 +149,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         boolean precreate, Integer precreateConcurrency, Integer batchingMaxPublishDelayMillis,
                         Integer chunkMaxMessageSizeBytes) {
             this(ioThreads, listenerThreads, maxOutstanding, batchingEnabled, precreate, precreateConcurrency,
-                    batchingMaxPublishDelayMillis, chunkMaxMessageSizeBytes, null);
+                    batchingMaxPublishDelayMillis, chunkMaxMessageSizeBytes, null, null);
         }
 
         public Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
@@ -174,6 +180,8 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      */
     public record Topics(int count, String prefix, Integer partitions, Integer patternDiscoverySeconds,
                          Scalable scalable) {
+        /** The values of the 16-bit hash that segments divide, and so the most segments. */
+        static final int MAX_SEGMENTS = 65_536;
         /** The prefix of the scalable topics' names. */
         static final String SCALABLE_DOMAIN = "topic://";
 
@@ -408,6 +416,9 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      */
     public record Client(int ioThreads, int listenerThreads, Integer receiverQueueSize, Integer memoryLimitMb,
                          Integer acknowledgmentGroupMillis, Integer maxTotalReceiverQueueSize) {
+        /** The v4 client's default of {@code maxTotalReceiverQueueSize}. */
+        static final int DEFAULT_MAX_TOTAL_RECEIVER_QUEUE_SIZE = 50_000;
+
         public Client(int ioThreads, int listenerThreads, Integer receiverQueueSize) {
             this(ioThreads, listenerThreads, receiverQueueSize, null, null, null);
         }
@@ -688,7 +699,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         require(!applications.unloadBeforeJoin() || applications.joinSeconds().stream()
                         .anyMatch(seconds -> seconds != null && seconds > 0),
                 "applications.unloadBeforeJoin needs an application that joins later, with joinSeconds above 0");
-        requireSharedClients(gateways, applications);
+        requireClients(topics, devices, gateways, applications);
         if (topics.scalable() != null) {
             require(gateways.clientCount() != null && applications.clientCount() != null,
                     "topics.scalable needs gateways.clientCount and applications.clientCount, since the V5 clients"
@@ -850,7 +861,8 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
     }
 
     // The settings of clients that the gateways or the pods share, each with threads and a memory limit of its own
-    private static void requireSharedClients(Gateways gateways, Applications applications) {
+    private static void requireClients(Topics topics, Devices devices, Gateways gateways,
+                                       Applications applications) {
         require(gateways.clientCount() == null
                         || gateways.clientCount() >= 1 && gateways.clientCount() <= gateways.count(),
                 "gateways.clientCount must be from 1 to gateways.count, " + gateways.count());
@@ -869,16 +881,36 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                 "applications.client.acknowledgmentGroupMillis must not be negative");
         require(client.maxTotalReceiverQueueSize() == null || client.maxTotalReceiverQueueSize() >= 1,
                 "applications.client.maxTotalReceiverQueueSize must be at least 1");
+        // The client divides it by the partitions, and a partition's consumer without a queue receives nothing
+        int maxTotalReceiverQueueSize = client.maxTotalReceiverQueueSize() != null
+                ? client.maxTotalReceiverQueueSize() : Client.DEFAULT_MAX_TOTAL_RECEIVER_QUEUE_SIZE;
+        require(!topics.partitioned() || maxTotalReceiverQueueSize >= topics.partitions(),
+                "applications.client.maxTotalReceiverQueueSize must be at least topics.partitions, "
+                        + topics.partitions() + ", not " + maxTotalReceiverQueueSize);
+        String keyRouting = gateways.producer().keyRouting();
+        require(keyRouting == null || Producer.SEGMENT_RANGES.equals(keyRouting),
+                "gateways.producer.keyRouting must be " + Producer.SEGMENT_RANGES + " or unset, not " + keyRouting);
+        require(keyRouting == null || topics.partitioned() && topics.partitions() <= Topics.MAX_SEGMENTS
+                        && Devices.STRING_KEYS.equals(devices.keyType()),
+                "gateways.producer.keyRouting needs topics.partitions, at most " + Topics.MAX_SEGMENTS
+                        + ", and devices.keyType string");
     }
 
     // What the V5 client and the launcher support with scalable topics; the rest fails here rather than being ignored
     private static void requireScalable(Topics topics, Devices devices, Producer producer, Applications applications,
                                         Behaviors behaviors) {
-        require(topics.scalable().initialSegments() >= 1, "topics.scalable.initialSegments must be at least 1");
+        require(topics.scalable().initialSegments() >= 1
+                        && topics.scalable().initialSegments() <= Topics.MAX_SEGMENTS,
+                "topics.scalable.initialSegments must be at least 1 and at most " + Topics.MAX_SEGMENTS
+                        + ", the size of the hash space that the segments divide");
         require(!topics.partitioned(), "Set topics.scalable or topics.partitions, not both");
         require(topics.prefix().startsWith(Topics.SCALABLE_DOMAIN),
                 "topics.scalable needs a topics.prefix that starts with " + Topics.SCALABLE_DOMAIN + ", not "
                         + topics.prefix());
+        // The broker takes such a name for a partition's
+        require(!TopicName.get(topics.prefix() + "0").isPartitioned(),
+                "topics.scalable doesn't support a topics.prefix whose topics are named as partitions, "
+                        + topics.prefix() + "0");
         require(!topics.subscribedByPattern(), "topics.scalable doesn't support topics.patternDiscoverySeconds");
         require(applications.scalableConsumer() != null
                         && Applications.SCALABLE_CONSUMERS.contains(applications.scalableConsumer()),

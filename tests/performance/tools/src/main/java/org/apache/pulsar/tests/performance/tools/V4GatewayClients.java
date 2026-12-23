@@ -22,7 +22,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import org.apache.pulsar.client.api.BatcherBuilder;
+import org.apache.pulsar.client.api.HashingScheme;
+import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -60,7 +63,7 @@ final class V4GatewayClients implements GatewayClients {
             }
             return opened;
         } catch (Exception e) {
-            opened.close();
+            new Cleanup(e).close(opened).finish();
             throw e;
         }
     }
@@ -87,6 +90,12 @@ final class V4GatewayClients implements GatewayClients {
         if (batchingMaxPublishDelayMillis != null) {
             builder.batchingMaxPublishDelay(batchingMaxPublishDelayMillis, TimeUnit.MILLISECONDS);
         }
+        if (IotScenario.Producer.SEGMENT_RANGES.equals(scenario.gateways().producer().keyRouting())) {
+            // The router hashes the keys; the scheme is for the client's own routing, which it replaces
+            builder.hashingScheme(HashingScheme.Murmur3_32Hash)
+                    .messageRoutingMode(MessageRoutingMode.CustomPartition)
+                    .messageRouter(new SegmentRangeRouter());
+        }
         Integer chunkMaxMessageSizeBytes = scenario.gateways().producer().chunkMaxMessageSizeBytes();
         if (chunkMaxMessageSizeBytes != null) {
             builder.enableChunking(true).chunkMaxMessageSize(chunkMaxMessageSizeBytes);
@@ -96,21 +105,19 @@ final class V4GatewayClients implements GatewayClients {
 
     @Override
     public void close() throws Exception {
-        for (PulsarClient client : clients) {
-            client.close();
-        }
-        if (sharedResources != null) {
-            sharedResources.close();
-        }
+        Cleanup cleanup = new Cleanup();
+        clients.forEach(cleanup::close);
+        cleanup.close(sharedResources).finish();
     }
 
     private record V4GatewayProducer(Producer<byte[]> producer, boolean stringKeys) implements GatewayProducer {
         @Override
-        public CompletableFuture<?> send(long deviceId, long sequenceId, byte[] payload, long deliverAtEpochMs) {
+        public CompletableFuture<?> send(long deviceId, long sequenceId, byte[] payload, LongSupplier deliverAt) {
             TypedMessageBuilder<byte[]> message = TelemetryMessage.key(producer.newMessage(), deviceId, stringKeys)
                     .sequenceId(sequenceId)
                     .value(payload);
-            if (deliverAtEpochMs > 0) {
+            if (deliverAt != null) {
+                long deliverAtEpochMs = deliverAt.getAsLong();
                 message.deliverAt(deliverAtEpochMs)
                         .property(IotScenario.ScheduledDelivery.DELIVER_AT_PROPERTY,
                                 Long.toString(deliverAtEpochMs));

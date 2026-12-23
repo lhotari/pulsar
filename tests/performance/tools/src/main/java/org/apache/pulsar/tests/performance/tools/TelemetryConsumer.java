@@ -98,6 +98,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         ProgressStream progress = null;
         MeasurementControl control = null;
         PodClients clients = null;
+        Throwable workFailure = null;
         try {
             for (int index = 0; index < scenario.applicationCount(); index++) {
                 Path applicationOutput = output.resolve(scenario.subscriptionName(index));
@@ -134,22 +135,19 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             boolean succeeded = receive(scenario, applications);
             phase.set("finished");
             return succeeded ? 0 : 1;
+        } catch (Throwable e) {
+            workFailure = e;
+            throw e;
         } finally {
+            Cleanup cleanup = new Cleanup(workFailure);
             for (Application application : applications) {
-                application.close();
+                cleanup.close(application::close);
             }
-            if (clients != null) {
-                clients.close();
-            }
+            cleanup.close(clients);
             if (!"finished".equals(phase.get())) {
                 phase.set("failed");
             }
-            if (progress != null) {
-                progress.finish();
-            }
-            if (control != null) {
-                control.close();
-            }
+            cleanup.close(progress != null ? progress::finish : null).close(control).finish();
         }
     }
 
@@ -169,6 +167,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 application.markWarmupRounds(coordinationDirectory(), runId);
                 if (application.receivedEveryMessage()) {
                     succeeded &= application.finish();
+                    // What failed after the check above, such as with the last message
+                    application.checkRestarts();
                     iterator.remove();
                 }
             }
@@ -181,6 +181,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             application.checkRestarts();
             application.checkJoin();
             succeeded &= application.finish();
+            application.checkRestarts();
         }
         return succeeded;
     }
@@ -599,6 +600,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             if (scenario.applications().keepsLatestState()) {
                 return finishReadingCompacted();
             }
+            // Before the outputs, so that they have everything that the pods received. A failure is thrown after them
+            Cleanup closing = new Cleanup().close(this::closePods);
+            awaitListeners();
             DeviceSequenceTracker.Summary summary = tracker.summary();
             long expectedDeadLetters = expectedDeadLetters();
             receiveLatency.close();
@@ -631,8 +635,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + "  \"retryPublishFailures\": " + retryPublishFailures.get() + ",\n"
                     + "  \"earlyDeliveries\": " + earlyDeliveries.get() + ",\n"
                     + "  \"maxEarlyMillis\": " + maxEarlyMillis.get() + "\n}\n");
-            closePods();
             finished = true;
+            closing.finish();
             // with skipped messages, the count tells a lost message from a skipped one
             return summary.valid() && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
                     && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
@@ -893,18 +897,20 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
         }
 
-        // Records a valid message, whichever client received it: its latency, and the checks of its device's sequence
+        // Records a valid message, whichever client received it: the checks of its device's sequence, and its latency
+        // and the receipt times unless it is a duplicate, whose delivery isn't the one that the application waited for
         private void recordReceipt(Message<byte[]> message, TelemetryMessage.Decoded decoded, long receivedEpochMs) {
-            if (decoded.measurement()) {
-                firstMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs,
-                        (current, received) -> current == 0 ? received : Math.min(current, received));
-                lastMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs, Math::max);
-            }
-            receiveLatency.recordMillis(receivedEpochMs - deliveryDue(message, receivedEpochMs),
-                    decoded.measurement());
-            tracker.received(decoded.deviceId(), decoded.sequence(), message.getMessageId(), decoded.sentNanos(),
+            long latencyMillis = receivedEpochMs - deliveryDue(message, receivedEpochMs);
+            if (tracker.received(decoded.deviceId(), decoded.sequence(), message.getMessageId(), decoded.sentNanos(),
                     message.getTopicName(), Thread.currentThread().getName(), message.getRedeliveryCount(),
-                    receivedEpochMs);
+                    receivedEpochMs)) {
+                if (decoded.measurement()) {
+                    firstMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs,
+                            (current, received) -> current == 0 ? received : Math.min(current, received));
+                    lastMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs, Math::max);
+                }
+                receiveLatency.recordMillis(latencyMillis, decoded.measurement());
+            }
             if (decoded.measurement()) {
                 // after counting the message, which then counts for the catch-up
                 catchUp.received(message.getTopicName(), message.getPublishTime(), receivedEpochMs,
@@ -1208,16 +1214,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
 
         @Override
         public void close() throws Exception {
-            try {
-                if (consumer != null) {
-                    consumer.close();
-                }
-                for (Reader<byte[]> reader : readers) {
-                    reader.close();
-                }
-            } finally {
-                client.close();
-            }
+            Cleanup cleanup = new Cleanup().close(consumer);
+            readers.forEach(cleanup::close);
+            cleanup.close(client).finish();
         }
 
         /**

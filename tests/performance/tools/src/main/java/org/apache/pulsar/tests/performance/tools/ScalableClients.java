@@ -38,7 +38,7 @@ final class ScalableClients implements AutoCloseable {
     private final List<PulsarClient> clients = new ArrayList<>();
 
     static ScalableClients open(IotScenario scenario, int count, int ioThreads, int callbackThreads,
-                                Integer memoryLimitMb) throws PulsarClientException {
+                                Integer memoryLimitMb) throws Exception {
         ScalableClients opened = new ScalableClients();
         try {
             for (int i = 0; i < count; i++) {
@@ -46,7 +46,7 @@ final class ScalableClients implements AutoCloseable {
             }
             return opened;
         } catch (PulsarClientException | RuntimeException e) {
-            opened.close();
+            new Cleanup(e).close(opened).finish();
             throw e;
         }
     }
@@ -76,21 +76,9 @@ final class ScalableClients implements AutoCloseable {
     }
 
     @Override
-    public void close() throws PulsarClientException {
-        PulsarClientException failure = null;
-        for (PulsarClient client : clients) {
-            try {
-                client.close();
-            } catch (PulsarClientException e) {
-                if (failure == null) {
-                    failure = e;
-                } else {
-                    failure.addSuppressed(e);
-                }
-            }
-        }
-        if (failure != null) {
-            throw failure;
-        }
+    public void close() throws Exception {
+        Cleanup cleanup = new Cleanup();
+        clients.forEach(cleanup::close);
+        cleanup.finish();
     }
 }

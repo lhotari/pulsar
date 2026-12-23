@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.IntFunction;
+import java.util.function.LongSupplier;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
@@ -96,6 +97,7 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
             line.put("measurementStartEpochMs", measurementStartEpochMs);
         });
         MeasurementControl control = null;
+        Throwable workFailure = null;
         if (controlPort != null) {
             control = MeasurementControl.start(controlPort);
             control.serveProgress(progress);
@@ -114,6 +116,12 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
             }
             phase = scenario.warmupMessageCount() > 0 ? "warmup" : "measurement";
             SplittableRandom random = new SplittableRandom(0x51c0ffeeL);
+            // The time that the client sends to the broker, which the applications compare the receipt with
+            LongSupplier scheduledDeliverAt = !scheduledDelivery.enabled() ? null : () -> {
+                long delayMillis = scheduledDelivery.minDelayMillis() + random.nextInt(
+                        scheduledDelivery.maxDelayMillis() - scheduledDelivery.minDelayMillis() + 1);
+                return System.currentTimeMillis() + delayMillis;
+            };
             long intervalNanos = scenario.rate() == 0 ? 0 : TimeUnit.SECONDS.toNanos(1) / scenario.rate();
             long nextSend = System.nanoTime();
             long startedNanos = nextSend;
@@ -169,14 +177,7 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
                         scenario.payloadBytes());
                 int completedDevice = device;
                 long sendStartedNanos = System.nanoTime();
-                long deliverAtEpochMs = 0;
-                if (scheduledDelivery.enabled() && measurementMessage) {
-                    long delayMillis = scheduledDelivery.minDelayMillis() + random.nextInt(
-                            scheduledDelivery.maxDelayMillis() - scheduledDelivery.minDelayMillis() + 1);
-                    // the time that the client sends to the broker, which the applications compare the receipt with
-                    deliverAtEpochMs = System.currentTimeMillis() + delayMillis;
-                }
-                producer.send(device, producerSequence, payload, deliverAtEpochMs)
+                producer.send(device, producerSequence, payload, measurementMessage ? scheduledDeliverAt : null)
                         .whenComplete((messageId, error) -> {
                             if (error != null) {
                                 failure.compareAndSet(null, error);
@@ -252,22 +253,19 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
                             + measurementCompleted.get() * 1_000_000_000.0 / measurementElapsedNanos
                             + ",\n  \"measurementStartEpochMs\": " + measurementStartEpochMs
                             + ",\n  \"measurementEndEpochMs\": " + measurementEndEpochMs + "\n}\n");
+        } catch (Throwable e) {
+            workFailure = e;
+            throw e;
         } finally {
+            Cleanup cleanup = new Cleanup(workFailure);
             for (GatewayProducer producer : producers) {
-                if (producer != null) {
-                    producer.close();
-                }
+                cleanup.close(producer != null ? producer::close : null);
             }
-            if (clients != null) {
-                clients.close();
-            }
+            cleanup.close(clients);
             if (!"finished".equals(phase)) {
                 phase = "failed";
             }
-            progress.finish();
-            if (control != null) {
-                control.close();
-            }
+            cleanup.close(progress::finish).close(control).finish();
         }
         return 0;
     }
