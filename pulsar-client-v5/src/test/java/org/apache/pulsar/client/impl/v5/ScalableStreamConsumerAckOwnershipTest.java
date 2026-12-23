@@ -29,6 +29,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import io.netty.util.HashedWheelTimer;
 import java.lang.reflect.Proxy;
@@ -50,8 +51,10 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
 import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
+import org.apache.pulsar.client.api.PulsarClientException.TransactionConflictException;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
+import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -240,6 +243,60 @@ public class ScalableStreamConsumerAckOwnershipTest {
         assertNull(consumer.receive(SHORT), "a message was delivered from a segment that had been released");
     }
 
+    /** The release must wait for an ack that is issued but not yet registered with the drain. */
+    @Test(timeOut = 60_000)
+    public void releaseWaitsForAnAckBeingIssued() throws Exception {
+        ScalableStreamConsumer<byte[]> impl = create(List.of(segment(TOPIC, 0), segment(TOPIC, 1)));
+        SegmentConsumer released = segmentConsumer(0);
+        released.deliver(0);
+        var received = consumer.receive(SHORT);
+        assignmentListener.onAssignmentChange(List.of(segment(TOPIC, 1)), List.of());
+
+        released.ackResult = new CompletableFuture<>();
+        CountDownLatch issued = new CountDownLatch(1);
+        impl.beforeAckWatermarkUpdateHook = () -> {
+            issued.countDown();
+            await(resume);
+        };
+        Worker ack = start(() -> consumer.acknowledgeCumulative(received.id()));
+        assertTrue(issued.await(30, TimeUnit.SECONDS));
+        runDrainPolls();
+        assertFalse(released.closed, "the segment was released while the ack was in flight");
+        resume.countDown();
+        ack.finish();
+        runDrainPolls();
+        assertFalse(released.closed, "the segment was released while the ack was in flight");
+        released.ackResult.complete(null);
+        runDrainPolls();
+        assertTrue(released.closed, "the release must end once the ack has settled");
+    }
+
+    /** The release must wait for an ack that was issued before the release started, however it ends. */
+    @Test(timeOut = 60_000, dataProvider = "ackFails")
+    public void releaseWaitsForAnAckIssuedBeforeIt(boolean ackFails) throws Exception {
+        create(List.of(segment(TOPIC, 0), segment(TOPIC, 1)));
+        SegmentConsumer released = segmentConsumer(0);
+        released.deliver(0);
+        released.ackResult = new CompletableFuture<>();
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id());
+
+        assignmentListener.onAssignmentChange(List.of(segment(TOPIC, 1)), List.of());
+        runDrainPolls();
+        assertFalse(released.closed, "the segment was released while the ack was in flight");
+        if (ackFails) {
+            released.ackResult.completeExceptionally(new IllegalStateException("ack failed"));
+        } else {
+            released.ackResult.complete(null);
+        }
+        runDrainPolls();
+        assertTrue(released.closed, "the release must end once the ack has settled");
+    }
+
+    @DataProvider
+    public Object[][] ackFails() {
+        return new Object[][]{{false}, {true}};
+    }
+
     /** Vectors keep naming a segment that is being released: acking the newest message must end the release. */
     @Test(timeOut = 60_000)
     public void ackOfAnotherSegmentsMessageCompletesTheRelease() throws Exception {
@@ -371,6 +428,263 @@ public class ScalableStreamConsumerAckOwnershipTest {
         assertTrue(segmentConsumer(0).closed);
     }
 
+    /** Once a release has found everything acked, the segment's consumer is about to close and takes no more acks. */
+    @Test(timeOut = 60_000)
+    public void segmentBeingClosedAcceptsNoAck() throws Exception {
+        create(List.of(segment(TOPIC, 0), segment(TOPIC, 1)));
+        SegmentConsumer released = segmentConsumer(0);
+        released.deliver(0);
+        released.ackResult = CompletableFuture.failedFuture(new IllegalStateException("ack failed"));
+        released.closeResult = new CompletableFuture<>();
+        var received = consumer.receive(SHORT);
+        consumer.acknowledgeCumulative(received.id());
+        assignmentListener.onAssignmentChange(List.of(segment(TOPIC, 1)), List.of());
+        runDrainPolls();
+        assertTrue(released.closed);
+
+        consumer.acknowledgeCumulative(received.id());
+        released.closeResult.complete(null);
+        assertEquals(released.cumulativelyAcked, List.of(position(0, 0)), "an ack was issued on a closing consumer");
+    }
+
+    /** The close abandons what is unacked: an ack that comes while it is in progress has no effect. */
+    @Test(timeOut = 60_000)
+    public void consumerBeingClosedAcceptsNoAck() throws Exception {
+        ScalableStreamConsumer<byte[]> impl = create(List.of(segment(TOPIC, 0), sharedSegment(TOPIC, 1)));
+        segmentConsumer(0).deliver(0);
+        segmentConsumer(1).deliver(0);
+        consumer.receive(SHORT);
+        var received = consumer.receive(SHORT);
+        segmentConsumer(0).closeResult = new CompletableFuture<>();
+        CompletableFuture<Void> close = impl.closeAsync();
+        assertFalse(close.isDone());
+
+        consumer.acknowledgeCumulative(received.id());
+        assertEquals(segmentConsumer(0).cumulativelyAcked, List.of(), "an ack was issued on a closing consumer");
+        assertEquals(segmentConsumer(1).acked, List.of(), "an ack was issued on a closing consumer");
+        segmentConsumer(0).closeResult.complete(null);
+        close.get(10, TimeUnit.SECONDS);
+    }
+
+    /** A message that is redelivered has to be acked again before the segment is released. */
+    @Test(timeOut = 60_000)
+    public void redeliveredMessageIsPartOfTheDrain() throws Exception {
+        create(List.of(segment(TOPIC, 0), segment(TOPIC, 1)));
+        SegmentConsumer released = segmentConsumer(0);
+        released.deliver(0);
+        released.deliver(1);
+        consumer.receive(SHORT);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id());
+        // The consumer has reconnected.
+        released.deliver(0);
+        assignmentListener.onAssignmentChange(List.of(segment(TOPIC, 1)), List.of());
+        runDrainPolls();
+        assertFalse(released.closed, "a delivered message is unacked");
+
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id());
+        runDrainPolls();
+        assertTrue(released.closed, "the release must end");
+    }
+
+    /** The message of a failed ack isn't redelivered while the consumer stays connected: a retry has to ack it. */
+    @Test(timeOut = 60_000, dataProvider = "ackIsCancelled")
+    public void failedAckOnASharedSegmentCanBeRetried(boolean cancelled) throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0), segment(TOPIC, 1)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        var received = consumer.receive(SHORT);
+        segment.ackResult = new CompletableFuture<>();
+        consumer.acknowledgeCumulative(received.id());
+        if (cancelled) {
+            segment.ackResult.cancel(false);
+        } else {
+            segment.ackResult.completeExceptionally(new IllegalStateException("ack failed"));
+        }
+        segment.ackResult = CompletableFuture.completedFuture(null);
+        consumer.acknowledgeCumulative(received.id());
+        consumer.acknowledgeCumulative(received.id());
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 0)),
+                "the failed ack must be retried, and the successful one not repeated");
+        assignmentListener.onAssignmentChange(List.of(segment(TOPIC, 1)), List.of());
+        runDrainPolls();
+        assertTrue(segment.closed, "the release must end");
+    }
+
+    @DataProvider
+    public Object[][] ackIsCancelled() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** Acking an id twice in a transaction is a conflict that aborts it. */
+    @Test(timeOut = 60_000)
+    public void redeliveredMessageIsAckedOnceInATransaction() throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.deliver(0);
+        consumer.receive(SHORT);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id(), transaction());
+        assertEquals(segment.acked, List.of(position(0, 0)));
+    }
+
+    /**
+     * A message was delivered twice, and the first delivery acked on its own. Acking the second one must not ack the
+     * message again, neither while the first ack is in flight nor in a later transaction: the broker would reject it.
+     */
+    @Test(timeOut = 60_000, dataProvider = "sameTransaction")
+    public void redeliveredMessageIsAckedOnceAcrossCalls(boolean sameTransaction) throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0), segment(TOPIC, 1)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.deliver(0);
+        segment.deliver(1);
+        var first = consumer.receive(SHORT);
+        var second = consumer.receive(SHORT);
+        var last = consumer.receive(SHORT);
+        Transaction txn = transaction(1);
+        CompletableFuture<Void> firstAck = new CompletableFuture<>();
+        segment.ackResult = firstAck;
+        consumer.acknowledgeCumulative(first.id(), txn);
+        segment.ackResult = CompletableFuture.completedFuture(null);
+        if (!sameTransaction) {
+            firstAck.complete(null);
+        }
+        consumer.acknowledgeCumulative(second.id(), sameTransaction ? txn : transaction(2));
+        assertEquals(segment.acked, List.of(position(0, 0)));
+        consumer.acknowledgeCumulative(last.id(), sameTransaction ? txn : transaction(2));
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 1)));
+
+        assignmentListener.onAssignmentChange(List.of(segment(TOPIC, 1)), List.of());
+        runDrainPolls();
+        assertEquals(segment.closed, !sameTransaction, "the release must wait for the first ack only");
+        firstAck.complete(null);
+        runDrainPolls();
+        assertTrue(segment.closed, "the release must end");
+    }
+
+    @DataProvider
+    public Object[][] sameTransaction() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** Both deliveries of a message stay ackable if the ack of the first one fails while the second one is acked. */
+    @Test(timeOut = 60_000)
+    public void failedAckOfARedeliveredMessageCanBeRetried() throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.deliver(0);
+        var first = consumer.receive(SHORT);
+        var second = consumer.receive(SHORT);
+        segment.ackResult = new CompletableFuture<>();
+        consumer.acknowledgeCumulative(first.id());
+        consumer.acknowledgeCumulative(second.id());
+        assertEquals(segment.acked, List.of(position(0, 0)));
+        segment.ackResult.completeExceptionally(new IllegalStateException("ack failed"));
+        segment.ackResult = CompletableFuture.completedFuture(null);
+        consumer.acknowledgeCumulative(second.id());
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 0)));
+    }
+
+    /** The broker would reject a message with a conflict again, and each transaction with it would be aborted. */
+    @Test(timeOut = 60_000)
+    public void conflictingMessageIsNotAckedInTheNextTransaction() throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.deliver(1);
+        var first = consumer.receive(SHORT);
+        var second = consumer.receive(SHORT);
+        segment.ackResult = CompletableFuture.failedFuture(new TransactionConflictException("already acked"));
+        consumer.acknowledgeCumulative(first.id(), transaction(1));
+        segment.ackResult = CompletableFuture.completedFuture(null);
+        consumer.acknowledgeCumulative(second.id(), transaction(2));
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 1)));
+
+        // It wasn't taken for acked: if it is redelivered, it is acked again.
+        segment.deliver(0);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id(), transaction(3));
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 1), position(0, 0)));
+    }
+
+    /** A transaction doesn't know about an ack that wasn't issued, and would commit without it. */
+    @Test(timeOut = 60_000, dataProvider = "segmentIsShared")
+    public void transactionalAckThatIsNotIssuedFailsTheCall(boolean shared) throws Exception {
+        create(List.of(shared ? sharedSegment(TOPIC, 0) : segment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        var received = consumer.receive(SHORT);
+        Transaction txn = transaction();
+        segment.beforeAck = messageId -> {
+            throw new IllegalStateException("ack not issued");
+        };
+        assertThrows(IllegalStateException.class, () -> consumer.acknowledgeCumulative(received.id(), txn));
+        segment.beforeAck = messageId -> { };
+        consumer.acknowledgeCumulative(received.id(), txn);
+        assertEquals(shared ? segment.acked : segment.cumulativelyAcked, List.of(position(0, 0)),
+                "the ack must be issued when it is tried again");
+    }
+
+    @DataProvider
+    public Object[][] segmentIsShared() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** The release waits for each of the acks issued for one call, also if a later one can't be issued. */
+    @Test(timeOut = 60_000)
+    public void releaseWaitsForAllAcksOfATransactionalCall() throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0), segment(TOPIC, 1)));
+        SegmentConsumer released = segmentConsumer(0);
+        released.deliver(0);
+        released.deliver(1);
+        CompletableFuture<Void> firstAck = new CompletableFuture<>();
+        released.beforeAck = messageId -> {
+            released.ackResult = firstAck;
+            if (messageId.equals(position(0, 1))) {
+                throw new IllegalStateException("ack not issued");
+            }
+        };
+        consumer.receive(SHORT);
+        var last = consumer.receive(SHORT);
+        assertThrows(IllegalStateException.class, () -> consumer.acknowledgeCumulative(last.id(), transaction()));
+        assertEquals(released.acked, List.of(position(0, 0)));
+        assignmentListener.onAssignmentChange(List.of(segment(TOPIC, 1)), List.of());
+        runDrainPolls();
+        assertFalse(released.closed, "the segment was released while an ack was in flight");
+        firstAck.complete(null);
+        runDrainPolls();
+        assertTrue(released.closed, "the release must end once the acks have settled");
+    }
+
+    /** The broker rejects a position below one that the same transaction has already acked. */
+    @Test(timeOut = 60_000)
+    public void transactionalAcksOfASegmentAreIssuedInOrder() throws Exception {
+        create(List.of(segment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.deliver(1);
+        var first = consumer.receive(SHORT);
+        var second = consumer.receive(SHORT);
+        Transaction txn = transaction();
+        CountDownLatch issuing = new CountDownLatch(1);
+        segment.beforeAck = messageId -> {
+            if (messageId.equals(position(0, 0))) {
+                issuing.countDown();
+                await(resume);
+            }
+        };
+        Worker firstAck = start(() -> consumer.acknowledgeCumulative(first.id(), txn));
+        assertTrue(issuing.await(30, TimeUnit.SECONDS));
+        Worker secondAck = start(() -> consumer.acknowledgeCumulative(second.id(), txn));
+        while (secondAck.isAlive() && secondAck.getState() != Thread.State.BLOCKED) {
+            Thread.sleep(1);
+        }
+        resume.countDown();
+        firstAck.finish();
+        secondAck.finish();
+        assertEquals(segment.cumulativelyAcked, List.of(position(0, 0), position(0, 1)));
+    }
+
     /** A commit after the release says nothing about what the segment's next attachment has acked. */
     @Test(timeOut = 60_000)
     public void commitAfterTheReleaseDoesNotAffectTheNextAttachment() throws Exception {
@@ -393,6 +707,16 @@ public class ScalableStreamConsumerAckOwnershipTest {
         commitAction.get().run();
         consumer.acknowledgeCumulative(consumer.receive(SHORT).id());
         assertEquals(next.cumulativelyAcked, List.of(position(0, 0)), "the ack was taken for redundant");
+    }
+
+    private static Transaction transaction() {
+        return transaction(1);
+    }
+
+    private static Transaction transaction(long id) {
+        var v4Txn = mock(org.apache.pulsar.client.api.transaction.Transaction.class);
+        when(v4Txn.getTxnID()).thenReturn(new TxnID(0, id));
+        return new TransactionV5(v4Txn);
     }
 
     private ScalableStreamConsumer<byte[]> create(List<ActiveSegment> assignment) {

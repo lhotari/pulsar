@@ -19,14 +19,17 @@
 package org.apache.pulsar.client.impl.v5;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.PulsarClientException.TransactionConflictException;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
@@ -36,6 +39,9 @@ import org.apache.pulsar.common.util.FutureUtil;
 /**
  * One attachment of a {@link ScalableStreamConsumer} to a segment: the segment's v4 consumer, from its subscribe to its
  * close, and what has been delivered and acknowledged through it.
+ *
+ * <p>The object's monitor guards the state of the acks. It may be taken while holding the consumer's delivery lock, but
+ * not the other way around, and no ack is issued and no future completed while holding it.
  */
 final class SegmentAttachment<T> {
 
@@ -90,32 +96,57 @@ final class SegmentAttachment<T> {
     final CompletableFuture<Consumer<T>> consumer = new CompletableFuture<>();
     private CompletableFuture<Void> closeResult;
 
-    /** The number of messages delivered, and the latest one. Written while holding the delivery lock. */
-    private volatile long deliveredCount;
-    private volatile MessageId lastDelivered;
+    /** The number of messages delivered, and the latest one. */
+    private long deliveredCount;
+    private MessageId lastDelivered;
 
     /**
      * PIP-486: for bucket-shared segments — Key_Shared under the hood, where cumulative acks are not
-     * permitted — the ids delivered to this consumer and not yet acked, in delivery order. A cumulative
-     * ack is translated into individually acking every tracked id that was delivered up to the point where
-     * the vector was captured. Null for whole-segment (Exclusive) consumers, which ack cumulatively.
+     * permitted — the deliveries that the application hasn't tried to ack, by sequence. A cumulative ack is
+     * translated into individually acking each message delivered up to the point where the vector was captured.
      */
-    private final ConcurrentLinkedQueue<Delivery> unacked;
+    private final TreeMap<Long, TrackedMessage> unattempted = new TreeMap<>();
+    /** The deliveries whose ack has failed, which a later ack covers again. */
+    private final TreeMap<Long, TrackedMessage> failed = new TreeMap<>();
+    /** The messages of these deliveries, and of the acks in flight. */
+    private final Map<MessageId, TrackedMessage> trackedMessages = new HashMap<>();
 
-    private record Delivery(long sequence, MessageId messageId) {
+    /**
+     * A message of a shared segment. Deliveries of the same message share it until its ack has settled: the broker
+     * rejects a second ack in a transaction, which aborts the transaction. A message delivered after that needs an ack
+     * of its own, since the broker redelivers it if the first one didn't reach it, or its transaction was aborted.
+     */
+    private static final class TrackedMessage {
+        private final MessageId messageId;
+        private boolean ackInFlight;
+        /** Whether the deliveries that share this object need no ack any more. */
+        private boolean settled;
 
-        boolean isCoveredBy(SegmentPosition position) {
-            // A restored id doesn't know the order of delivery: all that is left is to compare the positions.
-            return position.attachment() != null ? sequence <= position.sequence()
-                    : messageId.compareTo(position.messageId()) <= 0;
+        TrackedMessage(MessageId messageId) {
+            this.messageId = messageId;
         }
     }
 
     /**
-     * PIP-486: for whole-segment (Exclusive) consumers, the highest position the application has
-     * cumulatively acked — the release drain barrier for segments without individual-ack tracking.
+     * PIP-486: for whole-segment (Exclusive) consumers, how far in the order of delivery the application has
+     * tried to ack — the release drain barrier for segments without individual-ack tracking. Counting deliveries
+     * makes a redelivered message count again, although its position was acked before.
      */
-    private MessageId lastCumulativeAcked;
+    private long ackedSequence;
+    /** The highest position acked with an id that doesn't know the order of delivery. */
+    private MessageId ackedWithoutSequence;
+
+    /**
+     * The acks issued and not yet settled. The release waits for these, so that the consumer is not closed while its
+     * acks are still in flight (a close racing an unapplied ack would redeliver messages the application already
+     * processed). Settling, not succeeding: a failed ack resolves to redelivery, which is the correct at-least-once
+     * outcome and must not wedge the release. An ack in a transaction settles without waiting for the transaction's
+     * end. A plain ack settles once the v4 consumer has it, which sends it before closing, unless the
+     * subscription is configured to wait for the broker's receipt.
+     */
+    private int acksInFlight;
+    /** Set in one step with finding everything acked, so that no ack is issued on a consumer about to be closed. */
+    private boolean acksClosed;
 
     /**
      * The highest position known to be cumulatively acked at the broker — a plain
@@ -126,7 +157,7 @@ final class SegmentAttachment<T> {
      * position afterwards still goes through. A backwards delivery (the broker redelivering after
      * a reconnect, seek or nack) bumps the generation, and a completion that captured an older one
      * is rejected rather than resurrecting a position the broker may never have received.
-     * {@link #lastCumulativeAcked} keeps recording every attempt, which is what the PIP-486
+     * {@link #ackedSequence} keeps recording every attempt, which is what the PIP-486
      * release drain compares against.
      */
     private AckWatermark cumulativeAckWatermark = new AckWatermark(0, null);
@@ -148,33 +179,23 @@ final class SegmentAttachment<T> {
      * watermark; on abort it never is, and the entry is pruned lazily by the next transactional
      * ack on the segment once the transaction is terminal.
      */
-    private final ConcurrentHashMap<TxnID, PendingTransactionalAck> pendingTransactionalAcks =
-            new ConcurrentHashMap<>();
+    private final Map<TxnID, PendingTransactionalAck> pendingTransactionalAcks = new HashMap<>();
 
     private record PendingTransactionalAck(Transaction txn, MessageId position) {
     }
 
     /**
-     * PIP-486: the broker acks issued while draining. The release barrier
-     * waits for these to settle, so the consumer is not closed while its acks are still in
-     * flight (a close racing an unapplied ack would redeliver messages the application already
-     * processed). Settling, not succeeding: a failed ack resolves to redelivery, which is the
-     * correct at-least-once outcome and must not wedge the release.
+     * Held while a transactional cumulative ack is checked and issued, so that the v4 consumer gets them in the order
+     * of their checks: the broker rejects a position below one that the same transaction has already acked, which
+     * aborts the transaction. The v4 consumer can still send them in another order while the transaction is being
+     * registered with the subscription. Taken before the monitor, never while holding it.
      */
-    private final ConcurrentLinkedQueue<CompletableFuture<?>> pendingDrainAcks = new ConcurrentLinkedQueue<>();
-
-    /**
-     * Guards the state of the cumulative acks, and serializes transactional-ack dedup decisions against watermark
-     * advances (plain-ack completions and transaction-commit promotions), so an ack is never issued for a position
-     * a just-completed ack or just-committed transaction already covered.
-     */
-    private final Object cumulativeAckLock = new Object();
+    private final Object transactionalIssueLock = new Object();
 
     SegmentAttachment(Owner owner, long segmentId, List<HashRange> bucketRanges) {
         this.token = new Token(owner, !bucketRanges.isEmpty());
         this.segmentId = segmentId;
         this.bucketRanges = bucketRanges;
-        this.unacked = bucketRanges.isEmpty() ? null : new ConcurrentLinkedQueue<>();
     }
 
     /**
@@ -182,18 +203,20 @@ final class SegmentAttachment<T> {
      *
      * @return the position to record in the vectors from this message on
      */
-    SegmentPosition recordDelivery(MessageId messageId) {
+    synchronized SegmentPosition recordDelivery(MessageId messageId) {
         if (lastDelivered != null && lastDelivered.compareTo(messageId) >= 0) {
             // Delivery went backwards: the broker is redelivering (reconnect, seek, nack).
             // Acks issued before it may never have reached the broker, so forget what this
             // segment has covered and let the application's re-acks through.
-            resetAckWatermark();
+            cumulativeAckWatermark = new AckWatermark(cumulativeAckWatermark.generation() + 1, null);
+            ackedWithoutSequence = null;
         }
         lastDelivered = messageId;
-        long sequence = deliveredCount + 1;
-        deliveredCount = sequence;
-        if (unacked != null) {
-            unacked.add(new Delivery(sequence, messageId));
+        long sequence = ++deliveredCount;
+        if (token.shared) {
+            unattempted.put(sequence, trackedMessages.computeIfAbsent(messageId, TrackedMessage::new));
+        } else if (ackedWithoutSequence != null && ackedWithoutSequence.compareTo(messageId) >= 0) {
+            ackedSequence = sequence;
         }
         return new SegmentPosition(messageId, token, sequence);
     }
@@ -210,60 +233,144 @@ final class SegmentAttachment<T> {
             // redelivered. In between, other consumers may have owned the segment, or a part of it.
             return;
         }
-        if (unacked != null) {
+        if (token.shared) {
             ackTrackedUpTo(position, txn);
         } else if (txn != null) {
-            ackCumulativelyInTransaction(position.messageId(), txn);
+            ackCumulativelyInTransaction(position, txn);
         } else {
-            ackCumulatively(position.messageId(), afterPlainAckIssuedHook);
+            ackCumulatively(position, afterPlainAckIssuedHook);
         }
     }
 
-    private void ackCumulatively(MessageId position, Runnable afterIssuedHook) {
+    private void ackCumulatively(SegmentPosition position, Runnable afterIssuedHook) {
         long generation;
-        synchronized (cumulativeAckLock) {
+        synchronized (this) {
+            if (acksClosed) {
+                return;
+            }
+            recordCumulativeAck(position);
             // The vector names every segment on every message, so all but the message's own
             // segment usually repeat a position an earlier ack already covered. Skip those
             // rather than issuing one v4 cumulative ack per segment per message.
-            if (cumulativeAckWatermark.covers(position)) {
+            if (cumulativeAckWatermark.covers(position.messageId())) {
                 return;
             }
             generation = cumulativeAckWatermark.generation();
-            recordCumulativeAck(position);
+            acksInFlight++;
         }
-        CompletableFuture<Void> ack = consumer.thenCompose(c -> c.acknowledgeCumulativeAsync(position));
+        CompletableFuture<Void> ack = consumer.thenCompose(c -> c.acknowledgeCumulativeAsync(position.messageId()));
         if (afterIssuedHook != null) {
             afterIssuedHook.run();
         }
-        ack.thenRun(() -> advanceAckWatermark(generation, position));
-        trackDrainAck(ack);
+        ack.whenComplete((__, ex) -> {
+            synchronized (this) {
+                if (ex == null) {
+                    advanceAckWatermark(generation, position.messageId());
+                }
+                acksInFlight--;
+            }
+        });
     }
 
     private void ackTrackedUpTo(SegmentPosition position, Transaction txn) {
-        // Concurrent acks may race on an id; individually re-acking an already-acked id is a harmless no-op.
-        List<MessageId> toAck = new ArrayList<>();
-        for (var it = unacked.iterator(); it.hasNext();) {
-            var delivery = it.next();
-            if (delivery.isCoveredBy(position)) {
-                it.remove();
-                toAck.add(delivery.messageId());
-            } else if (position.attachment() != null) {
-                break;
+        TreeMap<Long, TrackedMessage> deliveries;
+        synchronized (this) {
+            if (acksClosed) {
+                return;
             }
+            deliveries = takeCovered(failed, position, takeCovered(unattempted, position, null));
+            if (deliveries == null) {
+                return;
+            }
+            acksInFlight++;
         }
-        if (toAck.isEmpty()) {
+        if (txn == null) {
+            List<MessageId> messageIds = new ArrayList<>(deliveries.size());
+            deliveries.values().forEach(message -> messageIds.add(message.messageId));
+            consumer.thenCompose(c -> c.acknowledgeAsync(messageIds))
+                    .whenComplete((__, ex) -> settle(deliveries, messageId -> ex != null));
             return;
         }
-        trackDrainAck(consumer.thenCompose(c -> {
-            if (txn == null) {
-                return c.acknowledgeAsync(toAck);
+        Map<MessageId, CompletableFuture<Void>> acks = new HashMap<>();
+        var issueFailure = new AtomicReference<RuntimeException>();
+        consumer.thenCompose(c -> {
+            for (TrackedMessage message : deliveries.values()) {
+                try {
+                    acks.put(message.messageId, c.acknowledgeAsync(message.messageId, txn));
+                } catch (RuntimeException e) {
+                    // The acks issued before it are still in flight.
+                    issueFailure.set(e);
+                    break;
+                }
             }
-            List<CompletableFuture<Void>> acks = new ArrayList<>(toAck.size());
-            for (var msgId : toAck) {
-                acks.add(c.acknowledgeAsync(msgId, txn));
-            }
-            return FutureUtil.waitForAll(acks);
+            // Completes once all of them have settled, also if one has failed.
+            return FutureUtil.waitForAll(acks.values());
+        }).whenComplete((__, ex) -> settle(deliveries, messageId -> {
+            var ack = acks.get(messageId);
+            return ack == null || isRetryable(ack);
         }));
+        throwIfNotIssued(issueFailure);
+    }
+
+    /**
+     * Remove the deliveries that an ack of the position covers, and add those to {@code taken} whose message needs an
+     * ack. The others are done with: an ack of the message is in flight or has settled. If the one in flight fails,
+     * its own delivery is acked again. Called with the monitor held.
+     */
+    private static TreeMap<Long, TrackedMessage> takeCovered(TreeMap<Long, TrackedMessage> deliveries,
+                                                             SegmentPosition position,
+                                                             TreeMap<Long, TrackedMessage> taken) {
+        // A restored id doesn't know the order of delivery: all that is left is to compare the positions.
+        boolean bySequence = position.attachment() != null;
+        var candidates = bySequence ? deliveries.headMap(position.sequence(), true) : deliveries;
+        for (var it = candidates.entrySet().iterator(); it.hasNext();) {
+            var delivery = it.next();
+            long sequence = delivery.getKey();
+            TrackedMessage message = delivery.getValue();
+            if (!bySequence && message.messageId.compareTo(position.messageId()) > 0) {
+                continue;
+            }
+            it.remove();
+            if (!message.ackInFlight && !message.settled) {
+                message.ackInFlight = true;
+                if (taken == null) {
+                    taken = new TreeMap<>();
+                }
+                taken.put(sequence, message);
+            }
+        }
+        return taken;
+    }
+
+    /**
+     * Whether to ack the message again after an ack in a transaction. Not after a conflict: the broker reports one
+     * for a message that is acked, or in a transaction, whose abort redelivers it. It would reject the next ack too.
+     */
+    private static boolean isRetryable(CompletableFuture<Void> ack) {
+        return FutureUtil.getException(ack)
+                .map(ex -> !(FutureUtil.unwrapCompletionException(ex) instanceof TransactionConflictException))
+                .orElse(false);
+    }
+
+    /** An ack that wasn't issued isn't known to the transaction, so the caller has to know that it is missing. */
+    private static void throwIfNotIssued(AtomicReference<RuntimeException> issueFailure) {
+        RuntimeException e = issueFailure.get();
+        if (e != null) {
+            throw e;
+        }
+    }
+
+    private synchronized void settle(Map<Long, TrackedMessage> deliveries, Predicate<MessageId> needsAnotherAck) {
+        deliveries.forEach((sequence, message) -> {
+            message.ackInFlight = false;
+            if (needsAnotherAck.test(message.messageId)) {
+                failed.put(sequence, message);
+            } else {
+                message.settled = true;
+                trackedMessages.remove(message.messageId);
+            }
+        });
+        acksInFlight--;
     }
 
     /**
@@ -276,42 +383,77 @@ final class SegmentAttachment<T> {
      * confirms the commit. An abort (or timeout) never promotes it, so the position stays
      * ackable by a later transaction.
      */
-    private void ackCumulativelyInTransaction(MessageId position, Transaction txn) {
-        synchronized (cumulativeAckLock) {
-            if (cumulativeAckWatermark.covers(position)) {
-                return;
+    private void ackCumulativelyInTransaction(SegmentPosition position, Transaction txn) {
+        MessageId messageId = position.messageId();
+        CompletableFuture<Void> ack;
+        var issueFailure = new AtomicReference<RuntimeException>();
+        synchronized (transactionalIssueLock) {
+            long generation;
+            PendingTransactionalAck previous;
+            synchronized (this) {
+                if (acksClosed) {
+                    return;
+                }
+                recordCumulativeAck(position);
+                if (cumulativeAckWatermark.covers(messageId)) {
+                    return;
+                }
+                generation = cumulativeAckWatermark.generation();
+                // Entries of terminal transactions are dead weight: a committed one's position was
+                // promoted into the watermark by its commit action, an aborted one's must not dedup
+                // anything. Prune them here so the map only ever holds open transactions.
+                pendingTransactionalAcks.values().removeIf(pending -> isTerminal(pending.txn().getState()));
+                previous = pendingTransactionalAcks.get(txn.getTxnID());
+                if (previous != null && previous.position().compareTo(messageId) >= 0) {
+                    return;
+                }
+                pendingTransactionalAcks.put(txn.getTxnID(), new PendingTransactionalAck(txn, messageId));
+                acksInFlight++;
             }
-            long generation = cumulativeAckWatermark.generation();
-            // Entries of terminal transactions are dead weight: a committed one's position was
-            // promoted into the watermark by its commit action, an aborted one's must not dedup
-            // anything. Prune them here so the map only ever holds open transactions.
-            pendingTransactionalAcks.values().removeIf(pending -> isTerminal(pending.txn().getState()));
-            var pending = pendingTransactionalAcks.get(txn.getTxnID());
-            if (pending != null && pending.position().compareTo(position) >= 0) {
-                return;
-            }
-            pendingTransactionalAcks.put(txn.getTxnID(), new PendingTransactionalAck(txn, position));
-            recordCumulativeAck(position);
             // Register the commit promotion before issuing the ack, so commit cannot overtake
             // the registration. The promotion additionally requires the ack itself to have
             // completed successfully: if the segment consumer never became ready the ack was
             // never registered as a transaction operation, commit can still succeed, and the
-            // position must not be recorded as acked.
+            // position must not be recorded as acked. It belongs to this attachment, whenever the commit comes.
             var ackFutureRef = new AtomicReference<CompletableFuture<Void>>();
             if (txn instanceof TransactionImpl txnImpl) {
                 txnImpl.registerCommitAction(() -> {
-                    pendingTransactionalAcks.remove(txn.getTxnID());
                     var ackFuture = ackFutureRef.get();
-                    if (ackFuture != null && ackFuture.isDone()
-                            && !ackFuture.isCompletedExceptionally() && !ackFuture.isCancelled()) {
-                        advanceAckWatermark(generation, position);
+                    synchronized (this) {
+                        pendingTransactionalAcks.remove(txn.getTxnID());
+                        if (ackFuture != null && ackFuture.isDone() && !ackFuture.isCompletedExceptionally()) {
+                            advanceAckWatermark(generation, messageId);
+                        }
                     }
                 });
             }
-            CompletableFuture<Void> ack = consumer.thenCompose(c -> c.acknowledgeCumulativeAsync(position, txn));
+            // A message is only delivered once the consumer is there, so this registers the ack with the transaction
+            // before returning, and before the application can commit.
+            ack = consumer.thenCompose(c -> {
+                try {
+                    return c.acknowledgeCumulativeAsync(messageId, txn);
+                } catch (RuntimeException e) {
+                    issueFailure.set(e);
+                    throw e;
+                }
+            });
             ackFutureRef.set(ack);
-            trackDrainAck(ack);
+            if (issueFailure.get() != null) {
+                synchronized (this) {
+                    if (previous != null) {
+                        pendingTransactionalAcks.put(txn.getTxnID(), previous);
+                    } else {
+                        pendingTransactionalAcks.remove(txn.getTxnID());
+                    }
+                }
+            }
         }
+        ack.whenComplete((__, ex) -> {
+            synchronized (this) {
+                acksInFlight--;
+            }
+        });
+        throwIfNotIssued(issueFailure);
     }
 
     private static boolean isTerminal(Transaction.State state) {
@@ -321,10 +463,18 @@ final class SegmentAttachment<T> {
                 || state == Transaction.State.TIME_OUT;
     }
 
-    /** Guarded by {@link #cumulativeAckLock}. */
-    private void recordCumulativeAck(MessageId position) {
-        if (lastCumulativeAcked == null || lastCumulativeAcked.compareTo(position) < 0) {
-            lastCumulativeAcked = position;
+    /** Record how far the application has tried to ack. Called with the monitor held. */
+    private void recordCumulativeAck(SegmentPosition position) {
+        if (position.attachment() != null) {
+            ackedSequence = Math.max(ackedSequence, position.sequence());
+            return;
+        }
+        MessageId messageId = position.messageId();
+        if (ackedWithoutSequence == null || ackedWithoutSequence.compareTo(messageId) < 0) {
+            ackedWithoutSequence = messageId;
+        }
+        if (lastDelivered != null && messageId.compareTo(lastDelivered) >= 0) {
+            ackedSequence = deliveredCount;
         }
     }
 
@@ -332,55 +482,35 @@ final class SegmentAttachment<T> {
      * A cumulative ack is now durable at the broker (a plain ack completed, or a transactional
      * ack's transaction committed): record its position for the deduplication, unless the
      * segment's delivery restarted since the ack was issued — the broker may never have received
-     * it, so the application's re-ack must go through.
+     * it, so the application's re-ack must go through. Called with the monitor held.
      */
     private void advanceAckWatermark(long issuedIn, MessageId position) {
-        synchronized (cumulativeAckLock) {
-            if (cumulativeAckWatermark.generation() == issuedIn && !cumulativeAckWatermark.covers(position)) {
-                cumulativeAckWatermark = new AckWatermark(issuedIn, position);
-            }
+        if (cumulativeAckWatermark.generation() == issuedIn && !cumulativeAckWatermark.covers(position)) {
+            cumulativeAckWatermark = new AckWatermark(issuedIn, position);
         }
     }
 
     /**
-     * Forget what plain acks have covered and start a new delivery generation, so
-     * completions of acks issued before this point can no longer count.
+     * PIP-486: end the drain if the application has acked everything it was handed, and these acks have settled. No
+     * ack is accepted from then on: what the application acks again is either acked or redelivered.
+     *
+     * @return whether the consumer can be closed
      */
-    private void resetAckWatermark() {
-        synchronized (cumulativeAckLock) {
-            cumulativeAckWatermark = new AckWatermark(cumulativeAckWatermark.generation() + 1, null);
+    synchronized boolean closeAcksIfDrained() {
+        if (acksInFlight == 0 && (token.shared ? unattempted.isEmpty() : ackedSequence == deliveredCount)) {
+            acksClosed = true;
         }
+        return acksClosed;
     }
 
-    private void trackDrainAck(CompletableFuture<?> ackFuture) {
-        if (state == State.DRAINING) {
-            pendingDrainAcks.add(ackFuture.exceptionally(ex -> null));
-        }
-    }
-
-    /**
-     * Whether everything handed to the application has been acked:
-     * bucket-shared segments track individual ids; whole (Exclusive) segments compare the
-     * cumulative-ack high-water mark against the latest delivered position. Additionally, every
-     * broker ack issued during the drain must have settled, so the close cannot overtake an ack
-     * still in flight.
-     */
-    boolean isDrained() {
-        for (var ack : pendingDrainAcks) {
-            if (!ack.isDone()) {
-                return false;
-            }
-        }
-        if (unacked != null) {
-            return unacked.isEmpty();
-        }
-        MessageId latestDelivered = lastDelivered;
-        if (latestDelivered == null) {
-            return true; // nothing was ever handed to the application
-        }
-        synchronized (cumulativeAckLock) {
-            return lastCumulativeAcked != null && lastCumulativeAcked.compareTo(latestDelivered) >= 0;
-        }
+    /** End this attachment. Called with the consumer's delivery lock held. */
+    synchronized void retire() {
+        state = State.RETIRED;
+        acksClosed = true;
+        pendingTransactionalAcks.clear();
+        unattempted.clear();
+        failed.clear();
+        trackedMessages.clear();
     }
 
     /**

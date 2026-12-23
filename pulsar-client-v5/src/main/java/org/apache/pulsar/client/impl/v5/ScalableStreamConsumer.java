@@ -583,7 +583,7 @@ final class ScalableStreamConsumer<T>
                 attachment.state = SegmentAttachment.State.DRAINING;
             }
         }
-        return awaitReleaseDrained(attachment, 0, false)
+        return awaitReleaseDrained(attachment)
                 .thenCompose(__ -> attachment.closeConsumer())
                 .whenComplete((__, ___) -> retire(attachment));
     }
@@ -596,29 +596,26 @@ final class ScalableStreamConsumer<T>
         attachments.remove(attachment.segmentId, attachment);
     }
 
-    /** End what an attachment delivers. Called with {@link #deliveryLock} held. */
+    /** End what an attachment delivers and accepts acks for. Called with {@link #deliveryLock} held. */
     private void endDelivery(SegmentAttachment<T> attachment) {
-        attachment.state = SegmentAttachment.State.RETIRED;
+        attachment.retire();
         var position = latestDelivered.get(attachment.segmentId);
         if (position != null && position.attachment() == attachment.token) {
             latestDelivered.remove(attachment.segmentId);
         }
     }
 
-    /**
-     * Poll until the segment's delivered messages are all acked (or this consumer closes). The
-     * barrier must hold on two consecutive polls: a receive that raced the drain's start can
-     * publish one more message to the tracking maps microseconds after a first check read them,
-     * and the 50ms-later confirmation is far past that window.
-     */
-    private CompletableFuture<Void> awaitReleaseDrained(SegmentAttachment<T> attachment, int pollCount,
-                                                        boolean drainedOnPreviousPoll) {
-        if (closed) {
-            return CompletableFuture.completedFuture(null);
-        }
-        boolean drained = attachment.state == SegmentAttachment.State.RETIRED || attachment.isDrained();
-        if (drained && drainedOnPreviousPoll) {
-            return CompletableFuture.completedFuture(null);
+    /** Poll until the segment's delivered messages are all acked (or this consumer closes). */
+    private CompletableFuture<Void> awaitReleaseDrained(SegmentAttachment<T> attachment) {
+        CompletableFuture<Void> drained = new CompletableFuture<>();
+        pollReleaseDrained(attachment, 0, drained);
+        return drained;
+    }
+
+    private void pollReleaseDrained(SegmentAttachment<T> attachment, int pollCount, CompletableFuture<Void> drained) {
+        if (closed || attachment.closeAcksIfDrained()) {
+            drained.complete(null);
+            return;
         }
         if (pollCount > 0 && pollCount % 200 == 0) {
             // ~every 10s at the 50ms poll interval: make a stalled release observable.
@@ -626,17 +623,10 @@ final class ScalableStreamConsumer<T>
                     .log("Still waiting for the application to ack the segment's messages "
                             + "before releasing it");
         }
-        CompletableFuture<Void> result = new CompletableFuture<>();
-        scheduler().schedule(() -> awaitReleaseDrained(attachment, pollCount + 1, drained)
-                        .whenComplete((__, ex) -> {
-                            if (ex != null) {
-                                result.completeExceptionally(ex);
-                            } else {
-                                result.complete(null);
-                            }
-                        }),
-                50, TimeUnit.MILLISECONDS);
-        return result;
+        scheduler().schedule(() -> {
+            pollReleaseDrained(attachment, pollCount + 1, drained);
+            return null;
+        }, 50, TimeUnit.MILLISECONDS);
     }
 
     /** Attach a segment that isn't attached, unless this consumer is closed. */
