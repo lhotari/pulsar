@@ -29,6 +29,7 @@ import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.async.AsyncTransaction;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.FutureUtil;
 
 /**
@@ -227,11 +228,16 @@ final class TransactionV5 implements Transaction {
      * Register a segment topic with the transaction, once for all producers. Started in the common pool: the
      * coordinator client can block the calling thread, which may hold a producer's lock or be the one that has to
      * handle the coordinator's responses.
+     *
+     * <p>Fails for a regular topic. The coordinator of V5 transactions doesn't notify such a topic of a commit or an
+     * abort, so a message that the topic took would never be delivered, nor would the ones behind it.
      */
     CompletableFuture<Void> registerTopic(String topic) {
-        return registeredTopics.computeIfAbsent(topic, __ -> CompletableFuture
-                .supplyAsync(() -> v4Transaction.registerProducedTopic(topic))
-                .thenCompose(registration -> registration));
+        return registeredTopics.computeIfAbsent(topic, __ -> TopicName.get(topic).isSegment()
+                ? CompletableFuture.supplyAsync(() -> v4Transaction.registerProducedTopic(topic))
+                        .thenCompose(registration -> registration)
+                : CompletableFuture.failedFuture(new PulsarClientException("Can't send a message to " + topic
+                        + " in a transaction: it is not a scalable topic, which transactions of the V5 client need")));
     }
 
     /** The failure of an operation that this transaction doesn't take any more. */

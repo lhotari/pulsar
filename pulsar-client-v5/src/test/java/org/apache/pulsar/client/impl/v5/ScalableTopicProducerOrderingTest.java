@@ -95,11 +95,15 @@ public class ScalableTopicProducerOrderingTest {
 
     private static final TopicName TOPIC = TopicName.get("topic://public/default/ordering-test");
 
+    private static final String REGULAR_TOPIC = "persistent://public/default/ordering-test";
+
     private static final ClientSegmentLayout L0 = layout(0);
     private static final ClientSegmentLayout L1 = layout(1);
     private static final ClientSegmentLayout L2 = layout(2);
     /** L2 with its segments 3, 4 and 2 merged into segment 9. */
     private static final ClientSegmentLayout ALL_MERGED = layout(3);
+    /** A regular topic, which the split of {@link #L1} migrates to a scalable topic. */
+    private static final ClientSegmentLayout REGULAR = regularTopicLayout();
     private static final ClientSegmentLayout MERGED = mergedLayout(false);
     private static final ClientSegmentLayout MERGED_THEN_SPLIT = mergedLayout(true);
 
@@ -115,6 +119,8 @@ public class ScalableTopicProducerOrderingTest {
     private final List<Sent> sent = Collections.synchronizedList(new ArrayList<>());
     private final Set<Long> closedSegments = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> segmentIds = new HashMap<>();
+    /** Whether segment 0 is the regular topic of {@link #REGULAR}. */
+    private boolean regularTopic;
     private final List<TestTimeout> sendTimeouts = new ArrayList<>();
     private TestExecutor dispatchExecutor;
     private ExecutorService completionExecutor;
@@ -151,6 +157,7 @@ public class ScalableTopicProducerOrderingTest {
                 segmentIds.put(segment.attachTopicName(), segment.segmentId());
             }
         }
+        regularTopic = false;
         dispatchExecutor = new TestExecutor();
         completionExecutor = MoreExecutors.newDirectExecutorService();
         memory = new MemoryLimitController(64 * 1024 * 1024);
@@ -175,7 +182,8 @@ public class ScalableTopicProducerOrderingTest {
         when(external.getExecutor()).thenReturn(completionExecutor);
         when(v4.createSegmentProducerAsync(any(), any())).thenAnswer(invocation -> {
             ProducerConfigurationData conf = invocation.getArgument(0);
-            return CompletableFuture.completedFuture(segmentProducer(segmentIds.get(conf.getTopicName())));
+            return CompletableFuture.completedFuture(segmentProducer(conf.getTopicName().equals(REGULAR_TOPIC)
+                    ? 0 : segmentIds.get(conf.getTopicName())));
         });
         when(v4.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
         client = new PulsarClientV5(v4, "test", null);
@@ -1547,7 +1555,68 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    /** The coordinator of the transaction doesn't notify regular topics, so none may get such a message. */
+    @Test
+    public void aSendInATransactionToARegularTopicFails() {
+        regularTopic = true;
+        create(REGULAR);
+        var test = new TestTransaction();
+        var a = send(KEY_A, "a");
+        var b = send(KEY_A, "b", test);
+        var c = send(KEY_A, "c");
+        assertThat(b).failsWithin(10, TimeUnit.SECONDS).withThrowableThat().withMessageContaining(REGULAR_TOPIC);
+        awaitValues(0, "a", "c");
+        completeAll();
+        assertThat(a).isCompleted();
+        assertThat(c).isCompleted();
+        assertConflict(test.txn.async().commit());
+        verify(test.coordinator, never()).addPublishPartitionToTxnAsync(any(), any());
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The message waits behind one that the regular topic hasn't acknowledged when the topic is migrated. */
+    @Test
+    public void aSendInATransactionThatIsHeldDuringAMigrationGoesToTheScalableTopic() {
+        regularTopic = true;
+        create(REGULAR);
+        send(KEY_A, "a");
+        applyLayout(L1, REGULAR);
+        var test = new TestTransaction();
+        var b = send(KEY_A, "b", test);
+        var commit = test.txn.async().commit();
+        complete(0, null);
+        awaitValues(1, "b");
+        completeAll();
+        assertThat(segmentOf(b)).isEqualTo(1);
+        assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
+    }
+
+    /** The message was routed to the regular topic, whose producer isn't ready before the migration. */
+    @Test
+    public void aSendInATransactionThatWaitsForARegularTopicsProducerFollowsTheMigration() {
+        regularTopic = true;
+        create(REGULAR);
+        var creation = new CompletableFuture<Producer<String>>();
+        doAnswer(invocation -> {
+            ProducerConfigurationData conf = invocation.getArgument(0);
+            return conf.getTopicName().equals(REGULAR_TOPIC) ? creation
+                    : CompletableFuture.completedFuture(segmentProducer(segmentIds.get(conf.getTopicName())));
+        }).when(v4).createSegmentProducerAsync(any(), any());
+        var test = new TestTransaction();
+        var a = send(KEY_A, "a", test);
+        applyLayout(L1, REGULAR);
+        creation.complete(segmentProducer(0));
+        awaitValues(1, "a");
+        completeAll();
+        assertThat(segmentOf(a)).isEqualTo(1);
+        assertThat(values(0)).isEmpty();
+        assertThat(test.txn.async().commit()).succeedsWithin(10, TimeUnit.SECONDS);
+    }
+
     private String segmentTopic(long segmentId) {
+        if (regularTopic && segmentId == 0) {
+            return REGULAR_TOPIC;
+        }
         return segmentIds.entrySet().stream().filter(entry -> entry.getValue() == segmentId)
                 .findFirst().orElseThrow().getKey();
     }
@@ -1836,6 +1905,13 @@ public class ScalableTopicProducerOrderingTest {
             merged.addParentId(4);
             merged.addParentId(2);
         }
+        return ClientSegmentLayout.fromProto(dag, TOPIC);
+    }
+
+    private static ClientSegmentLayout regularTopicLayout() {
+        ScalableTopicDAG dag = new ScalableTopicDAG().setEpoch(0);
+        dag.addSegment().setSegmentId(0).setHashStart(0).setHashEnd(0xffff).setState(SegmentState.ACTIVE)
+                .setCreatedAtEpoch(0).setLegacyTopicName(REGULAR_TOPIC);
         return ClientSegmentLayout.fromProto(dag, TOPIC);
     }
 
