@@ -433,10 +433,13 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
          */
         final CompletableFuture<MessageId> synchronousResult;
         /**
-         * Completed when an async send with a sequence ID set by the application is over: it is still sent
-         * after the caller has completed {@link #userFuture}, and flush waits for that. Null for others.
+         * Completed when an async send with a sequence ID set by the application, or in a transaction, is over:
+         * it is still sent after the caller has completed {@link #userFuture}, and flush waits for that. Null
+         * for others.
          */
         final CompletableFuture<MessageId> settled;
+        /** The transaction that counts this send as pending, until it is settled. Set before it is dispatched. */
+        TransactionV5 registeredTxn;
         /** Cancelled on every terminal path, including close and successful acknowledgement. */
         final AtomicReference<Timeout> timeout = new AtomicReference<>();
         /** The current dispatch attempt, whose queued callbacks must not retain a finished send. */
@@ -482,7 +485,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             this.txn = txn;
             this.userFuture = userFuture;
             this.synchronousResult = synchronous ? new CompletableFuture<>() : null;
-            this.settled = sequenceId != null && !synchronous ? new CompletableFuture<>() : null;
+            this.settled = (sequenceId != null || txn != null) && !synchronous ? new CompletableFuture<>() : null;
             this.order = order;
         }
     }
@@ -802,8 +805,28 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             inFlightSends.add(settled);
             settled.whenComplete((__, ___) -> inFlightSends.remove(settled));
         }
+        if (send.txn != null && !registerWithTransaction(send)) {
+            return;
+        }
         scheduleSendTimeout(send);
         dispatchSend(send, NOT_RELEASED);
+    }
+
+    /** From here on, a commit waits for the send, wherever it waits itself; fails the send if that's too late. */
+    private boolean registerWithTransaction(PendingSend<T> send) {
+        Exception failure;
+        try {
+            TransactionV5 txn = TransactionV5.of(send.txn);
+            if (txn.registerSend()) {
+                send.registeredTxn = txn;
+                return true;
+            }
+            failure = txn.notOpen();
+        } catch (IllegalArgumentException e) {
+            failure = e;
+        }
+        failWithWaitingSends(send, failure);
+        return false;
     }
 
     /**
@@ -1583,6 +1606,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         Throwable failure = sendFailure != null ? V5ExceptionMappings.toV5Exception(sendFailure) : null;
         untrack(send);
         releaseAll(send);
+        if (send.registeredTxn != null) {
+            // Before the caller's future: a commit called from its continuation must not wait for this send.
+            send.registeredTxn.sendSettled(failure != null);
+        }
         if (send.synchronousResult != null) {
             complete(send.synchronousResult, messageId, failure);
             return;
@@ -1652,13 +1679,13 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * A caller that completed the future on its own (cancelled it, or timed it out) is no longer
      * waiting for the send: drop it, and give the reservation back. Not with a sequence ID set by the
      * application, which may send it again: that needs this one to be stored in its place, before the
-     * later ones, as a v4 producer does.
+     * later ones, as a v4 producer does. And not in a transaction, whose commit would succeed without it.
      */
     private boolean abandonIfDone(PendingSend<T> send) {
         if (send.finished.get()) {
             return true;
         }
-        if (!send.userFuture.isDone() || send.sequenceId != null) {
+        if (!send.userFuture.isDone() || send.sequenceId != null || send.txn != null) {
             return false;
         }
         finish(send, null, null);

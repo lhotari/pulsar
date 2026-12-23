@@ -60,7 +60,9 @@ import org.apache.pulsar.client.api.PulsarClientException.NotAllowedException;
 import org.apache.pulsar.client.api.PulsarClientException.NotFoundException;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerFencedException;
 import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
+import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.v5.PulsarClientException.TimeoutException;
+import org.apache.pulsar.client.api.v5.PulsarClientException.TransactionConflictException;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.MemoryLimitController;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -1095,6 +1097,126 @@ public class ScalableTopicProducerOrderingTest {
         }
     }
 
+    /** The caller ends its futures; the messages belong to the transaction all the same. */
+    @Test
+    public void aCommitWaitsForHeldSendsWhoseFuturesTheCallerHasCompleted() {
+        create(L0);
+        send(KEY_A, "a");
+        applyLayout(L1, L0);
+        var test = new TestTransaction();
+        send(KEY_A, "b", test).cancel(false);
+        send(KEY_A, "c", test).complete(null);
+        var flushed = producer.flushAsync();
+        assertThat(producer.waitingSendCount()).isEqualTo(2);
+        var commit = test.txn.async().commit();
+        assertThat(commit).isNotDone();
+
+        complete(0, null);
+        assertThat(values(1)).containsExactly("b", "c");
+        assertThat(commit).isNotDone();
+        assertThat(flushed).isNotDone();
+        completeAll();
+        assertThat(flushed).isCompleted();
+        assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aCommitFailsIfAHeldSendFails() throws Exception {
+        create(L0, 1000);
+        send(KEY_A, "a");
+        applyLayout(L1, L0);
+        var test = new TestTransaction();
+        var b = send(KEY_A, "b", test);
+        var commit = test.txn.async().commit();
+        fire(sendTimeouts.get(1));
+        assertTimedOut(b);
+        assertConflict(commit);
+        assertThat(test.txn.state()).isEqualTo(org.apache.pulsar.client.api.v5.Transaction.State.ABORTED);
+    }
+
+    /** The segment's producer is never created and there is no send timeout. */
+    @Test
+    public void theTimeoutOfTheTransactionEndsACommitWhoseSendNeverEnds() {
+        create(L0, 0);
+        doAnswer(__ -> new CompletableFuture<>()).when(v4).createSegmentProducerAsync(any(), any());
+        var test = new TestTransaction();
+        var a = send(KEY_A, "a", test);
+        var commit = test.txn.async().commit();
+        assertThat(commit).isNotDone();
+        test.timeOut();
+        assertConflict(commit);
+        assertThat(a).isNotDone();
+        producer.closeAsync();
+        assertClosedFailure(a);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aSynchronousSendThatIsHeldBelongsToTheCommit() throws Exception {
+        create(L0);
+        send(KEY_A, "a");
+        applyLayout(L1, L0);
+        var test = new TestTransaction();
+        var sentB = new CompletableFuture<Void>();
+        Thread caller = new Thread(() -> {
+            try {
+                producer.sendInternal(KEY_A, "b", null, null, null, null, null, null, test.txn);
+                sentB.complete(null);
+            } catch (Exception e) {
+                sentB.completeExceptionally(e);
+            }
+        });
+        caller.start();
+        Awaitility.await().until(() -> producer.waitingSendCount() == 1);
+        var commit = test.txn.async().commit();
+        complete(0, null);
+        assertThat(values(1)).containsExactly("b");
+        assertThat(commit).isNotDone();
+        completeAll();
+        assertThat(sentB).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
+        caller.join(10_000);
+    }
+
+    @Test
+    public void aSendAfterTheCommitStartedIsRefused() {
+        create(L0);
+        var test = new TestTransaction();
+        send(KEY_A, "a", test);
+        var commit = test.txn.async().commit();
+        var b = send(KEY_A, "b", test);
+        assertThat(b).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
+                .havingCause().isInstanceOf(TransactionConflictException.class);
+        completeAll();
+        assertThat(commit).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(values(0)).containsExactly("a");
+        assertThat(producer.inFlightSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aCommitFromTheContinuationOfItsLastSendDoesNotWaitForItself() {
+        create(L0);
+        var test = new TestTransaction();
+        var committed = send(KEY_A, "a", test).thenAccept(__ ->
+                assertThat(test.txn.async().commit()).succeedsWithin(10, TimeUnit.SECONDS));
+        completeAll();
+        assertThat(committed).isCompleted();
+    }
+
+    private static void assertConflict(CompletableFuture<Void> commit) {
+        assertThat(commit).failsWithin(10, TimeUnit.SECONDS).withThrowableThat()
+                .havingCause().isInstanceOf(TransactionConflictException.class);
+    }
+
+    private CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send(String key, String value,
+                                                                              TestTransaction test) {
+        var future = producer.sendInternalAsync(key, value, null, null, null, null, null, null, test.txn);
+        dispatchExecutor.runAll();
+        return future;
+    }
+
     private static void recordFailure(CompletableFuture<?> send, String value, List<String> failures) {
         send.whenComplete((__, failure) -> {
             if (failure != null) {
@@ -1203,6 +1325,7 @@ public class ScalableTopicProducerOrderingTest {
     @SuppressWarnings("unchecked")
     private Producer<String> segmentProducer(long segmentId) {
         Producer<String> producer = mock(Producer.class);
+        when(producer.newMessage(any(Transaction.class))).thenAnswer(__ -> producer.newMessage());
         when(producer.newMessage()).thenAnswer(__ -> {
             Runnable action = whileBuilding;
             whileBuilding = null;

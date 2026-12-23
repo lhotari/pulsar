@@ -23,29 +23,47 @@ import java.util.concurrent.ExecutionException;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.async.AsyncTransaction;
+import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 
 /**
  * V5 {@link Transaction} that wraps a v4 {@code org.apache.pulsar.client.api.transaction.Transaction}.
- * Per-message and per-ack hand-off uses the underlying v4 instance via {@link #v4Transaction()}.
+ * Per-message and per-ack hand-off uses the underlying v4 instance via {@link #unwrap}.
+ *
+ * <p>The v4 transaction learns of a message when it is handed to a segment's producer. Until then, the message can
+ * wait in the V5 producer, for the segment's producer to be created or for a new layout. So this class counts the
+ * sends itself, from the call on, and a commit waits for them before it goes to the v4 transaction. That one stays
+ * open in the meantime, as it wouldn't take these messages otherwise, and its timeout keeps running.
  */
 final class TransactionV5 implements Transaction {
 
-    private final org.apache.pulsar.client.api.transaction.Transaction v4Transaction;
+    private final TransactionImpl v4Transaction;
     private final AsyncTransaction asyncView;
 
-    TransactionV5(org.apache.pulsar.client.api.transaction.Transaction v4Transaction) {
+    /**
+     * Guards the fields below, and with them the decision which of a send, a commit and an abort comes first. Not
+     * held while calling the v4 transaction or completing a future.
+     */
+    private final Object lock = new Object();
+    /** The sends of this transaction that have no result yet. */
+    private int pendingSends;
+    private boolean sendFailed;
+    /** Set by the first commit or abort of an open transaction; no send is taken after that. */
+    private boolean committing;
+    private boolean aborting;
+    /** The last commit, which all callers share while it isn't done. A failed one can be followed by another. */
+    private CompletableFuture<Void> commitAttempt;
+    /** Completed when {@link #pendingSends} gets to zero; set while a commit waits for that. */
+    private CompletableFuture<Void> sendsSettled;
+
+    TransactionV5(TransactionImpl v4Transaction) {
         this.v4Transaction = v4Transaction;
         this.asyncView = new AsyncView();
-    }
-
-    org.apache.pulsar.client.api.transaction.Transaction v4Transaction() {
-        return v4Transaction;
     }
 
     @Override
     public void commit() throws PulsarClientException {
         try {
-            v4Transaction.commit().get();
+            commitAsync().get();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new PulsarClientException("Commit interrupted", e);
@@ -57,7 +75,7 @@ final class TransactionV5 implements Transaction {
     @Override
     public void abort() throws PulsarClientException {
         try {
-            v4Transaction.abort().get();
+            abortAsync().get();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new PulsarClientException("Abort interrupted", e);
@@ -74,7 +92,11 @@ final class TransactionV5 implements Transaction {
     @Override
     public State state() {
         return switch (v4Transaction.getState()) {
-            case OPEN -> State.OPEN;
+            case OPEN -> {
+                synchronized (lock) {
+                    yield committing ? State.COMMITTING : aborting ? State.ABORTING : State.OPEN;
+                }
+            }
             case COMMITTING -> State.COMMITTING;
             case ABORTING -> State.ABORTING;
             case COMMITTED -> State.COMMITTED;
@@ -85,28 +107,148 @@ final class TransactionV5 implements Transaction {
     }
 
     /**
-     * Unwrap the v4 transaction from a V5 handle, validating type. Returns null when
-     * the handle is null (no transaction context).
+     * Add a send, which a later commit waits for. If this returns true, {@link #sendSettled} has to follow once.
+     *
+     * @return false if the transaction takes no more sends
      */
-    static org.apache.pulsar.client.api.transaction.Transaction unwrap(Transaction txn) {
+    boolean registerSend() {
+        synchronized (lock) {
+            if (committing || aborting || !isV4Open()) {
+                return false;
+            }
+            pendingSends++;
+            return true;
+        }
+    }
+
+    /** A send has its final result. If it failed, the transaction can only be aborted. */
+    void sendSettled(boolean failed) {
+        CompletableFuture<Void> settled = null;
+        synchronized (lock) {
+            sendFailed |= failed;
+            if (--pendingSends == 0) {
+                settled = sendsSettled;
+                sendsSettled = null;
+            }
+        }
+        if (settled != null) {
+            settled.complete(null);
+        }
+    }
+
+    /** The failure of an operation that this transaction doesn't take any more. */
+    PulsarClientException notOpen() {
+        return new PulsarClientException.TransactionConflictException(
+                "Transaction " + v4Transaction.getTxnID() + " is not open: " + state());
+    }
+
+    private boolean isV4Open() {
+        return v4Transaction.getState() == org.apache.pulsar.client.api.transaction.Transaction.State.OPEN;
+    }
+
+    private CompletableFuture<Void> commitAsync() {
+        CompletableFuture<Void> attempt;
+        CompletableFuture<Void> sends = null;
+        boolean started = false;
+        synchronized (lock) {
+            if (commitAttempt != null && !commitAttempt.isDone()) {
+                attempt = commitAttempt;
+            } else if (aborting) {
+                attempt = null;
+            } else {
+                started = true;
+                committing = true;
+                attempt = new CompletableFuture<>();
+                commitAttempt = attempt;
+                if (pendingSends > 0) {
+                    sends = new CompletableFuture<>();
+                    sendsSettled = sends;
+                }
+            }
+        }
+        if (attempt == null) {
+            return CompletableFuture.failedFuture(notOpen());
+        }
+        if (started) {
+            if (sends == null) {
+                commitV4(attempt);
+            } else {
+                // The transaction can time out while a send waits without a timeout of its own. The v4 commit
+                // fails then. Not on the thread that settles the last send, which can hold locks of a producer
+                // and be the one that the coordinator client needs, nor on the timer. The common pool runs it even
+                // if the client is closed meanwhile, whose own executors could drop it.
+                CompletableFuture.anyOf(sends, v4Transaction.terminalState())
+                        .whenCompleteAsync((__, ___) -> commitV4(attempt));
+            }
+        }
+        // Each caller gets a future of its own, so that none can complete the shared one.
+        return attempt.exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
+    }
+
+    private void commitV4(CompletableFuture<Void> attempt) {
+        boolean failed;
+        synchronized (lock) {
+            failed = sendFailed;
+        }
+        if (failed) {
+            // As the v4 commit does for the failures it knows of.
+            v4Transaction.abort().whenComplete((__, ___) -> attempt.completeExceptionally(
+                    new org.apache.pulsar.client.api.PulsarClientException.TransactionHasOperationFailedException()));
+            return;
+        }
+        v4Transaction.commit().whenComplete((__, failure) -> {
+            if (failure == null) {
+                attempt.complete(null);
+            } else {
+                attempt.completeExceptionally(failure);
+            }
+        });
+    }
+
+    private CompletableFuture<Void> abortAsync() {
+        boolean rejected = false;
+        synchronized (lock) {
+            if (committing) {
+                // The v4 transaction doesn't know of the commit yet, and would take the abort.
+                rejected = isV4Open();
+            } else {
+                aborting = true;
+            }
+        }
+        if (rejected) {
+            return CompletableFuture.failedFuture(notOpen());
+        }
+        return v4Transaction.abort().exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
+    }
+
+    /**
+     * Validate the type of a V5 handle. Returns null when the handle is null (no transaction context).
+     */
+    static TransactionV5 of(Transaction txn) {
         if (txn == null) {
             return null;
         }
         if (!(txn instanceof TransactionV5 v5)) {
             throw new IllegalArgumentException("Expected TransactionV5, got: " + txn.getClass());
         }
-        return v5.v4Transaction;
+        return v5;
+    }
+
+    /** The v4 transaction of a V5 handle: see {@link #of}. */
+    static org.apache.pulsar.client.api.transaction.Transaction unwrap(Transaction txn) {
+        TransactionV5 v5 = of(txn);
+        return v5 == null ? null : v5.v4Transaction;
     }
 
     private final class AsyncView implements AsyncTransaction {
         @Override
         public CompletableFuture<Void> commit() {
-            return v4Transaction.commit().exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
+            return commitAsync();
         }
 
         @Override
         public CompletableFuture<Void> abort() {
-            return v4Transaction.abort().exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
+            return abortAsync();
         }
     }
 }
