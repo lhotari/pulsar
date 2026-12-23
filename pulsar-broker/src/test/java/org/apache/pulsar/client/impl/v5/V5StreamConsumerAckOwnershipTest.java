@@ -51,6 +51,7 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
 import org.apache.pulsar.common.stats.PositionInPendingAckStats;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -142,11 +143,12 @@ public class V5StreamConsumerAckOwnershipTest extends V5ClientBaseTest {
     }
 
     /**
-     * A message that was delivered twice is acked in two transactions. The second one must not commit, and the abort of
-     * the first one redelivers the message, which a third one can then ack.
+     * A message that was delivered twice is acked in two transactions. The second one must not commit. If the first one
+     * is aborted, the message is redelivered and a third one can ack it. If it commits, the message doesn't keep the
+     * third one from committing its acks of later messages.
      */
-    @Test(timeOut = 120_000)
-    public void messageOfAnAbortedTransactionIsRedeliveredAndAckedAfterAConflict() throws Exception {
+    @Test(timeOut = 120_000, dataProvider = "firstTransactionCommits")
+    public void transactionCanCommitAfterAConflictOfAnotherOne(boolean firstTransactionCommits) throws Exception {
         PulsarClient client = track(PulsarClient.builder()
                 .serviceUrl(getBrokerServiceUrl())
                 .transactionPolicy(TransactionPolicy.builder().timeout(Duration.ofMinutes(2)).build())
@@ -180,14 +182,26 @@ public class V5StreamConsumerAckOwnershipTest extends V5ClientBaseTest {
         expectThrows(PulsarClientException.TransactionConflictException.class, conflicting::commit);
 
         assertNull(a.receive(Duration.ofSeconds(1)), "the message is still acked in the first transaction");
-        owner.abort();
-        Message<String> redelivered = receive(a);
-        assertEquals(redelivered.value(), "message");
-        assertFalse(isAcked(topic, id));
+        MessageId next = id;
+        if (firstTransactionCommits) {
+            owner.commit();
+            awaitAcked(topic, id);
+            next = producer.newMessage().key(key).value("later").send();
+        } else {
+            owner.abort();
+        }
+        Message<String> received = receive(a);
+        assertEquals(received.value(), firstTransactionCommits ? "later" : "message");
+        assertFalse(isAcked(topic, next));
         Transaction last = client.newTransaction();
-        a.acknowledgeCumulative(redelivered.id(), last);
+        a.acknowledgeCumulative(received.id(), last);
         last.commit();
-        awaitAcked(topic, id);
+        awaitAcked(topic, next);
+    }
+
+    @DataProvider
+    public Object[][] firstTransactionCommits() {
+        return new Object[][]{{false}, {true}};
     }
 
     private StreamConsumerBuilder<String> consumer() throws Exception {
