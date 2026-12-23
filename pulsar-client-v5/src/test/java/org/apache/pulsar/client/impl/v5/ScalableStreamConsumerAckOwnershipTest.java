@@ -886,6 +886,54 @@ public class ScalableStreamConsumerAckOwnershipTest {
         assertEquals(segment.acked.size(), 3, "the redelivered message must be acked in the second transaction");
     }
 
+    /**
+     * The transaction that holds a message is aborted, and the redelivered message is acked in a transaction whose own
+     * conflict on it hasn't been noticed yet. The conflict doesn't cover the redelivery, but earlier copies.
+     */
+    @Test(timeOut = 60_000, dataProvider = "redeliveredAfterTheAck")
+    public void deliveryAfterAConflictingAckCanBeAckedAgain(boolean redeliveredAfterTheAck) throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        if (!redeliveredAfterTheAck) {
+            segment.deliver(0);
+        }
+        CompletableFuture<Void> conflicting = new CompletableFuture<>();
+        segment.ackResult = conflicting;
+        Transaction txn = transaction(2);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id(), txn);
+        if (redeliveredAfterTheAck) {
+            segment.deliver(0);
+        }
+        var second = consumer.receive(SHORT);
+        consumer.acknowledgeCumulative(second.id(), txn);
+        conflicting.completeExceptionally(new TransactionConflictException("in pending ack status"));
+        segment.ackResult = CompletableFuture.completedFuture(null);
+        consumer.acknowledgeCumulative(second.id(), transaction(3));
+        assertEquals(segment.acked.size(), redeliveredAfterTheAck ? 2 : 1);
+    }
+
+    @DataProvider
+    public Object[][] redeliveredAfterTheAck() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** A message is acked in one transaction after the other, each aborted, while one of its deliveries is unacked. */
+    @Test(timeOut = 60_000)
+    public void acksOfAbortedTransactionsAreNotKept() throws Exception {
+        ScalableStreamConsumer<byte[]> impl = create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        for (int i = 1; i <= 10; i++) {
+            segment.deliver(0);
+            consumer.acknowledgeCumulative(consumer.receive(SHORT).id(), transaction(i));
+            assertEquals(segment.acked.size(), i);
+            assertEquals(impl.attachments.get(0L).trackedCount(), 2, "the message and its latest ack");
+        }
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id());
+        assertEquals(impl.attachments.get(0L).trackedCount(), 0);
+    }
+
     /** The messages whose ack wasn't issued can be acked at once, while the acks issued before them are in flight. */
     @Test(timeOut = 60_000)
     public void acksThatWereNotIssuedCanBeRetriedAtOnce() throws Exception {

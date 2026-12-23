@@ -120,13 +120,33 @@ final class SegmentAttachment<T> {
         /** Whether a plain ack has succeeded. The deliveries before that need none, and a later one starts anew. */
         private boolean acked;
         /**
-         * The acks in transactions that are in flight or have succeeded. The broker rejects a second ack of a message
-         * in a transaction, which aborts it.
+         * The acks in transactions that are in flight, and the last one that has succeeded: the broker rejects a second
+         * ack of a message in a transaction, which aborts it. Null until there is one.
          */
-        private final Map<TxnID, Ack> acks = new HashMap<>(2);
+        private Map<TxnID, Ack> acksInTransactions;
+        /** Set only while the messages of a plain ack are selected, so that it has each of them once. */
+        private Ack plainAck;
 
         TrackedMessage(MessageId messageId) {
             this.messageId = messageId;
+        }
+
+        Ack ackIn(TxnID txnId) {
+            if (txnId == null) {
+                return plainAck;
+            }
+            return acksInTransactions != null ? acksInTransactions.get(txnId) : null;
+        }
+
+        void addAck(TxnID txnId, Ack ack) {
+            if (txnId == null) {
+                plainAck = ack;
+                return;
+            }
+            if (acksInTransactions == null) {
+                acksInTransactions = new HashMap<>(2);
+            }
+            acksInTransactions.put(txnId, ack);
         }
     }
 
@@ -134,10 +154,23 @@ final class SegmentAttachment<T> {
         private final TrackedMessage message;
         /** The first of the deliveries that it covers, from which on the message can be acked again if it fails. */
         private long sequence;
+        /** The latest delivery of the segment when the ack was selected. */
+        private final long selectedAt;
+        /** The first delivery of the message after that which it covers too, or 0. */
+        private long redelivery;
+        private boolean succeeded;
 
-        Ack(TrackedMessage message, long sequence) {
+        Ack(TrackedMessage message, long sequence, long selectedAt) {
             this.message = message;
             this.sequence = sequence;
+            this.selectedAt = selectedAt;
+        }
+
+        void cover(long otherSequence) {
+            sequence = Math.min(sequence, otherSequence);
+            if (otherSequence > selectedAt) {
+                redelivery = redelivery == 0 ? otherSequence : Math.min(redelivery, otherSequence);
+            }
         }
     }
 
@@ -352,23 +385,23 @@ final class SegmentAttachment<T> {
                     continue;
                 }
                 it.remove();
-                Ack ack = message.acks.get(txnId);
+                Ack ack = message.ackIn(txnId);
                 if (message.acked) {
                     release(message);
                 } else if (ack != null) {
-                    ack.sequence = Math.min(ack.sequence, sequence);
+                    ack.cover(sequence);
                     release(message);
                 } else {
                     // The delivery's reference is the ack's from now on.
-                    ack = new Ack(message, sequence);
-                    message.acks.put(txnId, ack);
+                    ack = new Ack(message, sequence, deliveredCount);
+                    message.addAck(txnId, ack);
                     acks.add(ack);
                 }
             }
         }
         if (txn == null) {
             // Only one per message here, but the next plain ack is issued even if these are still in flight.
-            acks.forEach(ack -> ack.message.acks.remove(null));
+            acks.forEach(ack -> ack.message.plainAck = null);
         }
         return acks;
     }
@@ -379,18 +412,26 @@ final class SegmentAttachment<T> {
             TrackedMessage message = ack.message;
             if (ex != null) {
                 if (txn != null) {
-                    message.acks.remove(txn.getTxnID());
+                    message.acksInTransactions.remove(txn.getTxnID());
                 }
                 // Not tried again after a conflict: the message is acked, or in another transaction whose abort
                 // redelivers it. Otherwise each later transaction would ack it too, and be aborted, once it is acked
-                // for good.
-                if (!(FutureUtil.unwrapCompletionException(ex) instanceof TransactionConflictException)) {
+                // for good. A delivery that came after the ack can be that redelivery, which needs an ack of its own.
+                boolean conflict = FutureUtil.unwrapCompletionException(ex) instanceof TransactionConflictException;
+                long retryFrom = conflict ? ack.redelivery : ack.sequence;
+                if (retryFrom > 0) {
                     message.references++;
-                    failed.put(ack.sequence, message);
+                    failed.put(retryFrom, message);
                 }
             } else if (txn == null) {
                 message.acked = true;
                 trackedMessages.remove(message.messageId, message);
+            } else {
+                // The broker accepts an ack of a message only if no other open transaction has one, so those that
+                // succeeded before belong to transactions that have ended. If the results come in another order, the
+                // entry of an open transaction can go: a further ack in it is then a conflict, and nothing is lost.
+                ack.succeeded = true;
+                message.acksInTransactions.values().removeIf(other -> other != ack && other.succeeded);
             }
             release(message);
         }
@@ -546,10 +587,11 @@ final class SegmentAttachment<T> {
         return acksClosed;
     }
 
-    /** The number of messages of a shared segment that are kept. */
+    /** The number of messages of a shared segment that are kept, and of their acks in transactions. */
     @VisibleForTesting
     synchronized int trackedCount() {
-        return trackedMessages.size();
+        return trackedMessages.size() + trackedMessages.values().stream()
+                .mapToInt(message -> message.acksInTransactions != null ? message.acksInTransactions.size() : 0).sum();
     }
 
     /** End this attachment. Called with the consumer's delivery lock held. */
