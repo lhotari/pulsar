@@ -326,8 +326,11 @@ vm.swappiness=1
 kernel.numa_balancing=0
 
 # Kyber throttles requests to meet its latency targets, which adds a feedback
-# loop on top of the fsync'd BookKeeper journal writes
+# loop on top of the fsync'd BookKeeper journal writes. Device mapper, RAID and
+# zram devices have no scheduler of their own: TuneD fails on those without a
+# scheduler file, and then doesn't verify the profile
 [disk]
+devices=!dm-* !md* !zram*
 elevator=none
 
 # Missing files are skipped
