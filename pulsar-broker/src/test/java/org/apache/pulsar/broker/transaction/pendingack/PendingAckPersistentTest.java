@@ -26,6 +26,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
+import static org.testng.AssertJUnit.assertEquals;
 import static org.testng.AssertJUnit.assertFalse;
 import static org.testng.AssertJUnit.assertNotNull;
 import static org.testng.AssertJUnit.assertTrue;
@@ -487,6 +488,69 @@ public class PendingAckPersistentTest extends TransactionTestBase {
         return parseMetrics(out.toString()).get(metricName).stream()
                 .filter(m -> subName.equals(m.tags.get("subscription")))
                 .toList();
+    }
+
+    private enum Unload { NEVER, BEFORE_END, AFTER_END }
+
+    @DataProvider
+    public static Object[][] endsOfTransaction() {
+        return new Object[][] {
+                {true, Unload.NEVER}, {true, Unload.BEFORE_END}, {true, Unload.AFTER_END},
+                {false, Unload.NEVER}, {false, Unload.BEFORE_END}, {false, Unload.AFTER_END}};
+    }
+
+    /** A cumulative ack that ends inside a batch must not cover the rest of the batch when it is replayed. */
+    @Test(dataProvider = "endsOfTransaction")
+    public void testCumulativeAckInsideBatchIsReplayed(boolean commit, Unload unload) throws Exception {
+        getPulsarServiceList().get(0).getConfig().setAcknowledgmentAtBatchIndexLevelEnabled(true);
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/cumulative-ack-inside-batch");
+        admin.topics().createNonPartitionedTopic(topic);
+        String subName = "sub";
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Exclusive).subscribe();
+        int batchSize = 4;
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(true)
+                .batchingMaxMessages(batchSize).batchingMaxPublishDelay(10, TimeUnit.SECONDS).create();
+        List<String> messages = new ArrayList<>();
+        List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+        for (int i = 0; i < 2 * batchSize; i++) {
+            messages.add("m-" + i);
+            sends.add(producer.sendAsync(messages.get(i).getBytes()));
+        }
+        FutureUtil.waitForAll(sends).get();
+
+        Transaction txn = pulsarClient.newTransaction()
+                .withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
+        int acknowledged = 2;
+        for (int i = 0; i < acknowledged; i++) {
+            MessageId messageId = consumer.receive().getMessageId();
+            assertEquals(batchSize, ((BatchMessageIdImpl) messageId).getBatchSize());
+            consumer.acknowledgeCumulativeAsync(messageId, txn).get();
+        }
+        consumer.close();
+
+        if (unload == Unload.BEFORE_END) {
+            admin.topics().unload(topic);
+        }
+        if (commit) {
+            txn.commit().get();
+        } else {
+            txn.abort().get();
+        }
+        if (unload == Unload.AFTER_END) {
+            admin.topics().unload(topic);
+        }
+
+        @Cleanup
+        Consumer<byte[]> nextConsumer = pulsarClient.newConsumer().topic(topic).subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Exclusive).subscribe();
+        List<String> received = new ArrayList<>();
+        Message<byte[]> message;
+        while ((message = nextConsumer.receive(3, TimeUnit.SECONDS)) != null) {
+            received.add(new String(message.getData()));
+        }
+        assertEquals(commit ? messages.subList(acknowledged, messages.size()) : messages, received);
     }
 
     @Test
