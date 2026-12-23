@@ -325,6 +325,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private long ledgerCreationGeneration = 0;
     // The result of the close, set before the state becomes Closed
     private Futures.CloseFuture closeResult;
+    // Set by asyncClose, which leaves a fenced managed ledger in its state. Guarded by this.
+    private boolean closeRequested;
     // Completes when the adds that filled their ledger got their callback. Such an add leaves pendingAddEntries and
     // gets its callback when BookKeeper has closed the ledger, so the close of the managed ledger waits for this future
     private volatile CompletableFuture<Void> addsClosingTheirLedger = CompletableFuture.completedFuture(null);
@@ -1530,6 +1532,20 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
+        // After a close, the managed ledger can be open again elsewhere, and the cursor's metadata belongs to that
+        // one. If it is fenced but wasn't closed, it can still be in use, such as by a topic that is being deleted.
+        State ledgerState = STATE_UPDATER.get(this);
+        if (ledgerState == State.Closed) {
+            callback.deleteCursorFailed(
+                    new ManagedLedgerAlreadyClosedException("ManagedLedger " + name + " has already been closed"), ctx);
+            return;
+        }
+        if (closeRequested && ledgerState == State.Fenced) {
+            callback.deleteCursorFailed(
+                    new ManagedLedgerFencedException("ManagedLedger " + name + " is fenced and closed"), ctx);
+            return;
+        }
+
         // If the cursor is active, we need to deactivate it first
         cursor.setInactive();
         // Set the state to deleting (which is a closed state) to avoid any new writes
@@ -2365,6 +2381,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     @Override
     public synchronized void asyncClose(final CloseCallback callback, final Object ctx) {
+        closeRequested = true;
         State state = STATE_UPDATER.get(this);
         if (state.isFenced()) {
             cancelScheduledTasks();

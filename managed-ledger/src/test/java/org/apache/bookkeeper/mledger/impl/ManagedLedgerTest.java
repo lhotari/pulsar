@@ -7232,6 +7232,50 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertNull(ml.getCursors().get(cursorName));
     }
 
+    // The closed managed ledger can be open again, and its cursor belongs to the open one then
+    @Test
+    public void testDeleteCursorAfterClose() throws Exception {
+        String mlName = "testDeleteCursorAfterClose";
+        ManagedLedgerImpl closed = (ManagedLedgerImpl) factory.open(mlName, initManagedLedgerConfig(defaultConfig()));
+        closed.openCursor("cursor");
+        closed.close();
+        ManagedLedgerImpl reopened =
+                (ManagedLedgerImpl) factory.open(mlName, initManagedLedgerConfig(defaultConfig()));
+        assertThat(reopened).isNotSameAs(closed);
+
+        assertThat(deleteCursor(closed, "cursor")).failsWithin(Duration.ofSeconds(10))
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(ManagedLedgerAlreadyClosedException.class);
+        assertThat(cursorIsStored(mlName, "cursor")).isTrue();
+        assertThat(deleteCursor(reopened, "cursor")).succeedsWithin(Duration.ofSeconds(10));
+        assertThat(cursorIsStored(mlName, "cursor")).isFalse();
+    }
+
+    @Test
+    public void testDeleteCursorOfFencedLedger() throws Exception {
+        String mlName = "testDeleteCursorOfFencedLedger";
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open(mlName, initManagedLedgerConfig(defaultConfig()));
+        ml.openCursor("deleted-before-close");
+        ml.openCursor("cursor");
+        ml.handleBadVersion(new MetaStoreException.BadVersionException("bad version"));
+        assertEquals(ml.getState(), ManagedLedgerImpl.State.Fenced);
+        assertThat(deleteCursor(ml, "deleted-before-close")).succeedsWithin(Duration.ofSeconds(10));
+
+        assertThatThrownBy(ml::close).isInstanceOf(ManagedLedgerFencedException.class);
+        assertThat(deleteCursor(ml, "cursor")).failsWithin(Duration.ofSeconds(10))
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(ManagedLedgerFencedException.class);
+        assertThat(cursorIsStored(mlName, "cursor")).isTrue();
+
+        // Deleting the managed ledger deletes its cursors
+        ml.delete();
+        assertThat(cursorIsStored(mlName, "cursor")).isFalse();
+    }
+
+    private boolean cursorIsStored(String mlName, String cursorName) throws Exception {
+        return metadataStore.exists("/managed-ledgers/" + mlName + "/" + cursorName).get(10, TimeUnit.SECONDS);
+    }
+
     // A metadata store whose first removal of the cursor completes once the gate does
     private FaultInjectionMetadataStore gateCursorRemoval(String mlName, String cursorName,
                                                           CompletableFuture<Void> gate) {

@@ -899,6 +899,79 @@ public class PersistentTopicTest extends BrokerTestBase {
         assertThat(reloaded.getLastPublishedSequenceId(producerName)).isEqualTo(sequenceId);
     }
 
+    /**
+     * The topic is unloaded and loaded again after the check of the policy has seen an open topic, and before it
+     * deletes the cursor.
+     */
+    @Test(timeOut = 60000)
+    public void testDeduplicationCursorIsKeptWhenTopicIsReloadedBeforeItsDelete() throws Exception {
+        String topicName = "persistent://prop/ns-abc/dedup-late-delete-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topicPolicies().setDeduplicationStatus(topicName, true);
+        PersistentTopic unloaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        Awaitility.await().untilAsserted(() -> assertThat(unloaded.getMessageDeduplication().getStatus())
+                .isEqualTo(MessageDeduplication.Status.Enabled));
+        ManagedLedger unloadedLedger = unloaded.getManagedLedger();
+        ManagedLedger ledger = mock(ManagedLedger.class);
+        AtomicReference<PersistentTopic> reloaded = new AtomicReference<>();
+        doAnswer(invocation -> {
+            if (reloaded.get() == null) {
+                admin.topics().unload(topicName);
+                reloaded.set((PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get());
+            }
+            unloadedLedger.asyncDeleteCursor(invocation.getArgument(0), invocation.getArgument(1),
+                    invocation.getArgument(2));
+            return null;
+        }).when(ledger).asyncDeleteCursor(any(), any(), any());
+        // The policy that the unloaded instance has seen last is off
+        PersistentTopic topicWithOldPolicy = mock(PersistentTopic.class);
+        doAnswer(invocation -> unloaded.isClosingOrDeleting()).when(topicWithOldPolicy).isClosingOrDeleting();
+        MessageDeduplication deduplication = new MessageDeduplication(pulsar, topicWithOldPolicy, ledger);
+
+        deduplication.checkStatus();
+
+        Awaitility.await().untilAsserted(() ->
+                assertThat(deduplication.getStatus()).isEqualTo(MessageDeduplication.Status.Failed));
+        assertThat(reloaded.get()).isNotNull().isNotSameAs(unloaded);
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName)
+                .producerName("producer").enableBatching(false).create();
+        producer.newMessage().sequenceId(5).value("message").send();
+        assertSnapshotIsStored(reloaded.get(), "producer", 5);
+    }
+
+    @Test(timeOut = 60000)
+    public void testUnsubscribeOfUnloadedTopicKeepsSubscription() throws Exception {
+        String topicName = "persistent://prop/ns-abc/unsubscribe-after-unload-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, "sub", MessageId.earliest);
+        PersistentTopic unloaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        admin.topics().unload(topicName);
+        assertThat(admin.topics().getSubscriptions(topicName)).containsExactly("sub");
+
+        assertThat(unloaded.unsubscribe("sub")).failsWithin(Duration.ofSeconds(10));
+
+        admin.topics().unload(topicName);
+        assertThat(admin.topics().getSubscriptions(topicName)).containsExactly("sub");
+    }
+
+    /**
+     * A conflicting metadata update fences the managed ledger, but the topic stays loaded.
+     */
+    @Test(timeOut = 60000)
+    public void testDeleteTopicWithFencedLedger() throws Exception {
+        String topicName = "persistent://prop/ns-abc/delete-fenced-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, "sub", MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        ((ManagedLedgerImpl) topic.getManagedLedger()).setFenced();
+
+        assertThat(topic.deleteForcefully()).succeedsWithin(Duration.ofSeconds(30));
+
+        assertThat(pulsar.getLocalMetadataStore().exists("/managed-ledgers/" + topic.getManagedLedger().getName())
+                .get(10, TimeUnit.SECONDS)).isFalse();
+    }
+
     private void failNextDelete(String path) {
         mockZooKeeper.failConditional(KeeperException.Code.CONNECTIONLOSS,
                 (operation, operationPath) -> operation == MockZooKeeper.Op.DELETE && operationPath.equals(path));

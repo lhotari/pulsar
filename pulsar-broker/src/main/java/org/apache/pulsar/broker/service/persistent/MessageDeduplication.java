@@ -191,7 +191,9 @@ public class MessageDeduplication {
                 return CompletableFuture.completedFuture(null);
             }
             if (topic.isClosingOrDeleting()) {
-                // The topic can be loaded again already, and deleting the cursor here would delete the one that it uses
+                // The managed ledger refuses to delete a cursor after its close. But if an unload times out, the topic
+                // can be loaded again with the same managed ledger, still open, and would lose its cursor. The price:
+                // if the close fails, a policy change from this time waits for the next check.
                 return CompletableFuture.completedFuture(null);
             }
             if (status == Status.Initialized && !shouldBeEnabled) {

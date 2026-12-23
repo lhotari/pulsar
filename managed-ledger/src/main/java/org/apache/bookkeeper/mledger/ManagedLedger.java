@@ -275,6 +275,8 @@ public interface ManagedLedger {
     /**
      * Delete a ManagedCursor asynchronously.
      *
+     * <p/>Deleting a durable cursor fails once this ManagedLedger has been closed.
+     *
      * @see #deleteCursor(String)
      * @param name
      *            the name associated with the ManagedCursor
