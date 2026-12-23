@@ -507,34 +507,39 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
      */
     private CompletableFuture<?> subscribeSegment(ActiveSegment segment) {
         long segmentId = segment.segmentId();
-        var existing = segmentConsumers.get(segmentId);
-        var created = new CompletableFuture<Consumer<T>>();
-        if (existing == null) {
-            existing = segmentConsumers.putIfAbsent(segmentId, created);
-        }
-        CompletableFuture<?> subscribed = existing;
-        if (existing == null) {
-            subscribed = createSegmentConsumerAsync(segment)
-                    .whenComplete((consumer, ex) -> {
-                        if (ex != null) {
-                            created.completeExceptionally(ex);
-                        } else {
-                            created.complete(consumer);
-                            try {
-                                startReceiveLoop(consumer, segmentId);
-                            } catch (RuntimeException e) {
-                                // Without a receive loop the segment has to be subscribed again.
-                                segmentConsumers.remove(segmentId, created);
-                                consumer.closeAsync();
-                                throw e;
-                            }
-                        }
-                    });
+        var future = segmentConsumers.get(segmentId);
+        CompletableFuture<?> subscribed = future;
+        if (future == null) {
+            var created = new CompletableFuture<Consumer<T>>();
+            future = segmentConsumers.putIfAbsent(segmentId, created);
+            subscribed = future;
+            if (future == null) {
+                future = created;
+                subscribed = createSegmentConsumerAsync(segment)
+                        .whenComplete((consumer, ex) -> onSegmentConsumerCreated(segmentId, created, consumer, ex));
+            }
         }
         if (closed) {
-            (existing != null ? existing : created).thenAccept(consumer -> consumer.closeAsync());
+            future.thenAccept(consumer -> consumer.closeAsync());
         }
         return subscribed;
+    }
+
+    private void onSegmentConsumerCreated(long segmentId, CompletableFuture<Consumer<T>> created,
+                                          Consumer<T> consumer, Throwable failure) {
+        if (failure != null) {
+            created.completeExceptionally(failure);
+            return;
+        }
+        created.complete(consumer);
+        try {
+            startReceiveLoop(consumer, segmentId);
+        } catch (RuntimeException e) {
+            // Without a receive loop the segment has to be subscribed again.
+            segmentConsumers.remove(segmentId, created);
+            consumer.closeAsync();
+            throw e;
+        }
     }
 
     private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> createSegmentConsumerAsync(

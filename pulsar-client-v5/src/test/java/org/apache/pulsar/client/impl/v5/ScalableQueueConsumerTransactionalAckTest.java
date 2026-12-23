@@ -31,6 +31,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import org.apache.pulsar.client.api.Consumer;
@@ -45,6 +46,7 @@ import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.client.util.ExecutorProvider;
+import org.apache.pulsar.client.util.ScheduledExecutorProvider;
 import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
 import org.apache.pulsar.common.api.proto.SegmentState;
 import org.apache.pulsar.common.naming.TopicName;
@@ -134,6 +136,46 @@ public class ScalableQueueConsumerTransactionalAckTest {
         }
     }
 
+    /**
+     * The application has kept the ID of a message that was stored before the topic was migrated, and the consumer
+     * attaches to the segment again.
+     */
+    @Test
+    public void aStoredIdOfARegularTopicIsNotAcknowledgedWhileItsSegmentIsAttached() throws Exception {
+        MessageIdV5 id = new MessageIdV5(new MessageIdImpl(1, 0, -1), 1);
+        Consumer<byte[]> regular = consumer(DONE);
+        CompletableFuture<Consumer<byte[]>> subscribe = new CompletableFuture<>();
+        try (var consumer = create(false, segment -> segment == 1
+                ? subscribe : CompletableFuture.completedFuture(consumer(DONE)))) {
+            listener[0].onLayoutChange(layout(true), layout(false));
+            var connecting = new TestTransaction();
+            consumer.acknowledge(id, connecting.txn);
+            when(regular.getTopic()).thenReturn(LEGACY_TOPIC);
+            subscribe.complete(regular);
+            var connected = new TestTransaction();
+            consumer.acknowledge(id, connected.txn);
+            assertConflict(connecting.txn.async().commit());
+            assertConflict(connected.txn.async().commit());
+            verify(regular, never()).acknowledgeAsync(any(MessageId.class), any(Transaction.class));
+        }
+    }
+
+    /** A segment that has a consumer, but no receive loop, would deliver nothing. */
+    @Test
+    public void aSegmentIsSubscribedAgainIfItsReceiveLoopCannotStart() throws Exception {
+        Consumer<byte[]> broken = consumer(DONE);
+        when(broken.receiveAsync()).thenThrow(new IllegalStateException("Injected failure"));
+        Consumer<byte[]> working = consumer(DONE);
+        List<Consumer<byte[]>> segment1Consumers = new ArrayList<>(List.of(broken, working));
+        try (var consumer = create(false, segment -> CompletableFuture.completedFuture(
+                segment == 1 ? segment1Consumers.remove(0) : consumer(DONE)))) {
+            listener[0].onLayoutChange(layout(true), layout(false));
+            verify(broken).closeAsync();
+            listener[0].onLayoutChange(layout(true), layout(true));
+            verify(working).receiveAsync();
+        }
+    }
+
     /** The abort waits for the ack that is under way, as it does in the v4 client. */
     @Test
     public void theCommitFailsIfOnlyOneOfSeveralAcksWasIssued() throws Exception {
@@ -187,6 +229,9 @@ public class ScalableQueueConsumerTransactionalAckTest {
         when(client.v4Client()).thenReturn(v4);
         when(v4.externalExecutorProvider()).thenReturn(external);
         when(external.getExecutor()).thenReturn(MoreExecutors.newDirectExecutorService());
+        ScheduledExecutorProvider scheduled = mock(ScheduledExecutorProvider.class);
+        when(v4.getScheduledExecutorProvider()).thenReturn(scheduled);
+        when(scheduled.getExecutor()).thenReturn(mock(ScheduledExecutorService.class));
         when(v4.timer()).thenReturn(mock(Timer.class));
         return client;
     }
@@ -201,7 +246,9 @@ public class ScalableQueueConsumerTransactionalAckTest {
             var segment = subscribe.apply(topic.equals(LEGACY_TOPIC)
                     ? 0 : Long.parseLong(topic.substring(topic.lastIndexOf('-') + 1)));
             return segment.thenApply(consumer -> {
-                when(consumer.getTopic()).thenReturn(topic);
+                if (consumer.getTopic() == null) {
+                    when(consumer.getTopic()).thenReturn(topic);
+                }
                 return consumer;
             });
         });
