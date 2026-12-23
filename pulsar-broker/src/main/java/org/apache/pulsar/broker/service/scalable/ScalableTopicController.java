@@ -47,8 +47,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import lombok.Getter;
 import org.apache.pulsar.broker.PulsarServerException;
@@ -639,6 +639,18 @@ public class ScalableTopicController {
         long delayMs = missing ? LEGACY_TERMINATION_MAX_BACKOFF.toMillis() : backoff.next().toMillis();
         legacyTerminationRetries.put(legacyTopic, scheduler().schedule(
                 () -> terminateLegacyTopic(term, segment, backoff), delayMs, TimeUnit.MILLISECONDS));
+    }
+
+    /**
+     * Whether this leadership term knows of every legacy topic in the layout that it is terminated or missing:
+     * until then the drain checks and the GC keep its segment.
+     */
+    @VisibleForTesting
+    boolean legacyTopicsSealed() {
+        return currentLayout.getAllSegments().values().stream()
+                .filter(SegmentInfo::isLegacy)
+                .allMatch(segment -> legacyTopics.getOrDefault(segment.legacyTopicName(), LegacyTopic.WRITABLE)
+                        != LegacyTopic.WRITABLE);
     }
 
     private synchronized void cancelLegacyTerminations() {
@@ -2773,15 +2785,25 @@ public class ScalableTopicController {
      * to each segment's topic directly, and for a legacy segment those that the {@code persistent://}
      * topic it wraps has from before the migration. Deleting the topic drops their backlog.
      *
-     * <p>A segment that isn't legacy takes its durable subscriptions from the managed-ledger metadata
+     * <p>The durable subscriptions of a segment are taken from the managed-ledger metadata
      * rather than from the stats, which list only the cursors that the topic has loaded: with
      * {@code lazyCursorRecovery}, a cursor recovered after the topic was loaded is missing from them. Such
      * a subscription keeps the segment until a consumer attaches to it.
      */
     private CompletableFuture<Boolean> prunable(SegmentInfo seg, List<String> subs) {
         if (seg.isLegacy()) {
-            return isSealedLegacyDrained(seg, bySubscription -> bySubscription.keySet().containsAll(subs)
-                    && bySubscription.values().stream().allMatch(backlog -> backlog <= 0));
+            // The stats list only the cursors that the topic has loaded: all of them are read from the metadata
+            // store, after the stats, as below.
+            Set<String> listed = new HashSet<>();
+            return isSealedLegacyDrained(seg, bySubscription -> {
+                listed.addAll(bySubscription.keySet());
+                return listed.containsAll(subs)
+                        && bySubscription.values().stream().allMatch(backlog -> backlog <= 0);
+            }).thenCompose(drained -> !drained
+                    ? CompletableFuture.completedFuture(false)
+                    : segmentDurableSubscriptions(seg)
+                            // The managed ledger is gone, and its data with it.
+                            .thenApply(durable -> durable.map(listed::containsAll).orElse(true)));
         }
         // The stats first: the cursors read after them from the metadata store include every durable subscription
         // in the stats, and a subscription created between the two reads is among the durable ones but not in the

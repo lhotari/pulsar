@@ -1868,6 +1868,43 @@ public class ScalableTopicControllerTest {
     }
 
     /**
+     * The regular topic that a migration left behind can have a durable cursor that the topic hasn't loaded (as
+     * with lazy cursor recovery), so that its stats don't list it. The GC keeps the segment for it.
+     */
+    @Test
+    public void testGcTickKeepsLegacySegmentForCursorMissingFromStats() throws Exception {
+        installGcMocks(0);
+        when(pulsar.getConfig()).thenReturn(new ServiceConfiguration());
+        TopicName migrated = TopicName.get("topic://tenant/ns/migrated");
+        TopicName legacy = TopicName.get("persistent://tenant/ns/migrated");
+        resources.createScalableTopicAsync(migrated,
+                ScalableTopicController.createMigratedMetadata(legacy, 0, 1)).get();
+        when(topics.terminateTopicAsync(legacy.toString())).thenReturn(CompletableFuture.completedFuture(null));
+        TopicStatsImpl stats = new TopicStatsImpl();
+        when(topics.getStatsAsync(legacy.toString())).thenReturn(CompletableFuture.completedFuture(stats));
+        when(topics.deleteAsync(legacy.toString(), true)).thenReturn(CompletableFuture.completedFuture(null));
+        managedLedgers.put(legacy.getPersistenceNamingEncoding(), List.of("not-loaded-sub"));
+        controller.close().get();
+        controller = newController(migrated);
+        controller.initialize().get();
+
+        // The stats are read once the termination has succeeded.
+        Awaitility.await().untilAsserted(() -> {
+            controller.runGcTickAsync().get();
+            verify(topics, atLeastOnce()).getStatsAsync(legacy.toString());
+        });
+        controller.runGcTickAsync().get();
+        assertTrue(controller.getLayout().get().getAllSegments().containsKey(0L),
+                "a durable subscription missing from the stats must keep the legacy segment");
+        verify(topics, never()).deleteAsync(legacy.toString(), true);
+
+        managedLedgers.put(legacy.getPersistenceNamingEncoding(), List.of());
+        controller.runGcTickAsync().get();
+        assertFalse(controller.getLayout().get().getAllSegments().containsKey(0L),
+                "without such a subscription the GC prunes the segment");
+    }
+
+    /**
      * The GC keeps a sealed segment whose topic exists but whose subscriptions it can't read, also when the
      * segment's owner answers 404 because its cached layout doesn't have the segment yet. It prunes a segment
      * whose managed ledger is gone.
