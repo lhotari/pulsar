@@ -59,7 +59,7 @@ final class PodClients implements AutoCloseable {
                             settings.listenerThreads(), settings.memoryLimitMb()).build());
                 }
             } catch (Exception e) {
-                opened.close();
+                new Cleanup(e).close(opened).finish();
                 throw e;
             }
         }
@@ -86,15 +86,9 @@ final class PodClients implements AutoCloseable {
 
     @Override
     public void close() throws Exception {
-        for (PulsarClient client : sharedClients) {
-            client.close();
-        }
-        if (scalableClients != null) {
-            scalableClients.close();
-        }
-        if (sharedResources != null) {
-            sharedResources.close();
-        }
+        Cleanup cleanup = new Cleanup();
+        sharedClients.forEach(cleanup::close);
+        cleanup.close(scalableClients).close(sharedResources).finish();
     }
 
     /**

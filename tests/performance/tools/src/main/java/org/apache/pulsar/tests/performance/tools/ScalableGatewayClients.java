@@ -20,6 +20,7 @@ package org.apache.pulsar.tests.performance.tools;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.LongSupplier;
 import org.apache.pulsar.client.api.v5.Producer;
 import org.apache.pulsar.client.api.v5.async.AsyncProducer;
 import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
@@ -70,8 +71,8 @@ final class ScalableGatewayClients implements GatewayClients {
     private record ScalableGatewayProducer(Producer<byte[]> producer, AsyncProducer<byte[]> async)
             implements GatewayProducer {
         @Override
-        public CompletableFuture<?> send(long deviceId, long sequenceId, byte[] payload, long deliverAtEpochMs) {
-            // The scenario rejects scheduled delivery with scalable topics, so deliverAtEpochMs is always 0
+        public CompletableFuture<?> send(long deviceId, long sequenceId, byte[] payload, LongSupplier deliverAt) {
+            // The scenario rejects scheduled delivery with scalable topics, so deliverAt is always null
             return async.newMessage()
                     .key(TelemetryMessage.stringKey(deviceId))
                     .sequenceId(sequenceId)

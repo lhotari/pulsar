@@ -19,16 +19,18 @@
 package org.apache.pulsar.tests.performance.tools;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.function.LongSupplier;
 
 /** A gateway's producer of a topic, through the client that the topic needs. */
 interface GatewayProducer {
     /**
      * Sends a device's message, keyed by the device.
      *
-     * @param deliverAtEpochMs when the broker is to deliver the message, or 0 for at once
+     * @param deliverAt when the broker is to deliver the message, which is asked for once the message is built, so
+     *                  that building it doesn't take from the delay; null for at once
      * @return completes when the broker has stored the message
      */
-    CompletableFuture<?> send(long deviceId, long sequenceId, byte[] payload, long deliverAtEpochMs);
+    CompletableFuture<?> send(long deviceId, long sequenceId, byte[] payload, LongSupplier deliverAt);
 
     void close() throws Exception;
 }

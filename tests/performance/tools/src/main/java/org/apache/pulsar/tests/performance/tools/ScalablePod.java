@@ -51,13 +51,18 @@ final class ScalablePod implements Pod {
     private static final long STOP_TIMEOUT_SECONDS = 30;
 
     private final List<Receiver> receivers = new ArrayList<>();
-    private final List<Thread> threads = new ArrayList<>();
+    // Each completes when a receiving thread ends
+    private final List<CompletableFuture<Void>> receiving = new ArrayList<>();
     private volatile boolean closing;
 
     /** One topic's consumer, of either type. */
     private interface Receiver {
-        /** Receives a message, processes it and acknowledges it. */
-        void receiveNext() throws PulsarClientException;
+        /** Waits for a message; closing the consumer ends the wait with a failure. */
+        Message<byte[]> receive() throws PulsarClientException;
+
+        void acknowledge(Message<byte[]> message);
+
+        void reject(Message<byte[]> message);
 
         CompletableFuture<Void> closeAsync();
     }
@@ -78,10 +83,8 @@ final class ScalablePod implements Pod {
         try {
             for (String topic : scenario.topicNames()) {
                 pod.receivers.add(scenario.streamConsumers()
-                        ? streamReceiver(client, scenario, topic, scenario.subscriptionName(applicationIndex), name,
-                                process, inFlight)
-                        : queueReceiver(client, scenario, topic, scenario.subscriptionName(applicationIndex), name,
-                                process, inFlight));
+                        ? streamReceiver(client, scenario, topic, scenario.subscriptionName(applicationIndex), name)
+                        : queueReceiver(client, scenario, topic, scenario.subscriptionName(applicationIndex), name));
             }
         } catch (PulsarClientException | RuntimeException e) {
             // Uninterruptibly, so that no consumer stays open on the client, which other pods use
@@ -91,10 +94,16 @@ final class ScalablePod implements Pod {
         for (int topic = 0; topic < pod.receivers.size(); topic++) {
             Receiver receiver = pod.receivers.get(topic);
             for (int i = 0; i < scenario.applications().receiveThreads(); i++) {
-                Thread thread = new Thread(() -> pod.receive(receiver, failed),
-                        name + "-topic-" + topic + "-receive-" + i);
+                CompletableFuture<Void> ended = new CompletableFuture<>();
+                Thread thread = new Thread(() -> {
+                    try {
+                        pod.receive(receiver, process, inFlight, failed);
+                    } finally {
+                        ended.complete(null);
+                    }
+                }, name + "-topic-" + topic + "-receive-" + i);
                 thread.setDaemon(true);
-                pod.threads.add(thread);
+                pod.receiving.add(ended);
                 thread.start();
             }
         }
@@ -102,9 +111,7 @@ final class ScalablePod implements Pod {
     }
 
     private static Receiver queueReceiver(PulsarClient client, IotScenario scenario, String topic,
-                                          String subscription, String consumerName,
-                                          Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
-                                          AtomicInteger inFlight)
+                                          String subscription, String consumerName)
             throws PulsarClientException {
         IotScenario.Client settings = scenario.applications().client();
         QueueConsumerBuilder<byte[]> builder = client.newQueueConsumer(Schema.bytes())
@@ -121,18 +128,18 @@ final class ScalablePod implements Pod {
         QueueConsumer<byte[]> consumer = builder.subscribe();
         return new Receiver() {
             @Override
-            public void receiveNext() throws PulsarClientException {
-                Message<byte[]> message = consumer.receive();
-                inFlight.incrementAndGet();
-                try {
-                    if (process.test(v4Message(message))) {
-                        consumer.acknowledge(message.id());
-                    } else {
-                        consumer.negativeAcknowledge(message.id());
-                    }
-                } finally {
-                    inFlight.decrementAndGet();
-                }
+            public Message<byte[]> receive() throws PulsarClientException {
+                return consumer.receive();
+            }
+
+            @Override
+            public void acknowledge(Message<byte[]> message) {
+                consumer.acknowledge(message.id());
+            }
+
+            @Override
+            public void reject(Message<byte[]> message) {
+                consumer.negativeAcknowledge(message.id());
             }
 
             @Override
@@ -143,9 +150,7 @@ final class ScalablePod implements Pod {
     }
 
     private static Receiver streamReceiver(PulsarClient client, IotScenario scenario, String topic,
-                                           String subscription, String consumerName,
-                                           Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
-                                          AtomicInteger inFlight)
+                                           String subscription, String consumerName)
             throws PulsarClientException {
         StreamConsumerBuilder<byte[]> builder = client.newStreamConsumer(Schema.bytes())
                 .topic(topic)
@@ -159,18 +164,19 @@ final class ScalablePod implements Pod {
         StreamConsumer<byte[]> consumer = builder.subscribe();
         return new Receiver() {
             @Override
-            public void receiveNext() throws PulsarClientException {
-                Message<byte[]> message = consumer.receive();
-                inFlight.incrementAndGet();
-                try {
-                    // A stream consumer has no negative acknowledgment: an invalid message, which fails the run, is
-                    // acknowledged with the next valid one
-                    if (process.test(v4Message(message))) {
-                        consumer.acknowledgeCumulative(message.id());
-                    }
-                } finally {
-                    inFlight.decrementAndGet();
-                }
+            public Message<byte[]> receive() throws PulsarClientException {
+                return consumer.receive();
+            }
+
+            @Override
+            public void acknowledge(Message<byte[]> message) {
+                consumer.acknowledgeCumulative(message.id());
+            }
+
+            @Override
+            public void reject(Message<byte[]> message) {
+                // A stream consumer has no negative acknowledgment: an invalid message, which fails the run, is
+                // acknowledged with the next valid one
             }
 
             @Override
@@ -186,41 +192,54 @@ final class ScalablePod implements Pod {
                 new IllegalStateException("The V5 client received a message without a v4 one: " + message));
     }
 
-    private void receive(Receiver receiver, Consumer<Throwable> failed) {
+    private void receive(Receiver receiver, Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
+                         AtomicInteger inFlight, Consumer<Throwable> failed) {
         try {
             while (!closing) {
-                receiver.receiveNext();
+                Message<byte[]> message;
+                try {
+                    message = receiver.receive();
+                } catch (PulsarClientException.AlreadyClosedException e) {
+                    if (closing) {
+                        // Closing the consumer ended the wait. Any other failure, also while closing, counts
+                        return;
+                    }
+                    throw e;
+                }
+                inFlight.incrementAndGet();
+                try {
+                    if (process.test(v4Message(message))) {
+                        receiver.acknowledge(message);
+                    } else {
+                        receiver.reject(message);
+                    }
+                } finally {
+                    inFlight.decrementAndGet();
+                }
             }
         } catch (Throwable error) {
-            // Closing the consumer ends the receive that waits for a message with a failure
-            if (!closing) {
-                failed.accept(error);
-            }
+            failed.accept(error);
         }
-    }
-
-    @Override
-    public CompletableFuture<Void> closeAsync() {
-        closing = true;
-        return CompletableFuture.allOf(receivers.stream().map(Receiver::closeAsync)
-                .toArray(CompletableFuture[]::new));
     }
 
     /**
-     * Closes the consumers and waits for the threads to process their last message, so that a pod that replaces this
-     * one doesn't receive a device's messages while this one still processes an earlier one.
+     * Closes the consumers. Completes when the threads have processed their last message too, so that nothing is
+     * received afterwards, and a pod that replaces this one doesn't receive a device's messages while this one still
+     * processes an earlier one.
      */
+    @Override
+    public CompletableFuture<Void> closeAsync() {
+        closing = true;
+        CompletableFuture<Void> closed = CompletableFuture.allOf(receivers.stream().map(Receiver::closeAsync)
+                .toArray(CompletableFuture[]::new));
+        CompletableFuture<Void> stopped = CompletableFuture.allOf(receiving.toArray(CompletableFuture[]::new))
+                .orTimeout(STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        return CompletableFuture.allOf(closed, stopped);
+    }
+
     @Override
     public void close() throws Exception {
         closeAsync().get();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(STOP_TIMEOUT_SECONDS);
-        for (Thread thread : threads) {
-            thread.join(Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())));
-            if (thread.isAlive()) {
-                throw new IllegalStateException(thread.getName() + " didn't stop within " + STOP_TIMEOUT_SECONDS
-                        + " s of closing its consumer");
-            }
-        }
     }
 
     @Override

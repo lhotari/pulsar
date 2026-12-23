@@ -709,6 +709,38 @@ public class IotScenarioTest {
     }
 
     @Test
+    public void routesTheKeysOfPartitionedTopicsByTheSegmentsRanges() {
+        assertThat(partitioned().gateways().producer().keyRouting()).isNull();
+        assertThat(partitioned("gateways.producer.keyRouting", "segmentRanges").gateways().producer().keyRouting())
+                .isEqualTo(IotScenario.Producer.SEGMENT_RANGES);
+        assertThatThrownBy(() -> partitioned("gateways.producer.keyRouting", "modulo"))
+                .hasMessageContaining("gateways.producer.keyRouting must be segmentRanges or unset, not modulo");
+        assertThatThrownBy(() -> partitioned("gateways.producer.keyRouting", "segmentRanges", "devices.keyType",
+                "bytes")).hasMessageContaining("gateways.producer.keyRouting needs topics.partitions");
+        assertThatThrownBy(() -> scalable("gateways.producer.keyRouting", "segmentRanges"))
+                .hasMessageContaining("gateways.producer.keyRouting needs topics.partitions");
+    }
+
+    @Test
+    public void rejectsPartitionsWithoutAReceiverQueue() {
+        assertThat(partitioned("applications.client.maxTotalReceiverQueueSize", 4).topics().partitions()).isEqualTo(4);
+        assertThatThrownBy(() -> partitioned("applications.client.maxTotalReceiverQueueSize", 3))
+                .hasMessageContaining("maxTotalReceiverQueueSize must be at least topics.partitions, 4, not 3");
+        // the client's default
+        assertThatThrownBy(() -> partitioned("topics.partitions", 50_001))
+                .hasMessageContaining("maxTotalReceiverQueueSize must be at least topics.partitions, 50001, not 50000");
+    }
+
+    @Test
+    public void rejectsLayoutsAndNamesThatTheBrokerCantHave() {
+        assertThat(scalable("topics.scalable.initialSegments", 65_536).scalable()).isTrue();
+        assertThatThrownBy(() -> scalable("topics.scalable.initialSegments", 65_537))
+                .hasMessageContaining("initialSegments must be at least 1 and at most 65536");
+        assertThatThrownBy(() -> scalable("topics.prefix", "topic://public/default/iot-partition-"))
+                .hasMessageContaining("whose topics are named as partitions");
+    }
+
+    @Test
     public void rejectsTheSettingsOfScalableTopicsWithoutThem() {
         assertThat(partitioned().subscriptionType()).isEqualTo(SubscriptionType.Key_Shared);
         assertThatThrownBy(() -> partitioned("topics.prefix", "topic://public/default/iot-"))
