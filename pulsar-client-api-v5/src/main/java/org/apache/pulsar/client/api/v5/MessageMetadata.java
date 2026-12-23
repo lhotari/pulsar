@@ -89,6 +89,18 @@ public interface MessageMetadata<T, BuilderT extends MessageMetadata<T, BuilderT
     /**
      * Set the sequence ID for producer deduplication.
      *
+     * <p>Each ID must be higher than those of all messages sent before it by the same producer, whatever
+     * their keys. With deduplication enabled, a message with a lower ID can be taken for a duplicate: it
+     * is dropped although its send succeeds. After a send has failed, send that message and the ones after
+     * it again in the same order.
+     *
+     * <p>Either set the ID of every message of a producer or of none. The IDs that are assigned
+     * automatically do not take the ones set here into account.
+     *
+     * <p>Deduplication applies within a segment of a scalable topic. A message that is sent again with the
+     * same ID after the topic's segments were split or merged, or after the producer was restarted, can be
+     * stored a second time.
+     *
      * @param sequenceId the sequence ID to assign to the message for deduplication purposes
      * @return this builder instance for chaining
      */

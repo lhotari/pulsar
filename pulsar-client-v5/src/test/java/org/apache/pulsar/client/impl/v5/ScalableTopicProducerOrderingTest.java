@@ -53,6 +53,7 @@ import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
+import org.apache.pulsar.client.api.PulsarClientException.InvalidMessageException;
 import org.apache.pulsar.client.api.PulsarClientException.NotFoundException;
 import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
 import org.apache.pulsar.client.api.v5.PulsarClientException.TimeoutException;
@@ -75,7 +76,8 @@ import org.testng.annotations.Test;
  * the test acknowledges or fails, and the dispatch executor runs its tasks on the test thread.
  *
  * <p>The layouts: segment 0 covers every key; it splits into segment 1 (the low half of the hash
- * space) and segment 2 (the high half); segment 1 then splits into segments 3 and 4.
+ * space) and segment 2 (the high half); segment 1 then splits into segments 3 and 4. Or segments 1
+ * and 2 merge into segment 5, which then splits into segments 6 (the low half) and 7 (the high half).
  */
 public class ScalableTopicProducerOrderingTest {
 
@@ -84,10 +86,14 @@ public class ScalableTopicProducerOrderingTest {
     private static final ClientSegmentLayout L0 = layout(0);
     private static final ClientSegmentLayout L1 = layout(1);
     private static final ClientSegmentLayout L2 = layout(2);
+    /** L2 with its segments 3, 4 and 2 merged into segment 9. */
+    private static final ClientSegmentLayout ALL_MERGED = layout(3);
+    private static final ClientSegmentLayout MERGED = mergedLayout(false);
+    private static final ClientSegmentLayout MERGED_THEN_SPLIT = mergedLayout(true);
 
-    /** A key of segment 3, and so of segments 1 and 0. */
+    /** A key of segments 3 and 6, and so of segments 1, 5 and 0. */
     private static final String KEY_A = keyIn(0x0000, 0x3fff);
-    /** A key of segment 2, and of segment 0. */
+    /** A key of segments 2 and 7, and so of segments 5 and 0. */
     private static final String KEY_B = keyIn(0x8000, 0xffff);
 
     /** A message handed to a segment producer, with the future its result is delivered on. */
@@ -97,6 +103,8 @@ public class ScalableTopicProducerOrderingTest {
     private final List<Sent> sent = Collections.synchronizedList(new ArrayList<>());
     private final Set<Long> closedSegments = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> segmentIds = new HashMap<>();
+    /** What the segment producers' {@code getLastSequenceId} returns, -1 by default. */
+    private final Map<Long, Long> lastSequenceIds = new ConcurrentHashMap<>();
     private final List<TestTimeout> sendTimeouts = new ArrayList<>();
     private TestExecutor dispatchExecutor;
     private ExecutorService completionExecutor;
@@ -114,8 +122,9 @@ public class ScalableTopicProducerOrderingTest {
         sent.clear();
         sendTimeouts.clear();
         closedSegments.clear();
+        lastSequenceIds.clear();
         segmentCloseResult = CompletableFuture.completedFuture(null);
-        for (var layout : List.of(L0, L1, L2)) {
+        for (var layout : List.of(L0, L1, L2, ALL_MERGED, MERGED, MERGED_THEN_SPLIT)) {
             for (var segment : layout.activeSegments()) {
                 segmentIds.put(segment.attachTopicName(), segment.segmentId());
             }
@@ -556,6 +565,340 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(sent).isEmpty();
     }
 
+    @Test
+    public void sequenceIdsAreSentInCallOrderToTheSegmentOfAMerge() {
+        create(L1);
+        var s7 = send(KEY_B, 7);
+        applyLayout(MERGED, L1);
+
+        // Segment 1, which owned this key, had nothing in flight. But segment 5 would take 7 for a
+        // duplicate once it has stored 10.
+        var s10 = send(KEY_A, 10);
+        assertThat(values(5)).isEmpty();
+        assertThat(producer.waitingSendCount()).isEqualTo(1);
+
+        complete(2, new TopicTerminatedException("sealed"));
+        assertThat(values(5)).containsExactly("7", "10");
+        // Nothing is held any more.
+        var s11 = send(KEY_A, 11);
+        assertThat(values(5)).containsExactly("7", "10", "11");
+        completeAll();
+        assertThat(List.of(s7, s10, s11)).allMatch(send -> segmentOf(send) == 5);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void parkedSequenceIdsWaitForEveryRetiringSegment() {
+        create(L1);
+        send(KEY_B, 5);
+        send(KEY_A, 7);
+        applyLayout(MERGED, L1);
+        var s8 = send(KEY_A, 8);
+
+        // Segment 1 has retired, but 5 can still come back from segment 2.
+        complete(1, new TopicTerminatedException("sealed"));
+        assertThat(values(5)).isEmpty();
+        assertThat(producer.waitingSendCount()).isEqualTo(2);
+
+        complete(2, new TopicTerminatedException("sealed"));
+        assertThat(values(5)).containsExactly("5", "7", "8");
+        completeAll();
+        assertThat(segmentOf(s8)).isEqualTo(5);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aSequenceIdWithoutAKeyIsReSentToASuccessorOfItsSegment() {
+        create(L1);
+        long low = sequenceIdIn(0, 0x0000, 0x7fff);
+        long high = sequenceIdIn(low + 1, 0x8000, 0xffff);
+        var lowSend = send(null, low);
+        send(null, high);
+        assertThat(values(1)).containsExactly(String.valueOf(low));
+        assertThat(values(2)).containsExactly(String.valueOf(high));
+        complete(2, null);
+
+        // Segment 2 has stored the higher ID and stays: it would take the lower one for a duplicate.
+        applyLayout(L2, L1);
+        complete(1, new TopicTerminatedException("sealed"));
+        assertThat(values(2)).containsExactly(String.valueOf(high));
+        completeAll();
+        assertThat(segmentOf(lowSend)).isIn(3L, 4L);
+    }
+
+    @Test
+    public void aMergeAppliedWhileReleasingKeepsTheSequenceIdsInOrder() {
+        create(L1);
+        send(KEY_A, 7);
+        applyLayout(L2, L1);
+        send(KEY_A, 8);
+
+        // Segment 1 has retired. Right after 7 is routed to segment 3, before 8 is, all segments merge,
+        // and the application sends 10, with a key that segment 1 didn't own.
+        AtomicBoolean merged = new AtomicBoolean();
+        producer.queuedDispatchHook = __ -> {
+            if (merged.compareAndSet(false, true)) {
+                listener.onLayoutChange(ALL_MERGED, L2);
+                send(KEY_B, 10);
+            }
+        };
+        complete(1, new TopicTerminatedException("sealed"));
+        assertThat(merged).isTrue();
+        assertThat(values(3)).isEmpty();
+        assertThat(values(9)).containsExactly("7", "8", "10");
+        completeAll();
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void sequenceIdsStayInOrderWhenAMergedSegmentSplitsWhileItsParentRetires() {
+        create(L1);
+        send(KEY_B, 7);
+        applyLayout(MERGED, L1);
+        send(KEY_A, 15);
+        applyLayout(MERGED_THEN_SPLIT, MERGED);
+        // In this layout, no key of segment 6 overlaps segment 2, which still retires.
+        send(KEY_A, 20);
+        assertThat(sent).hasSize(1);
+
+        complete(2, new TopicTerminatedException("sealed"));
+        assertThat(values(5)).isEmpty();
+        assertThat(values(6)).containsExactly("15", "20");
+        assertThat(values(7)).containsExactly("7");
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void heldSequenceIdsFailWithAnEarlierOneThatTimesOut() throws Exception {
+        create(L1, 1000);
+        List<String> failures = new ArrayList<>();
+        var s7 = send(KEY_B, 7);
+        recordFailure(s7, "7", failures);
+        applyLayout(MERGED, L1);
+        var s8 = send(KEY_A, 8);
+        recordFailure(s8, "8", failures);
+        var s9 = send(KEY_B, 9);
+        recordFailure(s9, "9", failures);
+
+        sendTimeouts.get(0).fire();
+        dispatchExecutor.runAll();
+        // Sent now, 8 would make segment 5 drop a second attempt to send 7.
+        assertThat(values(5)).isEmpty();
+        assertThat(failures).containsExactly("7", "8", "9");
+        assertThat(List.of(s7, s8, s9)).allSatisfy(ScalableTopicProducerOrderingTest::assertTimedOut);
+        assertThat(sendTimeouts.subList(1, 3)).allMatch(TestTimeout::isCancelled);
+        assertThat(memory.currentUsage()).isZero();
+
+        // The application sends them again, in order.
+        send(KEY_B, 7);
+        send(KEY_A, 8);
+        assertThat(values(5)).containsExactly("7", "8");
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aSequenceIdInFlightIsNotReSentAfterAnEarlierOneTimedOut() throws Exception {
+        create(L1, 1000);
+        var s7 = send(KEY_B, 7);
+        var s8 = send(KEY_B, 8);
+        var s9 = send(KEY_A, 9);
+        sendTimeouts.get(0).fire();
+        dispatchExecutor.runAll();
+        assertTimedOut(s7);
+        // Their segments' producers have them: they can still be stored.
+        assertThat(s8).isNotDone();
+        assertThat(s9).isNotDone();
+
+        applyLayout(MERGED, L1);
+        complete(1, null);
+        assertThat(segmentOf(s9)).isEqualTo(1);
+        complete(s -> s.value().equals("8"), new TopicTerminatedException("sealed"));
+        assertTimedOut(s8);
+        assertThat(values(5)).isEmpty();
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(producer.inFlightSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+
+        send(KEY_B, 7);
+        assertThat(values(5)).containsExactly("7");
+    }
+
+    @Test
+    public void sequenceIdsQueuedForASegmentProducerFailWithAnEarlierOneThatTimesOut() throws Exception {
+        create(L1, 1000);
+        send(KEY_B, 7);
+        var creation = new CompletableFuture<Producer<String>>();
+        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
+        applyLayout(MERGED, L1);
+        var s8 = send(KEY_A, 8);
+        complete(2, new TopicTerminatedException("sealed"));
+        // Both were released, and wait for the producer of segment 5.
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(producer.queuedDispatchCount()).isEqualTo(2);
+
+        sendTimeouts.get(0).fire();
+        assertTimedOut(s8);
+        assertThat(producer.queuedDispatchCount()).isZero();
+        send(KEY_B, 7);
+        creation.complete(segmentProducer(5));
+        dispatchExecutor.runAll();
+        assertThat(values(5)).containsExactly("7");
+        completeAll();
+        assertThat(producer.inFlightSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void heldSequenceIdsFailWithAnEarlierOneWhoseRetirementExpires() {
+        create(L1);
+        var s7 = send(KEY_B, 7);
+        complete(2, new TopicTerminatedException("sealed"));
+        var s8 = send(KEY_B, 8);
+        var s9 = send(KEY_A, 9);
+        assertThat(producer.waitingSendCount()).isEqualTo(3);
+
+        // No layout arrives.
+        producer.checkRetirement(2, 10);
+        dispatchExecutor.runAll();
+        assertThat(List.of(s7, s8, s9)).allMatch(CompletableFuture::isCompletedExceptionally);
+        assertThat(sent).hasSize(1);
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+
+        send(KEY_A, 10);
+        assertThat(values(1)).containsExactly("10");
+    }
+
+    @Test
+    public void aSequenceIdThatExpiresDoesNotFailTheEarlierOnes() throws Exception {
+        create(L1, 1000);
+        var s7 = send(KEY_B, 7);
+        applyLayout(MERGED, L1);
+        var s8 = send(KEY_A, 8);
+        var s9 = send(KEY_A, 9);
+        var s10 = send(KEY_A, 10);
+
+        sendTimeouts.get(2).fire();
+        dispatchExecutor.runAll();
+        assertTimedOut(s9);
+        assertTimedOut(s10);
+        complete(2, new TopicTerminatedException("sealed"));
+        assertThat(values(5)).containsExactly("7", "8");
+        completeAll();
+        assertThat(segmentOf(s7)).isEqualTo(5);
+        assertThat(segmentOf(s8)).isEqualTo(5);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aSequenceIdBetweenTwoFailuresFailsWithTheEarlierOne() throws Exception {
+        create(L1, 1000);
+        send(KEY_B, 7);
+        var s8 = send(KEY_B, 8);
+        // 8 is not re-sent after this, nor is 12 after 11 has failed.
+        sendTimeouts.get(0).fire();
+        var s10 = send(KEY_A, 10);
+        send(KEY_B, 11);
+        var s12 = send(KEY_B, 12);
+        sendTimeouts.get(3).fire();
+
+        applyLayout(MERGED, L1);
+        complete(1, new TopicTerminatedException("sealed"));
+        assertThat(producer.waitingSendCount()).isEqualTo(1);
+        complete(s -> s.value().equals("8"), new TopicTerminatedException("sealed"));
+        assertTimedOut(s8);
+        assertTimedOut(s10);
+        complete(2, new TopicTerminatedException("sealed"));
+        assertTimedOut(s12);
+        assertThat(values(5)).isEmpty();
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aRejectedMessageDoesNotFailTheLaterSequenceIds() {
+        create(L1);
+        var s7 = send(KEY_B, 7);
+        var s8 = send(KEY_B, 8);
+        applyLayout(MERGED, L1);
+        var s9 = send(KEY_A, 9);
+        complete(s -> s.value().equals("7"), new InvalidMessageException("too large"));
+        assertThat(s7).isCompletedExceptionally();
+
+        complete(2, new TopicTerminatedException("sealed"));
+        assertThat(values(5)).containsExactly("8", "9");
+        completeAll();
+        assertThat(segmentOf(s8)).isEqualTo(5);
+        assertThat(segmentOf(s9)).isEqualTo(5);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aSequenceIdWhoseFutureTheCallerCompletedIsStillSentInItsPlace() {
+        create(L1);
+        var s7 = send(KEY_B, 7);
+        applyLayout(MERGED, L1);
+        send(KEY_A, 8);
+        // The caller may send 7 again: segment 5 must have stored it before 8, or not at all.
+        s7.cancel(false);
+
+        complete(2, new TopicTerminatedException("sealed"));
+        assertThat(values(5)).containsExactly("7", "8");
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void closeAndFlushCoverHeldSequenceIds() {
+        create(L1);
+        send(KEY_B, 7);
+        applyLayout(MERGED, L1);
+        var s8 = send(KEY_A, 8);
+        var flushed = producer.flushAsync();
+        assertThat(producer.waitingSendCount()).isEqualTo(1);
+        assertThat(flushed).isNotDone();
+
+        assertThat(producer.closeAsync()).isCompleted();
+        assertClosedFailure(s8);
+        complete(2, new AlreadyClosedException("closed"));
+        assertThat(flushed).isDone();
+        assertThat(sent).hasSize(1);
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void lastSequenceIdDoesNotFallBackWhenItsSegmentIsDropped() {
+        create(L0);
+        lastSequenceIds.put(0L, 41L);
+        send(KEY_A, 41);
+        complete(0, null);
+        assertThat(producer.lastSequenceId()).isEqualTo(41);
+
+        applyLayout(L1, L0);
+        assertThat(producer.lastSequenceId()).isEqualTo(41);
+        lastSequenceIds.put(1L, 42L);
+        send(KEY_A, 42);
+        complete(1, null);
+        assertThat(producer.lastSequenceId()).isEqualTo(42);
+    }
+
+    private static void recordFailure(CompletableFuture<?> send, String value, List<String> failures) {
+        send.whenComplete((__, failure) -> {
+            if (failure != null) {
+                failures.add(value);
+            }
+        });
+    }
+
+    private static void assertTimedOut(CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send) {
+        assertThat(send).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
+                .havingCause().isInstanceOf(TimeoutException.class);
+    }
+
     private static void assertClosedFailure(CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send) {
         Class<?> alreadyClosed = org.apache.pulsar.client.api.v5.PulsarClientException.AlreadyClosedException.class;
         assertThat(send).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
@@ -582,6 +925,14 @@ public class ScalableTopicProducerOrderingTest {
 
     private CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send(String key, String value) {
         var future = producer.sendInternalAsync(key, value, null, null, null, null, null, null, null);
+        dispatchExecutor.runAll();
+        return future;
+    }
+
+    /** Send a message with a sequence ID set by the application, which is its value too. */
+    private CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send(String key, long sequenceId) {
+        var future = producer.sendInternalAsync(key, String.valueOf(sequenceId), null, null, sequenceId,
+                null, null, null, null);
         dispatchExecutor.runAll();
         return future;
     }
@@ -659,6 +1010,8 @@ public class ScalableTopicProducerOrderingTest {
             });
             return builder;
         });
+        when(producer.getLastSequenceId())
+                .thenAnswer(__ -> lastSequenceIds.getOrDefault(segmentId, -1L));
         when(producer.closeAsync()).thenAnswer(__ -> {
             closedSegments.add(segmentId);
             return segmentCloseResult;
@@ -677,8 +1030,39 @@ public class ScalableTopicProducerOrderingTest {
         }
     }
 
+    /** The first ID from {@code first} on whose segment-routing hash is in {@code [start, end]}. */
+    private static long sequenceIdIn(long first, int start, int end) {
+        for (long id = first; ; id++) {
+            int hash = SegmentRouter.hash(String.valueOf(id));
+            if (hash >= start && hash <= end) {
+                return id;
+            }
+        }
+    }
+
+    /** Segments 1 and 2 merged into segment 5, and that one split into segments 6 and 7 if {@code split}. */
+    private static ClientSegmentLayout mergedLayout(boolean split) {
+        ScalableTopicDAG dag = new ScalableTopicDAG().setEpoch(split ? 3 : 2);
+        dag.addSegment().setSegmentId(1).setHashStart(0).setHashEnd(0x7fff)
+                .setState(SegmentState.SEALED).setCreatedAtEpoch(1);
+        dag.addSegment().setSegmentId(2).setHashStart(0x8000).setHashEnd(0xffff)
+                .setState(SegmentState.SEALED).setCreatedAtEpoch(1);
+        var merged = dag.addSegment().setSegmentId(5).setHashStart(0).setHashEnd(0xffff)
+                .setState(split ? SegmentState.SEALED : SegmentState.ACTIVE).setCreatedAtEpoch(2);
+        merged.addParentId(1);
+        merged.addParentId(2);
+        if (split) {
+            dag.addSegment().setSegmentId(6).setHashStart(0).setHashEnd(0x7fff)
+                    .setState(SegmentState.ACTIVE).setCreatedAtEpoch(3).addParentId(5);
+            dag.addSegment().setSegmentId(7).setHashStart(0x8000).setHashEnd(0xffff)
+                    .setState(SegmentState.ACTIVE).setCreatedAtEpoch(3).addParentId(5);
+        }
+        return ClientSegmentLayout.fromProto(dag, TOPIC);
+    }
+
     private static ClientSegmentLayout layout(long epoch) {
         ScalableTopicDAG dag = new ScalableTopicDAG().setEpoch(epoch);
+        SegmentState last = epoch >= 3 ? SegmentState.SEALED : SegmentState.ACTIVE;
         dag.addSegment().setSegmentId(0).setHashStart(0).setHashEnd(0xffff)
                 .setState(epoch >= 1 ? SegmentState.SEALED : SegmentState.ACTIVE).setCreatedAtEpoch(0);
         if (epoch >= 1) {
@@ -686,13 +1070,20 @@ public class ScalableTopicProducerOrderingTest {
                     .setState(epoch >= 2 ? SegmentState.SEALED : SegmentState.ACTIVE).setCreatedAtEpoch(1)
                     .addParentId(0);
             dag.addSegment().setSegmentId(2).setHashStart(0x8000).setHashEnd(0xffff)
-                    .setState(SegmentState.ACTIVE).setCreatedAtEpoch(1).addParentId(0);
+                    .setState(last).setCreatedAtEpoch(1).addParentId(0);
         }
         if (epoch >= 2) {
             dag.addSegment().setSegmentId(3).setHashStart(0).setHashEnd(0x3fff)
-                    .setState(SegmentState.ACTIVE).setCreatedAtEpoch(2).addParentId(1);
+                    .setState(last).setCreatedAtEpoch(2).addParentId(1);
             dag.addSegment().setSegmentId(4).setHashStart(0x4000).setHashEnd(0x7fff)
-                    .setState(SegmentState.ACTIVE).setCreatedAtEpoch(2).addParentId(1);
+                    .setState(last).setCreatedAtEpoch(2).addParentId(1);
+        }
+        if (epoch >= 3) {
+            var merged = dag.addSegment().setSegmentId(9).setHashStart(0).setHashEnd(0xffff)
+                    .setState(SegmentState.ACTIVE).setCreatedAtEpoch(3);
+            merged.addParentId(3);
+            merged.addParentId(4);
+            merged.addParentId(2);
         }
         return ClientSegmentLayout.fromProto(dag, TOPIC);
     }
