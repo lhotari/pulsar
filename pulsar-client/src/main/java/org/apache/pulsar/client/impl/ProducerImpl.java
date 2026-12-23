@@ -265,6 +265,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             this.lastSequenceIdPushed = -1L;
             this.msgIdGenerator = 0L;
         }
+        if (conf.getResumeAfterSequenceId() != null) {
+            this.msgIdGenerator = Math.max(msgIdGenerator, conf.getResumeAfterSequenceId() + 1L);
+        }
 
         if (conf.isEncryptionEnabled()) {
             String logCtx = "[" + topic + "] [" + producerName + "] [" + producerId + "]";
@@ -410,6 +413,11 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     @Override
     public long getLastSequenceId() {
         return lastSequenceIdPublished;
+    }
+
+    /** The highest sequence ID of any message, also of those that failed or weren't acknowledged. */
+    public long getLastUsedSequenceId() {
+        return Math.max(msgIdGenerator - 1, lastSequenceIdPushed);
     }
 
     @Override
@@ -2316,6 +2324,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                     // sequence id sent by broker in subsequent producer reconnects
                     this.lastSequenceIdPublished = lastSequenceId;
                     this.msgIdGenerator = lastSequenceId + 1;
+                } else if (conf.getResumeAfterSequenceId() != null && !producerCreatedFuture().isDone()) {
+                    this.msgIdGenerator = Math.max(msgIdGenerator, lastSequenceId + 1);
                 }
 
                 resendMessages(cnx, epoch);

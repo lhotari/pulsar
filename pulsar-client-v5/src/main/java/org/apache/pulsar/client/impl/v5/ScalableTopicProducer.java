@@ -46,6 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.schema.KeyValueSchema;
@@ -58,6 +59,7 @@ import org.apache.pulsar.client.api.v5.async.AsyncProducer;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.EntryBucketBatcherBuilder;
 import org.apache.pulsar.client.impl.MemoryLimitController;
+import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
@@ -202,6 +204,13 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
 
     /** The highest sequence ID published by the segment producers that a layout has dropped and that are closed. */
     private final AtomicLong closedLastSequenceId = new AtomicLong(-1);
+
+    /**
+     * The highest sequence ID that the closed producers of a segment have used, if this producer has a name. The
+     * segment can be in a later layout again, for example when an earlier layout arrived out of order. A producer
+     * created again must not reuse the IDs: the segment would drop its messages as duplicates and report them as sent.
+     */
+    private final Map<Long, Long> usedSequenceIds = new ConcurrentHashMap<>();
 
     /**
      * Per-segment dispatch chain. Each head drains a removable ordered queue whose sole job
@@ -2257,6 +2266,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                                         .exceptionMessage(ex).log("Error closing producer for segment");
                             }
                         });
+                rememberUsedSequenceIds(entry.getKey(), producerFuture);
                 segmentProducers.remove(entry.getKey());
                 dropDispatchChain(entry.getKey());
             }
@@ -2264,6 +2274,16 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
 
         log.info().attr("epoch", layout.epoch())
                 .attr("activeSegments", newSegmentIds).log("Layout applied");
+    }
+
+    /** Called when the segment producer is closing and doesn't take messages any more. */
+    private void rememberUsedSequenceIds(long segmentId, SegmentProducerFuture<T> producer) {
+        // Without a name of its own, a new producer gets a new one from the broker.
+        if (StringUtils.isNotEmpty(producerConf.getProducerName())
+                && producer.isDone() && !producer.isCompletedExceptionally()
+                && producer.join() instanceof ProducerImpl<T> segmentProducer) {
+            usedSequenceIds.merge(segmentId, segmentProducer.getLastUsedSequenceId(), Math::max);
+        }
     }
 
     /**
@@ -2356,6 +2376,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             if (producerConf.getProducerName() != null
                     && !producerConf.getProducerName().isEmpty()) {
                 segConf.setProducerName(producerConf.getProducerName() + "-seg-" + id);
+                segConf.setResumeAfterSequenceId(usedSequenceIds.get(id));
             }
             applyEntryBucketing(segConf, segment);
             segmentProducersCreated.incrementAndGet();
