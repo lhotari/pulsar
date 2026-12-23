@@ -506,17 +506,17 @@ public class PendingAckPersistentTest extends TransactionTestBase {
         String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/cumulative-ack-inside-batch");
         admin.topics().createNonPartitionedTopic(topic);
         String subName = "sub";
-        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName(subName)
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(subName)
                 .subscriptionType(SubscriptionType.Exclusive).subscribe();
         int batchSize = 4;
         @Cleanup
-        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(true)
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(true)
                 .batchingMaxMessages(batchSize).batchingMaxPublishDelay(10, TimeUnit.SECONDS).create();
         List<String> messages = new ArrayList<>();
         List<CompletableFuture<MessageId>> sends = new ArrayList<>();
         for (int i = 0; i < 2 * batchSize; i++) {
             messages.add("m-" + i);
-            sends.add(producer.sendAsync(messages.get(i).getBytes()));
+            sends.add(producer.sendAsync(messages.get(i)));
         }
         FutureUtil.waitForAll(sends).get();
 
@@ -524,7 +524,9 @@ public class PendingAckPersistentTest extends TransactionTestBase {
                 .withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
         int acknowledged = 2;
         for (int i = 0; i < acknowledged; i++) {
-            MessageId messageId = consumer.receive().getMessageId();
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            MessageId messageId = message.getMessageId();
             assertEquals(batchSize, ((BatchMessageIdImpl) messageId).getBatchSize());
             consumer.acknowledgeCumulativeAsync(messageId, txn).get();
         }
@@ -543,14 +545,14 @@ public class PendingAckPersistentTest extends TransactionTestBase {
         }
 
         @Cleanup
-        Consumer<byte[]> nextConsumer = pulsarClient.newConsumer().topic(topic).subscriptionName(subName)
+        Consumer<String> nextConsumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(subName)
                 .subscriptionType(SubscriptionType.Exclusive).subscribe();
-        List<String> received = new ArrayList<>();
-        Message<byte[]> message;
-        while ((message = nextConsumer.receive(3, TimeUnit.SECONDS)) != null) {
-            received.add(new String(message.getData()));
+        for (String expected : commit ? messages.subList(acknowledged, messages.size()) : messages) {
+            Message<String> message = nextConsumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(expected, message);
+            assertEquals(expected, message.getValue());
         }
-        assertEquals(commit ? messages.subList(acknowledged, messages.size()) : messages, received);
+        assertNoMoreMessages(nextConsumer);
     }
 
     @Test
