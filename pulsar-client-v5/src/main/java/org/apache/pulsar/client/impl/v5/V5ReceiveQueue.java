@@ -24,14 +24,15 @@ import io.netty.util.Timer;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
@@ -52,6 +53,11 @@ import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
  * receive's future are one step, with which a cancellation competes. A batch receive leaves its messages in the
  * buffer until it completes. A cancelled receive therefore leaves the messages for the next one, in order. This
  * matters most for a stream consumer, whose next cumulative ack would acknowledge a message that got lost here.
+ *
+ * <p>Each receive takes its messages from the head of the buffer in one step, so a batch never has a gap. There is no
+ * order between receives on different threads after that: a blocking receive can return its message before the
+ * application gets an earlier one that another receive took. An application that depends on the order, as with
+ * cumulative acks, must not receive on several threads at a time.
  *
  * <p>Backpressure: {@link #offer} returns a future that completes only when the buffer has room.
  * Producers gate re-arming on it, so the buffer is bounded by {@code receiverQueueSize} plus one
@@ -97,6 +103,10 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
     private volatile int largestPendingBatch = 0;
     private volatile boolean producersPaused = false;
     private volatile boolean closed = false;
+
+    /** Test seam: runs on the executor after the pending receives were served, and before the pending batches are. */
+    @VisibleForTesting
+    volatile Runnable beforeBatchesServedHook;
 
     /** Test seam: runs on the executor between the pause decision and its publication. */
     @VisibleForTesting
@@ -194,6 +204,12 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
         return (int) Math.min(Integer.MAX_VALUE, (long) watermark + largestPendingBatch);
     }
 
+    /** The number of buffered messages at which producers pause. */
+    @VisibleForTesting
+    int bufferLimit() {
+        return withPendingBatch(highWatermark);
+    }
+
     /** Resume paused producers once the buffer has drained to the low watermark. */
     private void maybeResumeProducers() {
         if (buffer.size() <= withPendingBatch(lowWatermark) && !capacityWaiters.isEmpty()) {
@@ -228,23 +244,41 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
      * The timeout is armed on the client timer; no thread is parked while waiting.
      */
     CompletableFuture<Message<T>> receiveAsync(Duration timeout) {
+        long deadlineNanos;
+        try {
+            deadlineNanos = System.nanoTime() + timeout.toNanos();
+        } catch (ArithmeticException e) {
+            return CompletableFuture.failedFuture(e);
+        }
         ReceiveFuture<Message<T>> result = new ReceiveFuture<>();
         executor.execute(() -> {
             register(result);
-            if (result.isClaimed()) {
-                return;
-            }
-            long millis = timeout.toMillis();
-            if (millis <= 0) {
-                expireReceive(result);
-                return;
-            }
-            Timeout t = timer.newTimeout(ignored -> executor.execute(() -> expireReceive(result)),
-                    millis, TimeUnit.MILLISECONDS);
-            // Cancel the timer when the message is handed off (or on close) so it doesn't linger.
-            result.whenComplete((r, e) -> t.cancel());
+            expireAt(deadlineNanos, result, () -> expireReceive(result));
         });
         return result;
+    }
+
+    /** Runs on {@code executor}: arrange for a pending receive to expire, unless it has completed already. */
+    private void expireAt(long deadlineNanos, ReceiveFuture<?> receive, Runnable expire) {
+        if (receive.isClaimed()) {
+            return;
+        }
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0) {
+            expire.run();
+            return;
+        }
+        try {
+            Timeout t = timer.newTimeout(ignored -> executor.execute(expire), remainingNanos, TimeUnit.NANOSECONDS);
+            // Cancel the timer when the message is handed off (or on close) so it doesn't linger.
+            receive.whenComplete((r, e) -> t.cancel());
+        } catch (RuntimeException e) {
+            // The client is closing. Without a timer, the receive could wait forever.
+            pendingReceives.remove(receive);
+            pendingBatches.remove(receive);
+            publishPendingBatchSizes();
+            receive.completeExceptionally(e);
+        }
     }
 
     /**
@@ -286,7 +320,7 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
 
     /** Take the next message for the receive, unless the receive has been cancelled or there is no message. */
     private Message<T> pollFor(ReceiveFuture<Message<T>> receive) {
-        synchronized (receive) {
+        synchronized (receive.claimLock) {
             if (receive.claimed) {
                 return null;
             }
@@ -297,20 +331,17 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
     }
 
     /**
-     * Take the batch's messages, unless it has been cancelled, or isn't full and still has time left. A blocking
-     * receive can take some of the messages meanwhile, so the batch may turn out smaller even then.
+     * Take up to {@code max} messages for the batch, unless it has been cancelled or there are fewer than {@code min}.
+     * A blocking receive can take some of the messages meanwhile, so the batch may turn out smaller even then.
      */
-    private List<Message<T>> pollFor(BatchFuture<T> receive, boolean expired) {
-        synchronized (receive) {
-            if (receive.claimed || (!expired && buffer.size() < receive.maxMessages)) {
+    private List<Message<T>> pollFor(BatchFuture<T> receive, int min, int max) {
+        synchronized (receive.claimLock) {
+            if (receive.claimed || buffer.size() < min) {
                 return null;
             }
             List<Message<T>> batch = new ArrayList<>();
-            Message<T> msg;
-            while (batch.size() < receive.maxMessages && (msg = buffer.poll()) != null) {
-                batch.add(msg);
-            }
-            receive.claimed = expired || !batch.isEmpty();
+            buffer.drainTo(batch, max);
+            receive.claimed = min == 0 || !batch.isEmpty();
             return receive.claimed ? batch : null;
         }
     }
@@ -321,6 +352,9 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
     }
 
     private void handOff(BatchFuture<T> receive, List<Message<T>> batch) {
+        // Before the continuations run, for which producers may not see the batch's room any more.
+        pendingBatches.remove(receive);
+        publishPendingBatchSizes();
         batch.forEach(onHandoff);
         receive.completeClaimed(batch);
     }
@@ -331,36 +365,45 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
      * another receive.
      */
     private void drainToPendingReceives() {
+        // Look again from the start each time: the continuations may have changed what is pending.
+        boolean served;
+        do {
+            boolean receivesServed = servePendingReceives();
+            Runnable hook = beforeBatchesServedHook;
+            if (hook != null) {
+                hook.run();
+            }
+            served = receivesServed && servePendingBatch();
+        } while (served);
+        hasPendingReceives = !pendingReceives.isEmpty();
+        publishPendingBatchSizes();
+        maybeResumeProducers();
+    }
+
+    /** Returns whether no receive is left waiting. While there is one, the next message is for it, not for a batch. */
+    private boolean servePendingReceives() {
         ReceiveFuture<Message<T>> receive;
         while ((receive = pendingReceives.peek()) != null) {
             Message<T> msg = pollFor(receive);
             if (msg == null && !receive.isClaimed()) {
-                break;
+                return false;
             }
             pendingReceives.remove();
             if (msg != null) {
                 handOff(receive, msg);
             }
         }
-        while (serveOnePendingBatch()) {
-            // Look again from the start: the continuations may have changed what is pending.
-        }
-        hasPendingReceives = !pendingReceives.isEmpty();
-        publishPendingBatchSizes();
-        maybeResumeProducers();
+        return true;
     }
 
-    private boolean serveOnePendingBatch() {
-        for (Iterator<BatchFuture<T>> it = pendingBatches.iterator(); it.hasNext();) {
-            BatchFuture<T> receive = it.next();
-            List<Message<T>> batch = pollFor(receive, false);
+    /** Returns whether there was a batch to serve. */
+    private boolean servePendingBatch() {
+        pendingBatches.removeIf(ReceiveFuture::isClaimed);
+        for (BatchFuture<T> receive : pendingBatches) {
+            List<Message<T>> batch = pollFor(receive, receive.maxMessages, receive.maxMessages);
             if (batch != null) {
-                it.remove();
                 handOff(receive, batch);
                 return true;
-            }
-            if (receive.isClaimed()) {
-                it.remove();
             }
         }
         return false;
@@ -380,11 +423,18 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
     /**
      * Receive up to {@code maxMessages}, waiting (asynchronously) up to {@code timeout} for the batch to fill up.
      * The messages stay in the buffer until then, so another receive can take them first, and a batch receive that
-     * is cancelled doesn't take any.
+     * is cancelled doesn't take any. Without time to wait, the batch is empty, whatever the buffer holds.
      */
     CompletableFuture<List<Message<T>>> receiveMultiAsync(int maxMessages, Duration timeout) {
-        if (maxMessages <= 0) {
+        if (maxMessages <= 0 || timeout.isZero() || timeout.isNegative()) {
+            // Without the executor, which a continuation that asks for this may be running on.
             return CompletableFuture.completedFuture(new ArrayList<>());
+        }
+        long deadlineNanos;
+        try {
+            deadlineNanos = System.nanoTime() + timeout.toNanos();
+        } catch (ArithmeticException e) {
+            return CompletableFuture.failedFuture(e);
         }
         BatchFuture<T> result = new BatchFuture<>(maxMessages);
         executor.execute(() -> {
@@ -392,39 +442,26 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
                 result.completeExceptionally(alreadyClosed());
                 return;
             }
-            result.whenComplete((r, e) -> {
-                if (e != null) {
-                    // Cancelled: stop keeping room for the batch.
-                    executor.execute(this::drainToPendingReceives);
-                }
-            });
+            // However it completes, also if the application does it: stop keeping room for the batch.
+            result.whenComplete((r, e) -> executor.execute(this::drainToPendingReceives));
             pendingBatches.add(result);
             // Published before the drain looks at the buffer, like the flag of a single receive.
             publishPendingBatchSizes();
             drainToPendingReceives();
-            if (result.isClaimed()) {
-                return;
-            }
-            long millis = timeout.toMillis();
-            if (millis <= 0) {
-                expireBatch(result);
-                return;
-            }
-            Timeout t = timer.newTimeout(ignored -> executor.execute(() -> expireBatch(result)),
-                    millis, TimeUnit.MILLISECONDS);
-            result.whenComplete((r, e) -> t.cancel());
+            expireAt(deadlineNanos, result, () -> expireBatch(result));
         });
         return result;
     }
 
-    /** Runs on {@code executor}: the batch's timeout has elapsed, so it completes with what there is. */
+    /**
+     * Runs on {@code executor}: the batch's timeout has elapsed, so it completes with what there is, unless a receive
+     * is waiting for that.
+     */
     private void expireBatch(BatchFuture<T> result) {
         drainToPendingReceives();
-        List<Message<T>> batch = pollFor(result, true);
+        List<Message<T>> batch = pollFor(result, 0, pendingReceives.isEmpty() ? result.maxMessages : 0);
         if (batch != null) {
-            pendingBatches.remove(result);
             handOff(result, batch);
-            publishPendingBatchSizes();
             maybeResumeProducers();
         }
     }
@@ -535,20 +572,26 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
     /**
      * The future of a receive, completed once by whoever claims it first: the queue, which claims it together with
      * taking a message from the buffer, or its owner by cancelling it, or completing it in another way such as
-     * {@link CompletableFuture#orTimeout}.
+     * {@link CompletableFuture#orTimeout}. What completes a future without claiming it would lose the message taken for
+     * it, so all of these are overridden.
      */
     private static class ReceiveFuture<R> extends CompletableFuture<R> {
-        /** Guarded by {@code this}, which is never held while the future is completed. */
+        /** Not the future itself, which the application could lock. Never held while the future is completed. */
+        final Object claimLock = new Object();
         boolean claimed;
 
-        synchronized boolean isClaimed() {
-            return claimed;
+        boolean isClaimed() {
+            synchronized (claimLock) {
+                return claimed;
+            }
         }
 
-        private synchronized boolean claim() {
-            boolean first = !claimed;
-            claimed = true;
-            return first;
+        private boolean claim() {
+            synchronized (claimLock) {
+                boolean first = !claimed;
+                claimed = true;
+                return first;
+            }
         }
 
         /** Complete a future that the queue has claimed. */
@@ -569,6 +612,32 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
         @Override
         public boolean cancel(boolean mayInterruptIfRunning) {
             return claim() ? super.cancel(mayInterruptIfRunning) : isCancelled();
+        }
+
+        /** Also used by {@link #completeAsync(Supplier)}. */
+        @Override
+        public CompletableFuture<R> completeAsync(Supplier<? extends R> supplier, Executor executor) {
+            executor.execute(() -> {
+                if (isDone()) {
+                    return;
+                }
+                try {
+                    complete(supplier.get());
+                } catch (Throwable ex) {
+                    completeExceptionally(ex);
+                }
+            });
+            return this;
+        }
+
+        @Override
+        public void obtrudeValue(R value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void obtrudeException(Throwable ex) {
+            throw new UnsupportedOperationException();
         }
     }
 
