@@ -107,6 +107,10 @@ public class MessageDeduplication {
     private volatile Status status;
     private CompletableFuture<Void> statusChangeFuture = CompletableFuture.completedFuture(null);
 
+    // Set when the cursor failed to be deleted. The managed ledger still lists it, but it can't be used anymore: the
+    // delete has to be completed before a new cursor can be opened.
+    private volatile boolean cursorDeleteFailed;
+
     // Map that contains the highest sequenceId that have been sent by each producers. The map will be updated before
     // the messages are persisted
     @VisibleForTesting
@@ -205,6 +209,7 @@ public class MessageDeduplication {
                                     .exception(exception)
                                     .log("Deleted deduplication cursor error");
                             // Leave Removing so the next checkStatus() retries the delete
+                            cursorDeleteFailed = true;
                             status = Status.Failed;
                         }
                     }
@@ -241,6 +246,7 @@ public class MessageDeduplication {
                                     log.warn()
                                             .exceptionMessage(exception)
                                             .log("Failed to disable deduplication");
+                                    cursorDeleteFailed = true;
                                     status = Status.Failed;
                                     future.completeExceptionally(exception);
                                 }
@@ -254,7 +260,8 @@ public class MessageDeduplication {
                 status = Status.Recovering;
                 final CompletableFuture<Void> future;
                 try {
-                    future = openCursor(managedLedger, PersistentTopic.DEDUPLICATION_CURSOR_NAME)
+                    future = completeFailedCursorDelete()
+                            .thenCompose(__ -> openCursor(managedLedger, PersistentTopic.DEDUPLICATION_CURSOR_NAME))
                             .thenCompose(this::replayCursor);
                 } catch (Throwable e) {
                     status = Status.Failed;
@@ -274,6 +281,30 @@ public class MessageDeduplication {
                 return CompletableFuture.completedFuture(null);
             }
         }
+    }
+
+    private CompletableFuture<Void> completeFailedCursorDelete() {
+        if (!cursorDeleteFailed) {
+            return CompletableFuture.completedFuture(null);
+        }
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        managedLedger.asyncDeleteCursor(PersistentTopic.DEDUPLICATION_CURSOR_NAME, new DeleteCursorCallback() {
+            @Override
+            public void deleteCursorComplete(Object ctx) {
+                cursorDeleteFailed = false;
+                future.complete(null);
+            }
+
+            @Override
+            public void deleteCursorFailed(ManagedLedgerException exception, Object ctx) {
+                if (exception instanceof ManagedLedgerException.CursorNotFoundException) {
+                    deleteCursorComplete(ctx);
+                } else {
+                    future.completeExceptionally(exception);
+                }
+            }
+        }, null);
+        return future;
     }
 
     private CompletableFuture<Void> replayCursor(ManagedCursor cursor) {

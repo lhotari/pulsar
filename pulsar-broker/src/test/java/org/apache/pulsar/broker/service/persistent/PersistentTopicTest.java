@@ -802,6 +802,70 @@ public class PersistentTopicTest extends BrokerTestBase {
         assertThat(topic.shouldProducerMigrate()).as("resource initialization needs another check").isFalse();
     }
 
+    @DataProvider(name = "cursorIsDeletedFromStore")
+    public Object[][] cursorIsDeletedFromStore() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /**
+     * The cursor's delete can also fail after it has reached the metadata store.
+     */
+    @Test(timeOut = 60000, dataProvider = "cursorIsDeletedFromStore")
+    public void testDeduplicationIsEnabledAgainAfterItsCursorFailedToBeDeleted(boolean deletedFromStore)
+            throws Exception {
+        String topicName = "persistent://prop/ns-abc/dedup-failed-delete-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topicPolicies().setDeduplicationStatus(topicName, true);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        MessageDeduplication deduplication = topic.getMessageDeduplication();
+        Awaitility.await().untilAsserted(() -> assertThat(topic.isDeduplicationEnabled()).isTrue());
+        ManagedCursor failedCursor = deduplication.getManagedCursor();
+        String cursorPath = "/managed-ledgers/" + topic.getManagedLedger().getName() + "/"
+                + Codec.encode(PersistentTopic.DEDUPLICATION_CURSOR_NAME);
+        failNextDelete(cursorPath);
+        admin.topicPolicies().setDeduplicationStatus(topicName, false);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(deduplication.getStatus()).isEqualTo(MessageDeduplication.Status.Failed));
+        if (deletedFromStore) {
+            pulsar.getLocalMetadataStore().delete(cursorPath, Optional.empty()).get(10, TimeUnit.SECONDS);
+        }
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName)
+                .producerName("producer").enableBatching(false).create();
+        producer.newMessage().sequenceId(4).value("while disabled").send();
+
+        // The delete fails once more: enabling fails, and can be tried again
+        if (!deletedFromStore) {
+            failNextDelete(cursorPath);
+            admin.topicPolicies().setDeduplicationStatus(topicName, true);
+            Awaitility.await().untilAsserted(() -> assertThat(topic.isDeduplicationEnabled()).isTrue());
+            Awaitility.await().ignoreExceptions().untilAsserted(() ->
+                    topic.checkDeduplicationStatus().get(10, TimeUnit.SECONDS));
+        } else {
+            admin.topicPolicies().setDeduplicationStatus(topicName, true);
+        }
+
+        Awaitility.await().untilAsserted(() ->
+                assertThat(deduplication.getStatus()).isEqualTo(MessageDeduplication.Status.Enabled));
+        assertThat(deduplication.getManagedCursor()).isNotSameAs(failedCursor);
+        producer.newMessage().sequenceId(5).value("first").send();
+        producer.newMessage().sequenceId(5).value("again").send();
+        assertThat(topic.getManagedLedger().getNumberOfEntries()).isEqualTo(2);
+        // The new cursor can store snapshots, which a deleted one can't
+        topic.checkDeduplicationSnapshot();
+        Awaitility.await().untilAsserted(() ->
+                assertThat(deduplication.getManagedCursor().getProperties()).containsEntry("producer", 5L));
+
+        admin.topics().unload(topicName);
+        PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        assertThat(reloaded.getLastPublishedSequenceId("producer")).isEqualTo(5);
+    }
+
+    private void failNextDelete(String path) {
+        mockZooKeeper.failConditional(KeeperException.Code.CONNECTIONLOSS,
+                (operation, operationPath) -> operation == MockZooKeeper.Op.DELETE && operationPath.equals(path));
+    }
+
     @Test
     public void testRemoveSubscriptionKeepsReplacementWithSameName() throws Exception {
         ManagedLedger ledger = mock(ManagedLedger.class);
