@@ -922,8 +922,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     /**
      * Whether a segment producer refused a send for a reason that is permanent for the message itself: no
      * other send fails with it, as it can't be stored when it is sent again. That is only known of a message
-     * that is too large. With batching, the same exception fails a batch whose messages can each be small
-     * enough. Other refusals can depend on the time, the topic's schemas and policies, or a key provider.
+     * that is too large, as long as the broker's size limit stays the same. With batching, the same exception
+     * fails a batch whose messages can each be small enough. Other refusals can depend on the time, the
+     * topic's schemas and policies, or a key provider.
      */
     private boolean isMessageRejected(Throwable failure) {
         return !producerConf.isBatchingEnabled() && FutureUtil.unwrapCompletionException(failure)

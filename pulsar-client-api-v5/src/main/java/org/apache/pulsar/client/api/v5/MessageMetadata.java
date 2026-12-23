@@ -90,9 +90,10 @@ public interface MessageMetadata<T, BuilderT extends MessageMetadata<T, BuilderT
      * Set the sequence ID for producer deduplication.
      *
      * <p>Each new message needs a higher ID than all messages sent before it by the same producer, whatever
-     * their keys. With deduplication enabled, a message with a lower ID can be taken for a duplicate: it
-     * is dropped although its send succeeds. Calls that overlap in time have no defined order, so threads
-     * that share a producer have to assign the IDs and call send one at a time.
+     * their keys. With deduplication enabled, a message is taken for a duplicate if its segment has already
+     * stored a higher ID from this producer: it is dropped although its send succeeds. Calls that overlap in
+     * time have no defined order, so threads that share a producer have to assign the IDs and call send one
+     * at a time.
      *
      * <p>When a send fails, pending sends of other messages can fail with it, but a message with a higher ID
      * can also have been stored, or still be stored. A failed message that is then sent again with its ID can
