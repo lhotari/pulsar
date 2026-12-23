@@ -907,4 +907,59 @@ public class RunReportTest {
 
         assertThat(report.toString()).isEmpty();
     }
+
+    @Test
+    public void leavesTheSumsWithoutEverySegmentsStatsUnknown() throws IOException {
+        // Segment s-1's backlog is missing in the second round, and its counters in the third
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000,s-0,a,10,100,90,0\n1000,s-1,a,5,100,95,0\n"
+                + "2000,s-0,a,10,200,190,0\n2000,s-1,a,,200,195,\n"
+                + "3000,s-0,a,0,300,300,0\n3000,s-1,a,7,,,0\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        assertThat(samples.backlog().get("a")).containsExactly(15.0, Double.NaN, 7.0);
+        assertThat(samples.replay().get("a")).containsExactly(0.0, Double.NaN, 0.0);
+        assertThat(samples.published()).containsExactly(Double.NaN, 200.0, Double.NaN);
+        assertThat(samples.dispatched().get("a")).containsExactly(Double.NaN, 200.0, Double.NaN);
+    }
+
+    @Test
+    public void namesTheConsumersAndTheTopicsDivision() throws IOException {
+        JsonNode scalable = mapper.readTree("{\"topics\": {\"count\": 1, \"scalable\": {\"initialSegments\": 16}},"
+                + " \"applications\": {\"scalableConsumer\": \"stream\"}}");
+        assertThat(RunReport.topicDivision(scalable.path("topics")))
+                .isEqualTo(" of 16 segments (scalable topics, V5 client)");
+        assertThat(RunReport.consumerType(scalable)).isEqualTo("stream consumers, cumulative acknowledgment");
+        JsonNode control = mapper.readTree("{\"topics\": {\"count\": 1, \"partitions\": 16}, \"applications\":"
+                + " {\"subscriptionType\": \"Failover\", \"acknowledgment\": \"cumulative\"}}");
+        assertThat(RunReport.topicDivision(control.path("topics"))).isEqualTo(" of 16 partitions");
+        assertThat(RunReport.consumerType(control)).isEqualTo("Failover, cumulative acknowledgment");
+        JsonNode defaults = mapper.readTree("{\"topics\": {\"count\": 1}, \"applications\": {}}");
+        assertThat(RunReport.topicDivision(defaults.path("topics"))).isEmpty();
+        assertThat(RunReport.consumerType(defaults)).isEqualTo("Key_Shared");
+    }
+
+    @Test
+    public void reportsTheScalableTopicsLayouts() throws IOException {
+        StringBuilder report = new StringBuilder();
+        RunReport.appendScalableTopics(report, run, mapper);
+        assertThat(report).isEmpty();
+        String before = "{\"epoch\": 0, \"segments\": [{\"segmentId\": 0, \"state\": \"ACTIVE\"}]}";
+        Files.writeString(run.resolve(RunReport.SCALABLE_TOPICS_FILE), "{\"autoScale\": true, \"changed\": true,"
+                + " \"topics\": [{\"topic\": \"topic://public/default/t\", \"before\": " + before + ", \"after\":"
+                + " {\"epoch\": 1, \"segments\": [{\"segmentId\": 0, \"state\": \"SEALED\"}, {\"segmentId\": 1,"
+                + " \"state\": \"ACTIVE\"}, {\"segmentId\": 2, \"state\": \"ACTIVE\"}]}}]}");
+        RunReport.appendScalableTopics(report, run, mapper);
+        assertThat(report.toString()).contains("## Scalable topics").contains("splits and merges on")
+                .contains("**The layout changed during the run.**")
+                .contains("| `topic://public/default/t` | 0 | 1 active (0) | 1 | 2 active (1, 2), 1 sealed (0) |");
+        // a run that failed before it read the layouts again
+        Files.writeString(run.resolve(RunReport.SCALABLE_TOPICS_FILE), "{\"topics\": [{\"topic\": \"t\","
+                + " \"before\": " + before + ", \"after\": null}]}");
+        report.setLength(0);
+        RunReport.appendScalableTopics(report, run, mapper);
+        assertThat(report.toString()).contains("| `t` | 0 | 1 active (0) | not recorded | not recorded |")
+                .contains("Whether the layout changed is unknown");
+    }
 }

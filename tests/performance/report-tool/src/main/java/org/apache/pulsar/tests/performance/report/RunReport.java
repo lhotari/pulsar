@@ -42,6 +42,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.HdrHistogram.Histogram;
 
@@ -65,10 +66,15 @@ public final class RunReport {
     static final String TEMPERATURE_CHART = "host-temperature";
     static final String FREQUENCY_CHART = "host-frequency";
     public static final String RESOLVED_CONFIG = "resolved-config.yaml";
-    /** The broker's topic stats sampled during a run, one row per topic, subscription and sample. */
+    /**
+     * The broker's topic stats sampled during a run, one row per topic, subscription and sample; of scalable topics,
+     * one per segment. A value that couldn't be sampled is empty.
+     */
     public static final String TOPIC_STATS_FILE = "topic-stats.csv";
     public static final String TOPIC_STATS_HEADER =
             "epochMillis,topic,subscription,msgBacklog,msgInCounter,msgOutCounter,msgInReplay";
+    /** With scalable topics, each topic's epoch and segments before and after the workloads. */
+    public static final String SCALABLE_TOPICS_FILE = "scalable-topics.json";
     /**
      * With offloading, each topic's ledgers and how many of them the brokers had offloaded, when the late applications
      * joined (phase {@code join}) and at the run's end (phase {@code end}).
@@ -157,6 +163,8 @@ public final class RunReport {
     private static final List<String> REMOTE_FILES = List.of(REMOTE_APPLICATIONS_CONFIG, REMOTE_TOPIC_STATS_FILE,
             REPLICATION_STATS_FILE, REMOTE_APPLICATIONS_DIRECTORY + "/" + CONTAINER_LOG,
             REMOTE_APPLICATIONS_DIRECTORY + "/" + CLIENT_LOG);
+    // Less than any sampled value
+    private static final long MISSING_STAT = Long.MIN_VALUE;
     private static final String MEASUREMENT_RECORDING_SUFFIX = ".measurement.jfr";
     private static final DateTimeFormatter FOOTER_START = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     // The guide to the performance tests, which the report links to
@@ -398,6 +406,7 @@ public final class RunReport {
         appendSeeks(report, runDirectory.resolve(SEEKS_FILE), storageRequests);
         appendLatency(report, runDirectory, run, consumerHistograms, measurementStart);
         appendRemoteApplications(report, runDirectory, run.workload(), mapper);
+        appendScalableTopics(report, runDirectory, mapper);
         if (samples != null) {
             appendTopicStats(report, runDirectory, samples, measurementStart, measurementEnd,
                     run.cooldowns(), chartFooter(run.info(), run.finished()));
@@ -445,15 +454,15 @@ public final class RunReport {
         }
         report.append(row("Gateways", workload.path("gateways").path("count").asInt() + " gateway(s) × "
                         + workload.path("topics").path("count").asInt() + " topic(s)"
-                        + (workload.path("topics").path("partitions").asInt(0) > 0
-                        ? " of " + workload.path("topics").path("partitions").asInt() + " partitions" : "")))
+                        + topicDivision(workload.path("topics"))))
                 .append(row("Applications", workload.path("applications").path("count").asInt() + " × "
                         + workload.path("applications").path("podsPerApplication").asInt()
-                        + " pods, " + ("compactedReaders".equals(workload.path("applications").path("mode").asText())
-                        ? "compacted readers" : workload.path("applications").path("subscriptionType")
-                        .asText("Key_Shared") + ("latestState".equals(workload.path("applications").path("mode")
-                        .asText()) ? ", latest state" : ""))))
-                .append(row("Messages", String.format(Locale.ROOT, "%,d measured, %,d warmup",
+                        + " pods, " + consumerType(workload)));
+        String clients = sharedClients(workload);
+        if (!clients.isEmpty()) {
+            report.append(row("Pulsar clients", clients));
+        }
+        report.append(row("Messages", String.format(Locale.ROOT, "%,d measured, %,d warmup",
                         messageCount(producer, "measurementMessages",
                                 workload.path("measurement").path("messages").asLong()),
                         messageCount(producer, "warmupMessages", workload.path("warmup").path("messages").asLong()
@@ -466,6 +475,46 @@ public final class RunReport {
             report.append(row("Host CPU", hostSummaryLine(host)));
         }
         appendRunInfo(report, run.info());
+    }
+
+    /** How the topics are divided: into partitions, or a scalable topic's segments; empty for undivided topics. */
+    static String topicDivision(JsonNode topics) {
+        if (topics.path("scalable").isObject()) {
+            return " of " + topics.path("scalable").path("initialSegments").asInt() + " segments"
+                    + (topics.path("scalable").path("autoScale").asBoolean() ? " at the start, scaled by the broker"
+                    : "") + " (scalable topics, V5 client)";
+        }
+        int partitions = topics.path("partitions").asInt(0);
+        return partitions > 0 ? " of " + partitions + " partitions" : "";
+    }
+
+    /** The type of the applications' consumers: of their subscription, or of the scalable topics' consumers. */
+    static String consumerType(JsonNode workload) {
+        JsonNode applications = workload.path("applications");
+        if (workload.path("topics").path("scalable").isObject()) {
+            String type = applications.path("scalableConsumer").asText();
+            return type + " consumers, " + ("stream".equals(type) ? "cumulative" : "individual") + " acknowledgment";
+        }
+        String mode = applications.path("mode").asText();
+        return "compactedReaders".equals(mode) ? "compacted readers"
+                : applications.path("subscriptionType").asText("Key_Shared")
+                + ("latestState".equals(mode) ? ", latest state" : "")
+                + ("cumulative".equals(applications.path("acknowledgment").asText())
+                ? ", cumulative acknowledgment" : "");
+    }
+
+    // The number of clients that the gateways and the pods share, of those that share them
+    private static String sharedClients(JsonNode workload) {
+        List<String> parts = new ArrayList<>();
+        int gatewayClients = workload.path("gateways").path("clientCount").asInt(0);
+        if (gatewayClients > 0) {
+            parts.add(gatewayClients + " shared by the gateways");
+        }
+        int podClients = workload.path("applications").path("clientCount").asInt(0);
+        if (podClients > 0) {
+            parts.add(podClients + " shared by the applications' pods");
+        }
+        return String.join(", ", parts);
     }
 
     /**
@@ -594,8 +643,8 @@ public final class RunReport {
     private static void appendFiles(StringBuilder report, Path runDirectory, JsonNode workload) {
         List<String> links = new ArrayList<>();
         // The scenario and its resolved configuration are linked from the settings table
-        for (String name : List.of(CONSOLE_LOG, RunInfo.FILE_NAME, METRICS_FILE, NETWORK_SUMMARY_FILE,
-                NETWORK_EVENTS_FILE, "gateways/gateways-summary.json",
+        for (String name : List.of(CONSOLE_LOG, RunInfo.FILE_NAME, METRICS_FILE, SCALABLE_TOPICS_FILE,
+                NETWORK_SUMMARY_FILE, NETWORK_EVENTS_FILE, "gateways/gateways-summary.json",
                 "gateways/" + CONTAINER_LOG, "gateways/" + CLIENT_LOG, APPLICATIONS_DIRECTORY + "/" + CONTAINER_LOG,
                 APPLICATIONS_DIRECTORY + "/" + CLIENT_LOG)) {
             Path file = runDirectory.resolve(name);
@@ -1237,6 +1286,50 @@ public final class RunReport {
         report.append("\n</details>\n");
     }
 
+    /** The scalable topics' epochs and segments before and after the workloads, as the launcher recorded them. */
+    static void appendScalableTopics(StringBuilder report, Path runDirectory, ObjectMapper mapper)
+            throws IOException {
+        Path file = runDirectory.resolve(SCALABLE_TOPICS_FILE);
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        JsonNode recorded = mapper.readTree(file.toFile());
+        boolean complete = true;
+        for (JsonNode topic : recorded.path("topics")) {
+            complete &= topic.path("after").isObject();
+        }
+        report.append("\n## Scalable topics\n\nEach topic's layout epoch and segments, by ID, before the workloads")
+                .append(" started and after they finished, with the broker's splits and merges ")
+                .append(recorded.path("autoScale").asBoolean() ? "on" : "off")
+                .append(recorded.path("changed").asBoolean() ? ". **The layout changed during the run.**"
+                        : complete ? ". The layout didn't change during the run."
+                        : ". Whether the layout changed is unknown, since it wasn't read after the run.");
+        report.append(" [The recorded layouts](").append(SCALABLE_TOPICS_FILE)
+                .append(") have the segments' names, which the sampled topic stats have too.\n\n")
+                .append("| Topic | Epoch before | Segments before | Epoch after | Segments after |\n")
+                .append("|---|---:|---|---:|---|\n");
+        for (JsonNode topic : recorded.path("topics")) {
+            report.append("| `").append(topic.path("topic").asText()).append("` | ")
+                    .append(layoutColumns(topic.path("before"))).append(" | ")
+                    .append(layoutColumns(topic.path("after"))).append(" |\n");
+        }
+    }
+
+    // A layout's epoch and segments, such as "2 | 3 active (1, 2, 3), 1 sealed (0)"
+    private static String layoutColumns(JsonNode layout) {
+        if (!layout.isObject()) {
+            return "not recorded | not recorded";
+        }
+        Map<String, List<String>> segments = new TreeMap<>();
+        for (JsonNode segment : layout.path("segments")) {
+            segments.computeIfAbsent(segment.path("state").asText().toLowerCase(Locale.ROOT),
+                    state -> new ArrayList<>()).add(segment.path("segmentId").asText());
+        }
+        return layout.path("epoch").asLong() + " | " + segments.entrySet().stream()
+                .map(state -> state.getValue().size() + " " + state.getKey() + " ("
+                        + String.join(", ", state.getValue()) + ")").collect(Collectors.joining(", "));
+    }
+
     private static void appendTopicStats(StringBuilder report, Path runDirectory, Samples samples,
                                          long measurementStart, long measurementEnd, List<Cooldown> cooldowns,
                                          String footer)
@@ -1263,7 +1356,11 @@ public final class RunReport {
                 + " messages it has. The rates are those of the whole seconds within the measurement (0 to ")
                 .append(String.format(Locale.ROOT, "%.1f", finished))
                 .append(" s), leaving out its first and last second, where the gateways start and finish. The")
-                .append(" [sampled topic stats](").append(TOPIC_STATS_FILE).append(") are a CSV file.\n\n")
+                .append(" [sampled topic stats](").append(TOPIC_STATS_FILE).append(") are a CSV file.")
+                .append(Files.isRegularFile(runDirectory.resolve(SCALABLE_TOPICS_FILE))
+                        ? " A scalable topic's stats are those of its segments, sampled from the brokers' metrics once"
+                        + " per second; a sum that lacks a segment's stats is left out." : "")
+                .append("\n\n")
                 .append("| Measure | Median | Minimum |\n|---|---:|---:|\n")
                 .append(rateRow("Published msg/s", samples.published(), seconds, finished))
                 .append(rateRow("Dispatched msg/s, all subscriptions", totalDispatched, seconds, finished))
@@ -1290,8 +1387,9 @@ public final class RunReport {
             if (peak < 0) {
                 continue;
             }
-            report.append(String.format(Locale.ROOT, "| `%s` | %,.0f | %.0f s | %,.0f |%n", entry.getKey(),
-                    backlog[peak], seconds[peak], backlog[atFinish]));
+            report.append(String.format(Locale.ROOT, "| `%s` | %,.0f | %.0f s | %s |%n", entry.getKey(),
+                    backlog[peak], seconds[peak], Double.isNaN(backlog[atFinish]) ? "unknown"
+                            : String.format(Locale.ROOT, "%,.0f", backlog[atFinish])));
         }
         ChartTimeline timeline = chartTimeline(samples.epochMillis(), measurementStart, cooldowns);
         List<TimeSeriesRenderer.Series> throughput = new ArrayList<>();
@@ -1661,7 +1759,8 @@ public final class RunReport {
      * Reads {@code topic-stats.csv} into per-round published and dispatched rates and backlogs. The dispatched rates
      * and the backlogs are those of each subscription, summed over its topics: an application consumes all of its
      * topics through one subscription, and a line for each topic and subscription would make the charts and the
-     * backlog table unreadable for many topics. {@code topic-stats.csv} keeps the values of each topic.
+     * backlog table unreadable for many topics. {@code topic-stats.csv} keeps the values of each topic. A sum over
+     * the topics is unknown, NaN, when a topic's value is empty, which the sampler couldn't read.
      */
     static Samples readSamples(Path csv) throws IOException {
         // epoch -> topic -> in counter; epoch -> [topic, subscription] -> [backlog, out counter]
@@ -1671,12 +1770,12 @@ public final class RunReport {
         // a file sampled before the replay column existed has none
         boolean hasReplay = !lines.isEmpty() && lines.get(0).split(",").length > 6;
         for (String line : lines.subList(1, lines.size())) {
-            String[] fields = line.split(",");
+            String[] fields = line.split(",", -1);
             long epoch = Long.parseLong(fields[0]);
-            inCounters.computeIfAbsent(epoch, e -> new LinkedHashMap<>()).put(fields[1], Long.parseLong(fields[4]));
+            inCounters.computeIfAbsent(epoch, e -> new LinkedHashMap<>()).put(fields[1], parseStat(fields[4]));
             subscriptions.computeIfAbsent(epoch, e -> new HashMap<>())
-                    .put(List.of(fields[1], fields[2]), new long[] {Long.parseLong(fields[3]),
-                            Long.parseLong(fields[5]), fields.length > 6 ? Long.parseLong(fields[6]) : 0});
+                    .put(List.of(fields[1], fields[2]), new long[] {parseStat(fields[3]),
+                            parseStat(fields[5]), fields.length > 6 ? parseStat(fields[6]) : 0});
         }
         long[] epochs = inCounters.keySet().stream().mapToLong(Long::longValue).toArray();
         int rounds = epochs.length;
@@ -1687,14 +1786,21 @@ public final class RunReport {
         Map<String, double[]> replay = new TreeMap<>();
         for (int round = 0; round < rounds; round++) {
             Map<List<String>, long[]> current = subscriptions.get(epochs[round]);
+            Map<String, Double> backlogs = new HashMap<>();
+            Map<String, Double> replays = new HashMap<>();
             for (Map.Entry<List<String>, long[]> entry : current.entrySet()) {
-                double[] values = backlog.computeIfAbsent(entry.getKey().get(1), k -> nanArray(rounds));
-                values[round] = (Double.isNaN(values[round]) ? 0 : values[round]) + entry.getValue()[0];
+                String subscription = entry.getKey().get(1);
+                backlogs.merge(subscription, statOrNaN(entry.getValue()[0]), Double::sum);
                 if (hasReplay) {
-                    double[] inReplay = replay.computeIfAbsent(entry.getKey().get(1), k -> nanArray(rounds));
-                    inReplay[round] = (Double.isNaN(inReplay[round]) ? 0 : inReplay[round]) + entry.getValue()[2];
+                    replays.merge(subscription, statOrNaN(entry.getValue()[2]), Double::sum);
                 }
-                dispatched.computeIfAbsent(entry.getKey().get(1), k -> nanArray(rounds));
+                dispatched.computeIfAbsent(subscription, k -> nanArray(rounds));
+            }
+            for (Map.Entry<String, Double> sum : backlogs.entrySet()) {
+                backlog.computeIfAbsent(sum.getKey(), k -> nanArray(rounds))[round] = sum.getValue();
+            }
+            for (Map.Entry<String, Double> sum : replays.entrySet()) {
+                replay.computeIfAbsent(sum.getKey(), k -> nanArray(rounds))[round] = sum.getValue();
             }
             if (round == 0) {
                 continue;
@@ -1702,7 +1808,8 @@ public final class RunReport {
             double elapsed = (epochs[round] - epochs[round - 1]) / 1000.0;
             Map<String, Long> previousIn = inCounters.get(epochs[round - 1]);
             Map<String, Long> currentIn = inCounters.get(epochs[round]);
-            if (previousIn.keySet().equals(currentIn.keySet())) {
+            if (previousIn.keySet().equals(currentIn.keySet()) && !previousIn.containsValue(MISSING_STAT)
+                    && !currentIn.containsValue(MISSING_STAT)) {
                 long delta = 0;
                 for (Map.Entry<String, Long> entry : currentIn.entrySet()) {
                     delta += entry.getValue() - previousIn.get(entry.getKey());
@@ -1718,7 +1825,7 @@ public final class RunReport {
             for (Map.Entry<List<String>, long[]> entry : current.entrySet()) {
                 String subscription = entry.getKey().get(1);
                 long[] before = previous.get(entry.getKey());
-                if (before != null && entry.getValue()[1] >= before[1]) {
+                if (before != null && before[1] != MISSING_STAT && entry.getValue()[1] >= before[1]) {
                     rates.merge(subscription, (entry.getValue()[1] - before[1]) / elapsed, Double::sum);
                 } else {
                     incomplete.add(subscription);
@@ -1731,6 +1838,15 @@ public final class RunReport {
             }
         }
         return new Samples(epochs, published, dispatched, backlog, replay);
+    }
+
+    // An empty column is a value that the sampler couldn't read, which mustn't pass for 0
+    private static long parseStat(String field) {
+        return field.isEmpty() ? MISSING_STAT : Long.parseLong(field);
+    }
+
+    private static double statOrNaN(long stat) {
+        return stat == MISSING_STAT ? Double.NaN : stat;
     }
 
     private static double[] nanArray(int length) {
