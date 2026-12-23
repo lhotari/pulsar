@@ -46,10 +46,12 @@ set -euo pipefail
 PATH="${PATH}:/usr/local/sbin:/usr/sbin:/sbin"
 
 PERF_PROFILE="performance-testing"
-PERF_PROFILE_DIR="/etc/tuned/${PERF_PROFILE}"
 RESTORE_PROFILE="${RESTORE_PROFILE:-balanced}"
 TUNED_SERVICE="tuned.service"
 TUNED_MAIN_CONFIG="/etc/tuned/tuned-main.conf"
+# TuneD 2.24 moved the profiles from /usr/lib/tuned and /etc/tuned into their profiles directories
+TUNED_PROFILE_DIRS=(/etc/tuned/profiles /usr/lib/tuned/profiles)
+TUNED_OLD_PROFILE_DIR="/etc/tuned"
 THERMALD_SERVICE="thermald.service"
 SYSTEM76_POWER_SERVICE="com.system76.PowerDaemon.service"
 DOCKER_SERVICE="docker.service"
@@ -253,12 +255,39 @@ configure_docker_logging() {
     fi
 }
 
+# The directory of the host's own profiles that the installed TuneD searches: the last one under /etc
+# in its configuration's profile_dirs, whose later directories take precedence, or else the default of
+# its version
+tuned_user_profile_dir() {
+    local configured dir found=""
+    configured="$(sed -n 's/^[[:space:]]*profile_dirs[[:space:]]*=[[:space:]]*//p' "${TUNED_MAIN_CONFIG}" \
+        2>/dev/null | tail -n 1)"
+    if [[ -n "${configured}" ]]; then
+        while read -r dir; do
+            if [[ "${dir}" == /etc/* ]]; then
+                found="${dir%/}"
+            fi
+        done <<<"${configured//[,;]/$'\n'}"
+    fi
+    if [[ -z "${found}" ]]; then
+        found="${TUNED_OLD_PROFILE_DIR}"
+        for dir in "${TUNED_PROFILE_DIRS[@]}"; do
+            if [[ -d "${dir}" ]]; then
+                found="${TUNED_PROFILE_DIRS[0]}"
+            fi
+        done
+    fi
+    echo "${found}"
+}
+
 # Writes the performance-testing TuneD profile, which includes latency-performance
 write_perf_profile() {
-    echo "Creating TuneD profile ${PERF_PROFILE} in ${PERF_PROFILE_DIR}"
-    mkdir -p "${PERF_PROFILE_DIR}"
+    local perf_profile_dir
+    perf_profile_dir="$(tuned_user_profile_dir)/${PERF_PROFILE}"
+    echo "Creating TuneD profile ${PERF_PROFILE} in ${perf_profile_dir}"
+    mkdir -p "${perf_profile_dir}"
 
-    cat >"${PERF_PROFILE_DIR}/tuned.conf" <<'EOF'
+    cat >"${perf_profile_dir}/tuned.conf" <<'EOF'
 [main]
 include=latency-performance
 
@@ -302,9 +331,9 @@ script=${i:PROFILE_DIR}/profiling-and-thp.sh
 EOF
 
     # Earlier versions of the profile set the dirty-page ratios with this script
-    rm -f "${PERF_PROFILE_DIR}/dirty-pages.sh"
+    rm -f "${perf_profile_dir}/dirty-pages.sh"
 
-    cat >"${PERF_PROFILE_DIR}/profiling-and-thp.sh" <<'EOF'
+    cat >"${perf_profile_dir}/profiling-and-thp.sh" <<'EOF'
 #!/bin/sh
 set -eu
 
@@ -334,7 +363,7 @@ case "${1:-}" in
 esac
 EOF
 
-    chmod 755 "${PERF_PROFILE_DIR}/profiling-and-thp.sh"
+    chmod 755 "${perf_profile_dir}/profiling-and-thp.sh"
 }
 
 print_perf_settings() {
@@ -520,8 +549,15 @@ perf_profile_active() {
 }
 
 check_perf_profile_installed() {
-    if ! command -v tuned-adm >/dev/null || [[ ! -d "/etc/tuned/${PERF_PROFILE}" ]]; then
-        echo "ERROR: TuneD or the ${PERF_PROFILE} profile is missing. Run \"sudo $0 install\" first." >&2
+    local profile_dir
+    if ! command -v tuned-adm >/dev/null; then
+        echo "ERROR: TuneD is missing. Run \"sudo $0 install\" first." >&2
+        exit 1
+    fi
+    profile_dir="$(tuned_user_profile_dir)"
+    if [[ ! -f "${profile_dir}/${PERF_PROFILE}/tuned.conf" ]]; then
+        echo "ERROR: The ${PERF_PROFILE} profile is missing in ${profile_dir}, where this version of TuneD" \
+            "searches it. Run \"sudo $0 install\" first, also after an upgrade of TuneD." >&2
         exit 1
     fi
 }
