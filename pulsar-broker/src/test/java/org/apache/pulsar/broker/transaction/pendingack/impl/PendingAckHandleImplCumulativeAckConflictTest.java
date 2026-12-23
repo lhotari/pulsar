@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -33,6 +34,7 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import io.netty.util.Timer;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.time.Duration;
 import java.time.Instant;
@@ -67,6 +69,7 @@ import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.transaction.common.exception.TransactionConflictException;
 import org.awaitility.Awaitility;
@@ -92,6 +95,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
 
     private MetadataStore store;
     private TxnMetadataStore txnStore;
+    private TxnMetadataStore gatingStore;
     private PersistentSubscription subscription;
     private ExecutorService pinnedExecutor;
     private TransactionPendingAckStoreProvider provider;
@@ -134,7 +138,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         when(subscription.acknowledgeMessageAsync(anyList(), any(), any()))
                 .thenReturn(CompletableFuture.completedFuture(null));
 
-        TxnMetadataStore gatingStore = spy(txnStore);
+        gatingStore = spy(txnStore);
         doAnswer(invocation -> {
             String txnIdKey = invocation.getArgument(0);
             if (txn1Key.equals(txnIdKey) && txn1HeaderReads.incrementAndGet() == 1) {
@@ -145,7 +149,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         }).when(gatingStore).getHeader(anyString());
 
         provider = mock(TransactionPendingAckStoreProvider.class);
-        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, gatingStore);
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, gatingStore, mock(Timer.class));
         when(provider.checkInitializedBefore(subscription)).thenReturn(CompletableFuture.completedFuture(true));
         when(provider.newPendingAckStore(subscription)).thenReturn(CompletableFuture.completedFuture(ackStore));
 
@@ -239,6 +243,46 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         assertThatThrownBy(() -> handle.cumulativeAcknowledgeMessage(txn2, List.of(m1)).get(10, TimeUnit.SECONDS))
                 .isInstanceOf(ExecutionException.class)
                 .hasCauseInstanceOf(TransactionConflictException.class);
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    /** The coordinator finds no record of the ack, so it sends no event for the segment. */
+    @Test
+    public void testNextTransactionCumulativeAckAcceptedAfterAbortOfFailedAck() throws Exception {
+        releaseReconcile.complete(null);
+        Position m0 = PositionFactory.create(3, 0);
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("injected")))
+                .when(gatingStore).appendOp(eq(txn1Key), any());
+        createOpenHeader(txn1);
+        assertThatThrownBy(() -> handle.cumulativeAcknowledgeMessage(txn1, List.of(m0)).get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(MetadataStoreException.class);
+
+        endHeader(txn1, TxnState.ABORTED);
+
+        handle.cumulativeAcknowledgeMessage(txn2, List.of(m0)).get(10, TimeUnit.SECONDS);
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    /** The client got errors for the acks, so it expects the messages again, although it commits. */
+    @Test
+    public void testCommitReleasesAcksOfTransactionWithoutConfirmedAck() throws Exception {
+        releaseReconcile.complete(null);
+        when(subscription.getType()).thenReturn(SubType.Exclusive);
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("injected")))
+                .when(gatingStore).appendOp(eq(txn1Key), any());
+        createOpenHeader(txn1);
+        assertThatThrownBy(() -> handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(m1, 1)))
+                .get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(MetadataStoreException.class);
+        assertThatThrownBy(() -> handle.cumulativeAcknowledgeMessage(txn1, List.of(m0)).get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(MetadataStoreException.class);
+
+        endHeader(txn1, TxnState.COMMITTED);
+
+        handle.cumulativeAcknowledgeMessage(txn2, List.of(m0)).get(10, TimeUnit.SECONDS);
+        assertThat(handle.getIndividualAckPositions()).isEmpty();
+        verify(subscription).redeliverUnacknowledgedMessages(any(), eq(List.of(m1)));
         verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
     }
 
