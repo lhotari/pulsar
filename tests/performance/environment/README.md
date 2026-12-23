@@ -35,8 +35,9 @@ on any Linux distribution where TuneD and the profile are installed.
 
 The profile is written to the directory that the installed TuneD searches for the host's own profiles:
 `/etc/tuned/profiles`, or `/etc/tuned` with versions that don't have it, unless `profile_dirs` in
-`/etc/tuned/tuned-main.conf` sets another. When an upgrade of TuneD changes the directory, `start` fails with the
-directory that lacks the profile; run `install` again.
+`/etc/tuned/tuned-main.conf` sets another; `install` fails when that setting has no directory under `/etc`. When an
+upgrade of TuneD changes the directory, `start` and `validate` fail with the files that are missing there; run `install`
+again.
 
 | Command | What it does |
 |---|---|
