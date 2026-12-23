@@ -212,7 +212,7 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         StreamMessageSink<T> sink = new StreamMessageSink<>() {
             @Override
             public boolean enqueueToBuffer(Message<T> msg) {
-                return onPerTopicMessage(topicName, (MessageV5<T>) msg);
+                return onPerTopicMessage(topicName, state, (MessageV5<T>) msg);
             }
 
             @Override
@@ -224,16 +224,17 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         return session.start()
                 .thenCompose(initialAssignment -> ScalableStreamConsumer.createAsyncImpl(
                         client, v5Schema, perTopicConf(topicName), session,
-                        topicName, initialAssignment, sink, owner))
-                .thenAccept(sc -> {
-                    // closeTopic cancels the state when the topic leaves the matching set
-                    // while this attempt is in flight: close what it opened.
-                    if (closed || !state.consumer.complete(sc)) {
-                        sc.closeAsync();
-                        return;
-                    }
-                    log.info().attr("topic", topicName).log("Per-topic stream consumer attached");
-                })
+                        topicName, initialAssignment, sink, owner, sc -> {
+                            // Published before it delivers, so that the ack of its first message finds it.
+                            // closeTopic cancels the state when the topic leaves the matching set
+                            // while this attempt is in flight: close what it opened.
+                            if (closed || !state.consumer.complete(sc)) {
+                                sc.closeAsync();
+                                return;
+                            }
+                            log.info().attr("topic", topicName).log("Per-topic stream consumer attached");
+                        }))
+                .<Void>thenApply(__ -> null)
                 .exceptionally(ex -> {
                     Throwable cause = ex instanceof CompletionException ce && ce.getCause() != null
                             ? ce.getCause() : ex;
@@ -302,8 +303,9 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
      */
     private CompletableFuture<Void> closeTopic(String topicName) {
         retryDelays.remove(topicName);
-        PerTopic<T> state = perTopic.remove(topicName);
-        if (state == null) {
+        PerTopic<T> state = perTopic.get(topicName);
+        // Stop tracking this topic's delivery positions. No ack flush — see javadoc.
+        if (state == null || !detach(topicName, state)) {
             return CompletableFuture.completedFuture(null);
         }
         // If it isn't attached yet, stop attaching it: an attempt in flight closes the consumer
@@ -314,14 +316,28 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         if (retry != null) {
             retry.cancel();
         }
-        // Stop tracking this topic's delivery positions. No ack flush — see javadoc.
-        latestDeliveredPerTopicSegment.remove(topicName);
         if (attaching) {
             return CompletableFuture.completedFuture(null);
         }
         return state.consumer.thenCompose(ScalableStreamConsumer::closeAsync)
                 .thenRun(() -> log.info().attr("topic", topicName)
                         .log("Per-topic stream consumer detached"));
+    }
+
+    /**
+     * Forget a topic and its delivery positions. A delivery of its consumer that is in progress is discarded from then
+     * on: it would bring the positions back.
+     *
+     * @return whether the topic was there, with this state
+     */
+    private boolean detach(String topicName, PerTopic<T> state) {
+        synchronized (deliveryLock) {
+            if (!perTopic.remove(topicName, state)) {
+                return false;
+            }
+            latestDeliveredPerTopicSegment.remove(topicName);
+            return true;
+        }
     }
 
     // --- StreamConsumer ---
@@ -391,7 +407,7 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
             PerTopic<T> state = perTopic.get(entry.getKey());
             ScalableStreamConsumer<T> consumer = state != null ? state.attachedConsumer() : null;
             if (consumer == null) {
-                if (transactional && state != null) {
+                if (transactional && state != null && !isFromEarlierAttachment(entry.getValue())) {
                     // The topic is still in the matching set but its consumer has not
                     // attached yet. Silently dropping this slice would let the
                     // transaction commit a partial ack, so fail the call instead and
@@ -403,8 +419,8 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
                             + " partial ack");
                 }
                 // Topic left the matching set since this message was enqueued
-                // (state == null): we've detached it and no longer ack removed
-                // topics, so skip its slice, as the plain ack does. Throwing here
+                // (state == null, or it has joined again and is being attached): we've detached
+                // it and no longer ack removed topics, so skip its slice, as the plain ack does. Throwing here
                 // would make every message received before the topic left
                 // un-ackable in a transaction; if the topic is re-attached its
                 // unacked messages come back, which is the at-least-once
@@ -413,6 +429,16 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
             }
             action.accept(consumer, entry.getValue());
         }
+    }
+
+    /**
+     * Whether a slice for a topic that isn't attached was delivered by an earlier attachment to it, as opposed to
+     * coming from a restored message id or another consumer instance. The current attachment hasn't delivered
+     * anything, as it is published before it does.
+     */
+    private boolean isFromEarlierAttachment(Map<Long, SegmentPosition> slice) {
+        return slice.values().stream().allMatch(position ->
+                position.attachment() != null && position.attachment().owner == owner);
     }
 
     @Override
@@ -495,13 +521,17 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
      *
      * @return whether the message was enqueued
      */
-    private boolean onPerTopicMessage(String parentTopic, MessageV5<T> msg) {
+    private boolean onPerTopicMessage(String parentTopic, PerTopic<T> state, MessageV5<T> msg) {
         if (closed) {
             return false;
         }
         MessageIdV5 origId = (MessageIdV5) msg.id();
 
         synchronized (deliveryLock) {
+            if (perTopic.get(parentTopic) != state) {
+                // The topic has left the matching set. The message stays unacked, and is redelivered if it returns.
+                return false;
+            }
             // Adopt the message's own (immutable) position vector as this topic's latest-delivered
             // slice. It already covers every live segment of the topic up to this message; segments
             // that sealed or rebalanced away are no longer attached, so acking them is a

@@ -208,10 +208,15 @@ final class ScalableStreamConsumer<T>
             List<ActiveSegment> initialAssignment,
             StreamMessageSink<T> messageSink) {
         return createAsyncImpl(client, v5Schema, consumerConf, session, topicName, initialAssignment, messageSink,
-                new SegmentAttachment.Owner());
+                new SegmentAttachment.Owner(), __ -> { });
     }
 
-    /** Like the other {@code createAsyncImpl}, for a consumer that is a part of {@code owner}. */
+    /**
+     * Like the other {@code createAsyncImpl}, for a consumer that is a part of {@code owner}.
+     * {@code beforeDelivery} gets the consumer once it is subscribed and
+     * before it delivers the first message, whose ack can come at any time from then on. If it closes the consumer,
+     * no message is delivered.
+     */
     static <T> CompletableFuture<ScalableStreamConsumer<T>> createAsyncImpl(
             PulsarClientV5 client,
             Schema<T> v5Schema,
@@ -220,12 +225,14 @@ final class ScalableStreamConsumer<T>
             String topicName,
             List<ActiveSegment> initialAssignment,
             StreamMessageSink<T> messageSink,
-            SegmentAttachment.Owner owner) {
+            SegmentAttachment.Owner owner,
+            Consumer<ScalableStreamConsumer<T>> beforeDelivery) {
         ScalableStreamConsumer<T> consumer = new ScalableStreamConsumer<>(
                 client, v5Schema, consumerConf, session, topicName, messageSink, owner);
         consumer.latestAssignment = initialAssignment;
         return consumer.subscribeInitialWithRetry(initialAssignment)
                 .thenApply(__ -> {
+                    beforeDelivery.accept(consumer);
                     consumer.startDelivery();
                     session.setListener(consumer);
                     return consumer;
@@ -445,9 +452,8 @@ final class ScalableStreamConsumer<T>
      * ranges) — and neither is retried at the v4 layer.
      *
      * <p>The next reconcile starts only once this one's releases have drained and its subscribes
-     * have settled. A segment's release state (what is delivered and acked)
-     * is keyed by segment id, so applying a newer assignment meanwhile could re-subscribe, or
-     * release again, a segment that is still draining.
+     * have settled: applying a newer assignment meanwhile could release a segment again that is
+     * still draining, or take it for attached.
      */
     private void reconcile() {
         if (closed || !reconcileInProgress.compareAndSet(false, true)) {
@@ -721,6 +727,9 @@ final class ScalableStreamConsumer<T>
      * meantime finds its attachment retired, and stops.
      */
     private void startDelivery() {
+        if (closed) {
+            return;
+        }
         List<Runnable> loops;
         synchronized (deferredReceiveLoops) {
             deliveryStarted = true;

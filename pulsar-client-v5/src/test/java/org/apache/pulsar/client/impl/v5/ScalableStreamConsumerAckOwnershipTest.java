@@ -23,6 +23,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -35,6 +36,8 @@ import io.netty.util.HashedWheelTimer;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -64,10 +67,12 @@ import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.client.util.ScheduledExecutorProvider;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.mockito.ArgumentMatchers;
+import org.mockito.MockedConstruction;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -80,6 +85,7 @@ import org.testng.annotations.Test;
 public class ScalableStreamConsumerAckOwnershipTest {
 
     private static final TopicName TOPIC = TopicName.get("topic://public/default/ack-ownership-test");
+    private static final TopicName OTHER_TOPIC = TopicName.get("topic://public/default/ack-ownership-other");
     private static final HashRange FULL_RANGE = HashRange.of(0, 0xffff);
     private static final Duration SHORT = Duration.ofMillis(300);
 
@@ -92,6 +98,7 @@ public class ScalableStreamConsumerAckOwnershipTest {
     private HashedWheelTimer timer;
     private PulsarClientV5 client;
     private ScalableConsumerClient.AssignmentChangeListener assignmentListener;
+    private ScalableTopicsWatcher.Listener topicsListener;
     private StreamConsumer<byte[]> consumer;
 
     @BeforeMethod
@@ -241,6 +248,79 @@ public class ScalableStreamConsumerAckOwnershipTest {
         resume.countDown();
         receive.finish();
         assertNull(consumer.receive(SHORT), "a message was delivered from a segment that had been released");
+    }
+
+    /** A delivery in progress when its topic leaves the matching set must not bring the topic's positions back. */
+    @Test(timeOut = 60_000)
+    public void deliveryInProgressDoesNotRestoreTheSliceOfARemovedTopic() throws Exception {
+        Map<String, List<ActiveSegment>> assignments = Map.of(
+                TOPIC.toString(), List.of(segment(TOPIC, 0)),
+                OTHER_TOPIC.toString(), List.of(segment(OTHER_TOPIC, 1)));
+        try (var watchers = mockWatcher(List.copyOf(assignments.keySet()));
+             var sessions = mockConstruction(ScalableConsumerClient.class, (session, context) ->
+                     when(session.start()).thenReturn(CompletableFuture.completedFuture(
+                             assignments.get(context.arguments().get(1).toString()))))) {
+            MultiTopicStreamConsumer<byte[]> impl = createNamespaceConsumer();
+            CountDownLatch stalled = new CountDownLatch(1);
+            impl.beforeEnqueueHook = msg -> {
+                stalled.countDown();
+                await(resume);
+            };
+            // The other topic's delivery holds the lock that the delivery of the topic to remove waits for.
+            Worker other = start(() -> segmentConsumer(1).deliver(0));
+            assertTrue(stalled.await(30, TimeUnit.SECONDS));
+            Worker removed = start(() -> segmentConsumer(0).deliver(0));
+            while (removed.isAlive() && !isWaitingForDeliveryLock(removed, other)) {
+                Thread.sleep(1);
+            }
+            assertTrue(removed.isAlive(), "the delivery must be in progress when the topic is removed");
+            Worker removal = start(() -> topicsListener.onDiff(List.of(), List.of(TOPIC.toString())));
+            while (removal.isAlive() && !isWaitingForDeliveryLock(removal, other)) {
+                Thread.sleep(1);
+            }
+            resume.countDown();
+            other.finish();
+            removed.finish();
+            removal.finish();
+            impl.beforeEnqueueHook = null;
+
+            // The topic joins the set again, with a new attachment that hasn't delivered anything yet.
+            topicsListener.onDiff(List.of(TOPIC.toString()), List.of());
+            assertEquals(segmentConsumers.size(), 3, "the topic must have been attached again");
+            segmentConsumer(1).deliver(1);
+            org.apache.pulsar.client.api.v5.Message<byte[]> last = null;
+            org.apache.pulsar.client.api.v5.Message<byte[]> msg;
+            while ((msg = consumer.receive(SHORT)) != null) {
+                last = msg;
+            }
+            assertPosition(last, 1, 1);
+            assertEquals(((MessageIdV5) last.id()).multiTopicVector().keySet(), Set.of(
+                    OTHER_TOPIC.toString()), "the vector must not name the topic that was removed");
+            consumer.acknowledgeCumulative(last.id());
+            assertEquals(segmentConsumer(0).cumulativelyAcked, List.of(),
+                    "the new attachment must not get the acks of the old one");
+        }
+    }
+
+    /** A topic's messages can be received as soon as it starts to deliver, so their acks must have an effect. */
+    @Test(timeOut = 60_000)
+    public void ackOfATopicThatIsStillBeingAttachedIsNotDropped() throws Exception {
+        try (var watchers = mockWatcher(List.of());
+             var sessions = mockConstruction(ScalableConsumerClient.class, (session, context) -> {
+                 when(session.start()).thenReturn(CompletableFuture.completedFuture(List.of(segment(TOPIC, 0))));
+                 // Set once the topic delivers, and before the namespace consumer knows its consumer.
+                 doAnswer(invocation -> {
+                     segmentConsumer(0).deliver(0);
+                     var received = consumer.receive(Duration.ofSeconds(10));
+                     assertPosition(received, 0, 0);
+                     consumer.acknowledgeCumulative(received.id());
+                     return null;
+                 }).when(session).setListener(any());
+             })) {
+            createNamespaceConsumer();
+            topicsListener.onDiff(List.of(TOPIC.toString()), List.of());
+            assertEquals(segmentConsumer(0).cumulativelyAcked, List.of(position(0, 0)), "the ack was dropped");
+        }
     }
 
     /** The release must wait for an ack that is issued but not yet registered with the drain. */
@@ -709,6 +789,60 @@ public class ScalableStreamConsumerAckOwnershipTest {
         assertEquals(next.cumulativelyAcked, List.of(position(0, 0)), "the ack was taken for redundant");
     }
 
+    /** A message from before its topic was removed can be acked in a transaction while the topic is attached again. */
+    @Test(timeOut = 60_000)
+    public void transactionalAckSkipsAnEarlierAttachmentOfATopicBeingAttached() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        try (var watchers = mockWatcher(List.of(TOPIC.toString()));
+             var sessions = mockConstruction(ScalableConsumerClient.class, (session, context) ->
+                     when(session.start()).thenReturn(attempts.incrementAndGet() == 1
+                             ? CompletableFuture.completedFuture(List.of(segment(TOPIC, 0)))
+                             : new CompletableFuture<>()))) {
+            createNamespaceConsumer();
+            segmentConsumer(0).deliver(0);
+            MessageIdV5 id = (MessageIdV5) consumer.receive(SHORT).id();
+            topicsListener.onDiff(List.of(), List.of(TOPIC.toString()));
+            topicsListener.onDiff(List.of(TOPIC.toString()), List.of());
+            assertEquals(attempts.get(), 2, "the topic must be being attached again");
+
+            consumer.acknowledgeCumulative(id, transaction());
+            assertEquals(segmentConsumer(0).cumulativelyAcked, List.of());
+            // As before, the position of a restored id may be meant for the attachment that isn't there yet.
+            MessageIdV5 restored = MessageIdV5.fromByteArray(id.toByteArray());
+            assertThrows(IllegalStateException.class, () -> consumer.acknowledgeCumulative(restored, transaction()));
+        }
+    }
+
+    /** Ids of a topic's earlier attachment are skipped, but not those of an earlier consumer of the application. */
+    @Test(timeOut = 60_000, dataProvider = "consumerIsRecreated")
+    public void positionOfATopicsEarlierAttachmentIsSkipped(boolean consumerIsRecreated) throws Exception {
+        try (var watchers = mockWatcher(List.of(TOPIC.toString()));
+             var sessions = mockConstruction(ScalableConsumerClient.class, (session, context) ->
+                     when(session.start()).thenReturn(CompletableFuture.completedFuture(
+                             List.of(segment(TOPIC, 0)))))) {
+            createNamespaceConsumer();
+            segmentConsumer(0).deliver(0);
+            var received = consumer.receive(SHORT);
+            assertPosition(received, 0, 0);
+            if (consumerIsRecreated) {
+                consumer.close();
+                createNamespaceConsumer();
+            } else {
+                topicsListener.onDiff(List.of(), List.of(TOPIC.toString()));
+                topicsListener.onDiff(List.of(TOPIC.toString()), List.of());
+            }
+            assertEquals(segmentConsumers.size(), 2, "the topic must have been attached again");
+            consumer.acknowledgeCumulative(received.id());
+            assertEquals(segmentConsumer(0).cumulativelyAcked,
+                    consumerIsRecreated ? List.of(position(0, 0)) : List.of());
+        }
+    }
+
+    @DataProvider
+    public Object[][] consumerIsRecreated() {
+        return new Object[][]{{false}, {true}};
+    }
+
     private static Transaction transaction() {
         return transaction(1);
     }
@@ -729,6 +863,22 @@ public class ScalableStreamConsumerAckOwnershipTest {
                 session, TOPIC.toString(), assignment, null).join();
         consumer = impl;
         return impl;
+    }
+
+    private MultiTopicStreamConsumer<byte[]> createNamespaceConsumer() {
+        consumer = MultiTopicStreamConsumer.createAsync(client, Schema.bytes(), conf(),
+                NamespaceName.get("public/default"), Map.of()).join();
+        return (MultiTopicStreamConsumer<byte[]>) consumer;
+    }
+
+    private MockedConstruction<ScalableTopicsWatcher> mockWatcher(List<String> initialTopics) {
+        return mockConstruction(ScalableTopicsWatcher.class, (watcher, context) -> {
+            when(watcher.start()).thenReturn(CompletableFuture.completedFuture(initialTopics));
+            doAnswer(invocation -> {
+                topicsListener = invocation.getArgument(0);
+                return null;
+            }).when(watcher).setListener(any());
+        });
     }
 
     /** Run the release drain polls. A drain that keeps waiting schedules a new one each time. */
