@@ -44,7 +44,6 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.client.api.Consumer;
@@ -89,6 +88,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
     // Starts a line of the workload's startup progress, which the launcher shows on its console
     static final String PROGRESS_PREFIX = "PROGRESS ";
     private static final long STARTUP_PROGRESS_INTERVAL_SECONDS = 5;
+    private static final long ACKNOWLEDGE_TIMEOUT_MILLIS = 1000;
+    private static final long LISTENER_TIMEOUT_MILLIS = 30_000;
 
     @Override
     public Integer call() throws Exception {
@@ -284,7 +285,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         // For an application that joins later: when it joined and when it caught up
         private final CatchUpTracker catchUp;
         private final AtomicReference<Throwable> joinFailure = new AtomicReference<>();
-        private final AtomicInteger listenersInFlight = new AtomicInteger();
+        private final ReceiptGate receipts = new ReceiptGate();
         private volatile Thread joiner;
         // Guarded by itself, as the restarts replace pods
         private final List<Pod> pods;
@@ -596,15 +597,31 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
          */
         boolean finish() throws Exception {
             stopRestarts();
-            awaitListeners();
             if (scenario.applications().keepsLatestState()) {
                 return finishReadingCompacted();
             }
-            // Before the outputs, so that they have everything that the pods received. A failure is thrown after them
-            Cleanup closing = new Cleanup().close(this::closePods);
-            awaitListeners();
-            DeviceSequenceTracker.Summary summary = tracker.summary();
             long expectedDeadLetters = expectedDeadLetters();
+            // For the listener that received the last message, which acknowledges it before its consumer closes
+            receipts.awaitIdle(ACKNOWLEDGE_TIMEOUT_MILLIS);
+            // Before the outputs, so that they have everything that the pods received and nothing changes them
+            // afterwards. A failure is thrown after them
+            Cleanup closing = new Cleanup().close(this::closePods).close(this::closeReceipts);
+            DeviceSequenceTracker.Summary summary = tracker.summary();
+            closing.close(() -> writeOutputs(summary, expectedDeadLetters));
+            finished = true;
+            closing.finish();
+            // with skipped messages, the count tells a lost message from a skipped one
+            return summary.valid() && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
+                    && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
+                    && earlyDeliveries.get() == 0;
+        }
+
+        private void closeReceipts() throws InterruptedException, TimeoutException {
+            receipts.close(LISTENER_TIMEOUT_MILLIS);
+        }
+
+        private void writeOutputs(DeviceSequenceTracker.Summary summary, long expectedDeadLetters)
+                throws IOException {
             receiveLatency.close();
             tracker.writeState(output.resolve("application-state.bin"));
             tracker.writeViolationSamples(output.resolve("ordering-violations.txt"));
@@ -635,12 +652,6 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + "  \"retryPublishFailures\": " + retryPublishFailures.get() + ",\n"
                     + "  \"earlyDeliveries\": " + earlyDeliveries.get() + ",\n"
                     + "  \"maxEarlyMillis\": " + maxEarlyMillis.get() + "\n}\n");
-            finished = true;
-            closing.finish();
-            // with skipped messages, the count tells a lost message from a skipped one
-            return summary.valid() && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
-                    && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
-                    && earlyDeliveries.get() == 0;
         }
 
         /**
@@ -701,6 +712,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 Thread.sleep(1000);
                 stale = staleDevices();
             }
+            // Before the pods close, whose states the outputs need: nothing changes them from here on
+            closeReceipts();
+            stale = staleDevices();
             long ahead = aheadDevices();
             receiveLatency.close();
             // the state of the pod that lacks the most devices' last messages, or the application's, which the
@@ -772,17 +786,6 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             interruptAndAwait(pauser);
         }
 
-        /**
-         * Waits briefly for the listeners that are handling a message, such as the one that received the last message
-         * and may record the catch-up with it, so that the summary includes what they record.
-         */
-        private void awaitListeners() throws InterruptedException {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-            while (listenersInFlight.get() > 0 && deadline - System.nanoTime() > 0) {
-                Thread.sleep(1);
-            }
-        }
-
         /** Interrupts the thread and waits for it, which takes up to a client's close timeout when it opens a pod. */
         private static void interruptAndAwait(Thread thread) throws InterruptedException {
             if (thread == null) {
@@ -820,7 +823,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
             if (scenario.scalable()) {
                 return ScalablePod.open(clients.scalableClient(index, podIndex), scenario, index, podIndex,
-                        this::receivedScalable, listenersInFlight, error -> receiveFailure.compareAndSet(null, error));
+                        this::receivedScalable, receipts, error -> receiveFailure.compareAndSet(null, error));
             }
             PodClient client = clients.client(index, podIndex);
             boolean cumulative = scenario.applications().acknowledgesCumulatively();
@@ -839,7 +842,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                         .receiverQueueSize(receiverQueueSize())
                         .messageListener((currentConsumer, message) -> {
                             long receivedEpochMs = System.currentTimeMillis();
-                            listenersInFlight.incrementAndGet();
+                            if (!receipts.enter()) {
+                                return;
+                            }
                             try {
                                 TelemetryMessage.Decoded decoded = decode(message);
                                 // a failed attempt isn't a receipt: the message's latency is that of the attempt
@@ -866,7 +871,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                                 }
                                 currentConsumer.negativeAcknowledge(message);
                             } finally {
-                                listenersInFlight.decrementAndGet();
+                                receipts.exit();
                             }
                         });
                 IotScenario.Client settings = scenario.applications().client();
@@ -1026,7 +1031,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                         .subscriptionType(SubscriptionType.Shared)
                         .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                         .messageListener((currentConsumer, message) -> {
-                            listenersInFlight.incrementAndGet();
+                            if (!receipts.enter()) {
+                                return;
+                            }
                             try {
                                 TelemetryMessage.Decoded decoded = decode(message);
                                 if (deadLettered.add((decoded.deviceId() << 40) | decoded.sequence())) {
@@ -1044,7 +1051,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                                 tracker.invalidMessage();
                                 currentConsumer.acknowledgeAsync(message);
                             } finally {
-                                listenersInFlight.decrementAndGet();
+                                receipts.exit();
                             }
                         })
                         .subscribe();
@@ -1104,7 +1111,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private void receivedState(Message<byte[]> message, LatestValueTracker state, long podStartEpochMs,
                                    AtomicBoolean startedUp) {
             long receivedEpochMs = System.currentTimeMillis();
-            listenersInFlight.incrementAndGet();
+            if (!receipts.enter()) {
+                return;
+            }
             try {
                 TelemetryMessage.Decoded decoded = decode(message);
                 switch (state.received(decoded.deviceId(), decoded.sequence())) {
@@ -1129,7 +1138,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             } catch (RuntimeException error) {
                 stateInvalid.incrementAndGet();
             } finally {
-                listenersInFlight.decrementAndGet();
+                receipts.exit();
             }
         }
 
