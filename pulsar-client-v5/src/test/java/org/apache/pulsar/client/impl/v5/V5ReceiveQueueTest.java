@@ -18,6 +18,10 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
@@ -28,6 +32,9 @@ import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.util.HashedWheelTimer;
+import io.netty.util.Timeout;
+import io.netty.util.Timer;
+import io.netty.util.TimerTask;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.time.Instant;
@@ -36,8 +43,10 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -777,6 +786,7 @@ public class V5ReceiveQueueTest {
         List<Consumer<CompletableFuture<?>>> completions = List.of(
                 receive -> receive.cancel(false),
                 receive -> receive.complete(null),
+                receive -> receive.completeExceptionally(new IllegalStateException("failed by the application")),
                 receive -> receive.orTimeout(1, TimeUnit.MILLISECONDS),
                 receive -> receive.completeOnTimeout(null, 1, TimeUnit.MILLISECONDS),
                 receive -> receive.completeAsync(() -> null),
@@ -808,7 +818,7 @@ public class V5ReceiveQueueTest {
         assertSame(queue.poll(Duration.ofSeconds(1)), m2);
     }
 
-    /** The completion comes while the executor is taking the messages for the receive. */
+    /** The completion comes while the executor is taking the messages for the receive, and has to wait. */
     @Test(timeOut = 30_000, dataProvider = "externalCompletions")
     public void receiveCompletedByTheApplicationDuringItsDeliveryLosesNoMessage(
             Consumer<CompletableFuture<?>> completion, boolean batch) throws Exception {
@@ -826,26 +836,65 @@ public class V5ReceiveQueueTest {
                 Thread.sleep(1);
             }
             completer.start();
-            // Time for the completion to compete, also on the threads of the JDK's timeouts.
-            Thread.sleep(50);
+            // On whatever thread the JDK completes the future.
+            while (!isCompletionWaiting()) {
+                Thread.sleep(1);
+            }
         } finally {
             headLock.unlock();
         }
         completer.join();
         flush();
-        List<Object> received = new ArrayList<>();
-        if (!receive.isCompletedExceptionally() && receive.get() != null) {
-            if (batch) {
-                received.addAll((List<?>) receive.get());
-            } else {
-                received.add(receive.get());
-            }
+        // The queue came first.
+        assertEquals(receive.get(), batch ? messages : messages.get(0));
+        if (!batch) {
+            assertSame(queue.poll(Duration.ofSeconds(1)), messages.get(1));
         }
-        Message<Integer> left;
-        while ((left = queue.poll(Duration.ofMillis(10))) != null) {
-            received.add(left);
+        assertNull(queue.poll(Duration.ZERO));
+    }
+
+    /** Whether a thread is completing a receive that the queue is taking messages for. */
+    private static boolean isCompletionWaiting() {
+        return Thread.getAllStackTraces().entrySet().stream().anyMatch(thread -> {
+            StackTraceElement[] stack = thread.getValue();
+            return thread.getKey().getState() == Thread.State.BLOCKED && stack.length > 0
+                    && stack[0].getClassName().startsWith(V5ReceiveQueue.class.getName())
+                    && stack[0].getMethodName().equals("claim");
+        });
+    }
+
+    /** An invalid completion is rejected, and the receive goes on. */
+    @Test(timeOut = 30_000)
+    public void receiveCanCompleteAfterAnInvalidCompletion() throws Exception {
+        CompletableFuture<Message<Integer>> receive = queue.receiveAsync();
+        assertThrows(NullPointerException.class, () -> receive.completeExceptionally(null));
+        assertThrows(NullPointerException.class, () -> receive.completeAsync(null));
+        assertThrows(NullPointerException.class, () -> receive.completeAsync(null, executor));
+        Message<Integer> m = msg(1);
+        queue.offer(m);
+        assertSame(receive.get(10, TimeUnit.SECONDS), m);
+    }
+
+    @DataProvider
+    public Object[][] supplierFailures() {
+        return new Object[][]{{new IllegalStateException("failed")}, {new CancellationException("cancelled")},
+                {new CompletionException(new IllegalStateException("wrapped"))}};
+    }
+
+    /** A failed supplier has the same effect as on any other future. */
+    @Test(timeOut = 30_000, dataProvider = "supplierFailures")
+    public void failedSupplierCompletesTheReceiveLikeAnyFuture(RuntimeException failure) throws Exception {
+        List<String> outcomes = new ArrayList<>();
+        for (CompletableFuture<Message<Integer>> future : List.of(new CompletableFuture<Message<Integer>>(),
+                queue.receiveAsync())) {
+            future.completeAsync(() -> {
+                throw failure;
+            });
+            Throwable observed = future.handle((msg, ex) -> ex).get(10, TimeUnit.SECONDS);
+            Throwable thrown = expectThrows(Exception.class, () -> future.get(10, TimeUnit.SECONDS));
+            outcomes.add(observed + ", " + observed.getCause() + ", " + thrown + ", " + future.isCancelled());
         }
-        assertEquals(received, messages);
+        assertEquals(outcomes.get(1), outcomes.get(0));
     }
 
     @Test
@@ -976,6 +1025,42 @@ public class V5ReceiveQueueTest {
     }
 
     @DataProvider
+    public Object[][] elapsedTimeouts() {
+        return new Object[][]{{Duration.ZERO}, {Duration.ofMillis(-1)}, {Duration.ofNanos(Long.MIN_VALUE)},
+                {Duration.ofSeconds(Long.MIN_VALUE)}};
+    }
+
+    /** A single receive without time to wait returns what the buffer holds. */
+    @Test(timeOut = 30_000, dataProvider = "elapsedTimeouts")
+    public void receiveWithoutTimeToWaitOnlyLooksAtTheBuffer(Duration timeout) throws Exception {
+        assertNull(queue.receiveAsync(timeout).get(10, TimeUnit.SECONDS));
+        Message<Integer> m = msg(1);
+        queue.offer(m);
+        assertSame(queue.receiveAsync(timeout).get(10, TimeUnit.SECONDS), m);
+    }
+
+    @DataProvider
+    public Object[][] longTimeouts() {
+        return new Object[][]{{Duration.ofNanos(Long.MAX_VALUE)}, {Duration.ofMillis(Long.MAX_VALUE)},
+                {Duration.ofSeconds(Long.MAX_VALUE)}};
+    }
+
+    /** However long the timeout is, the receive waits for its messages. */
+    @Test(timeOut = 30_000, dataProvider = "longTimeouts")
+    public void receiveWithALongTimeoutWaits(Duration timeout) throws Exception {
+        CompletableFuture<Message<Integer>> single = queue.receiveAsync(timeout);
+        CompletableFuture<List<Message<Integer>>> batch = queue.receiveMultiAsync(2, timeout);
+        // Expires after them, had they been given a shorter time by mistake.
+        assertNull(queue.receiveAsync(Duration.ofMillis(300)).get(10, TimeUnit.SECONDS));
+        assertTrue(!single.isDone());
+        assertTrue(!batch.isDone());
+        List<Message<Integer>> messages = List.of(msg(1), msg(2), msg(3));
+        messages.forEach(queue::offer);
+        assertSame(single.get(10, TimeUnit.SECONDS), messages.get(0));
+        assertEquals(batch.get(10, TimeUnit.SECONDS), messages.subList(1, 3));
+    }
+
+    @DataProvider
     public Object[][] batchExpires() {
         return new Object[][]{{false}, {true}};
     }
@@ -983,23 +1068,33 @@ public class V5ReceiveQueueTest {
     /** A message that arrives when the older receive has just found the buffer empty is still for that receive. */
     @Test(timeOut = 30_000, dataProvider = "batchExpires")
     public void batchesDoNotOvertakeAnOlderReceiveWhenAMessageArrives(boolean expires) throws Exception {
-        CompletableFuture<Message<Integer>> single = queue.receiveAsync();
+        List<TimerTask> timeouts = new CopyOnWriteArrayList<>();
+        Timer manualTimer = mock(Timer.class);
+        when(manualTimer.newTimeout(any(), anyLong(), any())).thenAnswer(invocation -> {
+            timeouts.add(invocation.getArgument(0));
+            return mock(Timeout.class);
+        });
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(executor, manualTimer, 1000);
+        CompletableFuture<Message<Integer>> single = q.receiveAsync();
         flush();
         Message<Integer> m1 = msg(1);
         Runnable arrival = () -> {
-            queue.beforeBatchesServedHook = null;
-            queue.offer(m1);
+            q.beforeBatchesServedHook = null;
+            q.offer(m1);
         };
         // The message arrives while a batch is registered, or while the first one expires.
         if (!expires) {
-            queue.beforeBatchesServedHook = arrival;
+            q.beforeBatchesServedHook = arrival;
         }
-        Duration timeout = expires ? Duration.ofMillis(500) : Duration.ofSeconds(30);
-        CompletableFuture<List<Message<Integer>>> small = queue.receiveMultiAsync(1, timeout);
-        CompletableFuture<List<Message<Integer>>> large = queue.receiveMultiAsync(3, timeout);
+        CompletableFuture<List<Message<Integer>>> small = q.receiveMultiAsync(1, Duration.ofSeconds(30));
+        CompletableFuture<List<Message<Integer>>> large = q.receiveMultiAsync(3, Duration.ofSeconds(30));
         flush();
         if (expires) {
-            queue.beforeBatchesServedHook = arrival;
+            q.beforeBatchesServedHook = arrival;
+            assertEquals(timeouts.size(), 2);
+            for (TimerTask timeout : timeouts) {
+                timeout.run(mock(Timeout.class));
+            }
         }
         assertSame(single.get(10, TimeUnit.SECONDS), m1);
         if (expires) {
@@ -1007,10 +1102,27 @@ public class V5ReceiveQueueTest {
             assertEquals(large.get(10, TimeUnit.SECONDS), List.of());
         } else {
             Message<Integer> m2 = msg(2);
-            queue.offer(m2);
+            q.offer(m2);
             assertEquals(small.get(10, TimeUnit.SECONDS), List.of(m2));
             assertTrue(!large.isDone());
         }
+    }
+
+    /** A batch gives up its room although no batch can be served, because a receive waits. */
+    @Test(timeOut = 30_000, dataProvider = "externalCompletions")
+    public void completedBatchGivesUpItsRoomWhileAReceiveWaits(Consumer<CompletableFuture<?>> completion,
+                                                               boolean unused) throws Exception {
+        V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(executor, timer, 2);
+        CompletableFuture<Message<Integer>> single = q.receiveAsync();
+        CompletableFuture<List<Message<Integer>>> batch = q.receiveMultiAsync(20, Duration.ofSeconds(30));
+        flush();
+        assertEquals(q.bufferLimit(), 22);
+        completion.accept(batch);
+        while (q.bufferLimit() != 2) {
+            Thread.sleep(1);
+        }
+        assertTrue(batch.isDone());
+        assertTrue(!single.isDone());
     }
 
     /** However the largest batch ends, the buffer's limit is that of the remaining one, then the original one. */
@@ -1071,13 +1183,9 @@ public class V5ReceiveQueueTest {
         assertEquals(batch.get(), List.of());
     }
 
-    /** A timeout that can't be set up fails the receive, which then takes no message and no room. */
+    /** A timeout that the timer rejects, as when the client is closing, fails the receive, which then takes nothing. */
     @Test(timeOut = 30_000)
     public void receiveWhoseTimeoutCannotBeSetUpFails() throws Exception {
-        Duration tooLong = Duration.ofSeconds(Long.MAX_VALUE);
-        assertTrue(queue.receiveAsync(tooLong).isCompletedExceptionally());
-        assertTrue(queue.receiveMultiAsync(2, tooLong).isCompletedExceptionally());
-
         timer.stop();
         V5ReceiveQueue<Integer> q = new V5ReceiveQueue<>(executor, timer, 1);
         CompletableFuture<Message<Integer>> single = q.receiveAsync(Duration.ofSeconds(30));

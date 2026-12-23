@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -35,6 +36,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
 
 /**
@@ -244,18 +246,22 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
      * The timeout is armed on the client timer; no thread is parked while waiting.
      */
     CompletableFuture<Message<T>> receiveAsync(Duration timeout) {
-        long deadlineNanos;
-        try {
-            deadlineNanos = System.nanoTime() + timeout.toNanos();
-        } catch (ArithmeticException e) {
-            return CompletableFuture.failedFuture(e);
-        }
+        long deadlineNanos = deadlineNanos(timeout);
         ReceiveFuture<Message<T>> result = new ReceiveFuture<>();
         executor.execute(() -> {
             register(result);
             expireAt(deadlineNanos, result, () -> expireReceive(result));
         });
         return result;
+    }
+
+    /**
+     * The {@link System#nanoTime()} at which the timeout elapses: now if it is negative, and in 292 years if it is
+     * longer than that. The sum may overflow, like the clock itself, so only the difference to the clock counts.
+     */
+    private static long deadlineNanos(Duration timeout) {
+        // Unlike Duration.toNanos(), this conversion doesn't fail if the duration is too long.
+        return System.nanoTime() + Math.max(0, TimeUnit.NANOSECONDS.convert(timeout));
     }
 
     /** Runs on {@code executor}: arrange for a pending receive to expire, unless it has completed already. */
@@ -375,6 +381,8 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
             }
             served = receivesServed && servePendingBatch();
         } while (served);
+        // Also while a receive waits, which no batch is served before.
+        pendingBatches.removeIf(ReceiveFuture::isClaimed);
         hasPendingReceives = !pendingReceives.isEmpty();
         publishPendingBatchSizes();
         maybeResumeProducers();
@@ -398,7 +406,6 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
 
     /** Returns whether there was a batch to serve. */
     private boolean servePendingBatch() {
-        pendingBatches.removeIf(ReceiveFuture::isClaimed);
         for (BatchFuture<T> receive : pendingBatches) {
             List<Message<T>> batch = pollFor(receive, receive.maxMessages, receive.maxMessages);
             if (batch != null) {
@@ -430,12 +437,7 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
             // Without the executor, which a continuation that asks for this may be running on.
             return CompletableFuture.completedFuture(new ArrayList<>());
         }
-        long deadlineNanos;
-        try {
-            deadlineNanos = System.nanoTime() + timeout.toNanos();
-        } catch (ArithmeticException e) {
-            return CompletableFuture.failedFuture(e);
-        }
+        long deadlineNanos = deadlineNanos(timeout);
         BatchFuture<T> result = new BatchFuture<>(maxMessages);
         executor.execute(() -> {
             if (closed) {
@@ -606,6 +608,8 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
 
         @Override
         public boolean completeExceptionally(Throwable ex) {
+            // Before claiming it: nothing else could complete the future after that.
+            Objects.requireNonNull(ex);
             return claim() && super.completeExceptionally(ex);
         }
 
@@ -614,9 +618,14 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
             return claim() ? super.cancel(mayInterruptIfRunning) : isCancelled();
         }
 
-        /** Also used by {@link #completeAsync(Supplier)}. */
+        @Override
+        public CompletableFuture<R> completeAsync(Supplier<? extends R> supplier) {
+            return completeAsync(supplier, defaultExecutor());
+        }
+
         @Override
         public CompletableFuture<R> completeAsync(Supplier<? extends R> supplier, Executor executor) {
+            Objects.requireNonNull(supplier);
             executor.execute(() -> {
                 if (isDone()) {
                     return;
@@ -624,7 +633,7 @@ final class V5ReceiveQueue<T> implements StreamMessageSink<T> {
                 try {
                     complete(supplier.get());
                 } catch (Throwable ex) {
-                    completeExceptionally(ex);
+                    completeExceptionally(FutureUtil.wrapToCompletionException(ex));
                 }
             });
             return this;
