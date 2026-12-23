@@ -23,7 +23,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import org.apache.pulsar.client.api.v5.Message;
@@ -72,12 +71,12 @@ final class ScalablePod implements Pod {
      *
      * @param process processes a message, and returns whether it was valid, for which the pod acknowledges it. It gets
      *                the v4 message that the V5 message wraps, with the segment's name and message ID
-     * @param inFlight counts the messages that the pod is processing or acknowledging
+     * @param receipts the application's gate, which each message that the pod processes and acknowledges passes
      * @param failed gets the failure that ends a receiving thread while the pod is open
      */
     static ScalablePod open(PulsarClient client, IotScenario scenario, int applicationIndex, int podIndex,
                             Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
-                            AtomicInteger inFlight, Consumer<Throwable> failed) throws PulsarClientException {
+                            ReceiptGate receipts, Consumer<Throwable> failed) throws PulsarClientException {
         ScalablePod pod = new ScalablePod();
         String name = "iot-application-" + applicationIndex + "-pod-" + podIndex;
         try {
@@ -97,7 +96,7 @@ final class ScalablePod implements Pod {
                 CompletableFuture<Void> ended = new CompletableFuture<>();
                 Thread thread = new Thread(() -> {
                     try {
-                        pod.receive(receiver, process, inFlight, failed);
+                        pod.receive(receiver, process, receipts, failed);
                     } finally {
                         ended.complete(null);
                     }
@@ -193,7 +192,7 @@ final class ScalablePod implements Pod {
     }
 
     private void receive(Receiver receiver, Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
-                         AtomicInteger inFlight, Consumer<Throwable> failed) {
+                         ReceiptGate receipts, Consumer<Throwable> failed) {
         try {
             while (!closing) {
                 Message<byte[]> message;
@@ -206,7 +205,9 @@ final class ScalablePod implements Pod {
                     }
                     throw e;
                 }
-                inFlight.incrementAndGet();
+                if (!receipts.enter()) {
+                    return;
+                }
                 try {
                     if (process.test(v4Message(message))) {
                         receiver.acknowledge(message);
@@ -214,7 +215,7 @@ final class ScalablePod implements Pod {
                         receiver.reject(message);
                     }
                 } finally {
-                    inFlight.decrementAndGet();
+                    receipts.exit();
                 }
             }
         } catch (Throwable error) {
