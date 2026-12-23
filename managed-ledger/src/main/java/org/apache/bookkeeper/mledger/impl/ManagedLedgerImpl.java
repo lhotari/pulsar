@@ -335,8 +335,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private boolean terminationLedgerCloseFailed;
     // Guarded by this. A successful BookKeeper close or recovery lets a retry skip straight to the metadata write.
     private boolean terminationPositionReady;
-    // Set when the recovery of the current ledger kept entries whose add hadn't succeeded, see isReopenRequired()
-    private volatile boolean terminationRecoveredEntries;
     // Ordinary metadata writes carry the position only after the dedicated termination write succeeds.
     private volatile Position persistedTerminationPosition;
     // Guarded by this.
@@ -2104,15 +2102,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     currentLedger = recovered;
                     terminationLedgerCloseFailed = false;
                     long lastAddConfirmed = recovered.getLastAddConfirmed();
-                    Position recoveredPosition = PositionFactory.create(ledgerId, lastAddConfirmed);
-                    if (lastAddConfirmed >= 0 && recoveredPosition.compareTo(lastConfirmedEntry) > 0) {
-                        // Closing the ledger failed the adds in flight, but the bookies had stored their entries
-                        log.info().attr("lastAddedEntry", lastConfirmedEntry)
-                                .attr("recoveredPosition", recoveredPosition)
-                                .log("Recovered entries whose add had not succeeded");
-                        terminationRecoveredEntries = true;
-                    }
-                    lastConfirmedEntry = recoveredPosition;
+                    lastConfirmedEntry = PositionFactory.create(ledgerId, lastAddConfirmed);
                     updateClosedLedgerInfo(recovered, lastAddConfirmed, false);
                     terminationPositionReady = true;
                 }
@@ -2290,8 +2280,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     @Override
-    public boolean isReopenRequired() {
-        return terminationRecoveredEntries;
+    public synchronized boolean isReopenRequired() {
+        // The closed ledgers can have entries that no add has counted: the recovery of a ledger keeps the entries that
+        // the bookies have stored, although the failed close had failed their adds, and so does a close when the
+        // response to an add arrives after its timeout
+        return terminationPositionReady
+                && ledgers.values().stream().mapToLong(LedgerInfo::getEntries).sum() > getNumberOfEntries();
     }
 
     @Override

@@ -540,6 +540,35 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         entries.forEach(Entry::release);
     }
 
+    /**
+     * An add times out, and its entry stays in the ledger, which closes normally: the add is repeated on the next one.
+     */
+    @Test(timeOut = 20000)
+    public void terminateRequiresReopenAfterTimeoutOfStoredAdd() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setAddEntryTimeoutSeconds(1);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ledger.openCursor("c1");
+        Position p0 = ledger.addEntry("entry-0".getBytes());
+        CompletableFuture<Void> responseGate = bkc.addEntryResponseGate();
+        Position repeated = addEntryAsync(ledger, "entry-1").get(10, TimeUnit.SECONDS);
+        responseGate.complete(null);
+        assertThat(repeated.getLedgerId()).isGreaterThan(p0.getLedgerId());
+
+        assertThat(terminateAsync(ledger).get(5, TimeUnit.SECONDS)).isEqualTo(repeated);
+        assertThat(ledger.isReopenRequired()).isTrue();
+
+        ledger.close();
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        assertThat(reopened.isReopenRequired()).isFalse();
+        ManagedCursor cursor = reopened.openCursor("c1");
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(3);
+        assertThat(cursor.getNumberOfEntriesInBacklog(false)).isEqualTo(3);
+        List<Entry> entries = cursor.readEntries(10);
+        assertThat(entries).extracting(Entry::getPosition)
+                .containsExactly(p0, PositionFactory.create(p0.getLedgerId(), 1), repeated);
+        entries.forEach(Entry::release);
+    }
+
     @Test(timeOut = 20000)
     public void terminateWithCursor() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
@@ -555,6 +584,7 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
 
         Position lastPosition = ledger.terminate();
         assertEquals(lastPosition, p1);
+        assertFalse(((ManagedLedgerImpl) ledger).isReopenRequired());
 
         // Cursor can keep reading
         entries = c1.readEntries(1);
