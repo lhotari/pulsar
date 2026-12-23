@@ -808,7 +808,7 @@ public class PersistentTopicTest extends BrokerTestBase {
     }
 
     /**
-     * The cursor's delete can also fail after it has reached the metadata store.
+     * The delete can also have reached the metadata store, which removing the cursor from the store simulates.
      */
     @Test(timeOut = 60000, dataProvider = "cursorIsDeletedFromStore")
     public void testDeduplicationIsEnabledAgainAfterItsCursorFailedToBeDeleted(boolean deletedFromStore)
@@ -818,8 +818,10 @@ public class PersistentTopicTest extends BrokerTestBase {
         admin.topicPolicies().setDeduplicationStatus(topicName, true);
         PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
         MessageDeduplication deduplication = topic.getMessageDeduplication();
-        Awaitility.await().untilAsserted(() -> assertThat(topic.isDeduplicationEnabled()).isTrue());
+        Awaitility.await().untilAsserted(() ->
+                assertThat(deduplication.getStatus()).isEqualTo(MessageDeduplication.Status.Enabled));
         ManagedCursor failedCursor = deduplication.getManagedCursor();
+        assertThat(failedCursor).isNotNull();
         String cursorPath = "/managed-ledgers/" + topic.getManagedLedger().getName() + "/"
                 + Codec.encode(PersistentTopic.DEDUPLICATION_CURSOR_NAME);
         failNextDelete(cursorPath);
@@ -834,31 +836,58 @@ public class PersistentTopicTest extends BrokerTestBase {
                 .producerName("producer").enableBatching(false).create();
         producer.newMessage().sequenceId(4).value("while disabled").send();
 
-        // The delete fails once more: enabling fails, and can be tried again
-        if (!deletedFromStore) {
-            failNextDelete(cursorPath);
-            admin.topicPolicies().setDeduplicationStatus(topicName, true);
-            Awaitility.await().untilAsserted(() -> assertThat(topic.isDeduplicationEnabled()).isTrue());
-            Awaitility.await().ignoreExceptions().untilAsserted(() ->
-                    topic.checkDeduplicationStatus().get(10, TimeUnit.SECONDS));
-        } else {
-            admin.topicPolicies().setDeduplicationStatus(topicName, true);
-        }
+        admin.topicPolicies().setDeduplicationStatus(topicName, true);
 
         Awaitility.await().untilAsserted(() ->
                 assertThat(deduplication.getStatus()).isEqualTo(MessageDeduplication.Status.Enabled));
         assertThat(deduplication.getManagedCursor()).isNotSameAs(failedCursor);
+        // The deleted cursor would hold back the trimming of the ledgers
+        assertThat(topic.getManagedLedger().getCursors()).containsExactly(deduplication.getManagedCursor());
         producer.newMessage().sequenceId(5).value("first").send();
         producer.newMessage().sequenceId(5).value("again").send();
         assertThat(topic.getManagedLedger().getNumberOfEntries()).isEqualTo(2);
         // The new cursor can store snapshots, which a deleted one can't
+        Awaitility.await().untilAsserted(() -> assertThat(topic.getPendingNonMarkerWriteOps().get()).isZero());
         topic.checkDeduplicationSnapshot();
         Awaitility.await().untilAsserted(() ->
-                assertThat(deduplication.getManagedCursor().getProperties()).containsEntry("producer", 5L));
+                assertThat(deduplication.getManagedCursor().getPersistentMarkDeletedPosition())
+                        .isEqualTo(topic.getLastPosition()));
 
         admin.topics().unload(topicName);
         PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        assertThat(reloaded.getMessageDeduplication().getManagedCursor().getProperties())
+                .containsEntry("producer", 5L);
         assertThat(reloaded.getLastPublishedSequenceId("producer")).isEqualTo(5);
+    }
+
+    /**
+     * A check that was scheduled before the topic was unloaded can run after it was loaded again.
+     */
+    @Test(timeOut = 60000)
+    public void testUnloadedTopicKeepsDeduplicationCursorOfReloadedTopic() throws Exception {
+        String topicName = "persistent://prop/ns-abc/dedup-failed-delete-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topicPolicies().setDeduplicationStatus(topicName, true);
+        PersistentTopic unloaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        Awaitility.await().untilAsserted(() -> assertThat(unloaded.getMessageDeduplication().getStatus())
+                .isEqualTo(MessageDeduplication.Status.Enabled));
+        String cursorPath = "/managed-ledgers/" + unloaded.getManagedLedger().getName() + "/"
+                + Codec.encode(PersistentTopic.DEDUPLICATION_CURSOR_NAME);
+        failNextDelete(cursorPath);
+        admin.topicPolicies().setDeduplicationStatus(topicName, false);
+        Awaitility.await().untilAsserted(() -> assertThat(unloaded.getMessageDeduplication().getStatus())
+                .isEqualTo(MessageDeduplication.Status.Failed));
+        admin.topics().unload(topicName);
+        PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        assertThat(reloaded).isNotSameAs(unloaded);
+        admin.topicPolicies().setDeduplicationStatus(topicName, true);
+        Awaitility.await().untilAsserted(() -> assertThat(reloaded.getMessageDeduplication().getStatus())
+                .isEqualTo(MessageDeduplication.Status.Enabled));
+
+        CompletableFuture<Void> lateCheck = unloaded.checkDeduplicationStatus();
+        Awaitility.await().until(lateCheck::isDone);
+        assertThat(pulsar.getLocalMetadataStore().exists(cursorPath).get(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(lateCheck).isCompletedExceptionally();
     }
 
     private void failNextDelete(String path) {

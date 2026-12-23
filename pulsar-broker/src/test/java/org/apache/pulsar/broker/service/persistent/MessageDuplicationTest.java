@@ -56,6 +56,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.CustomLog;
+import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -222,6 +223,71 @@ public class MessageDuplicationTest extends BrokerTestBase {
             capped.setHighestSequencedPersisted("producer", 1);
             assertTrue(capped.snapshotPersistedSequenceIds().isEmpty());
         }
+    }
+
+    /**
+     * The policy changes while the delete that had failed is being completed, or after the topic was closed.
+     */
+    @Test
+    public void testPolicyChangesAfterCursorFailedToBeDeleted() {
+        ServiceConfiguration serviceConfiguration = new ServiceConfiguration();
+        serviceConfiguration.setReplicatorPrefix(REPLICATOR_PREFIX);
+        PulsarService pulsarService = mock(PulsarService.class);
+        doReturn(serviceConfiguration).when(pulsarService).getConfiguration();
+        PersistentTopic topic = mock(PersistentTopic.class);
+        ManagedLedger ledger = mock(ManagedLedger.class);
+        List<AsyncCallbacks.DeleteCursorCallback> deletes = new ArrayList<>();
+        doAnswer(invocation -> deletes.add(invocation.getArgument(1))).when(ledger)
+                .asyncDeleteCursor(any(), any(), any());
+        List<AsyncCallbacks.OpenCursorCallback> opens = new ArrayList<>();
+        doAnswer(invocation -> opens.add(invocation.getArgument(1))).when(ledger)
+                .asyncOpenCursor(any(), any(AsyncCallbacks.OpenCursorCallback.class), any());
+        ManagedLedgerException failure = new ManagedLedgerException("failed to delete the cursor");
+        MessageDeduplication deduplication = new MessageDeduplication(pulsarService, topic, ledger);
+        deduplication.checkStatus();
+        deletes.get(0).deleteCursorFailed(failure, null);
+        assertEquals(deduplication.getStatus(), MessageDeduplication.Status.Failed);
+
+        // off or on, while the topic is closed: the topic loaded again may use a cursor of the same name
+        doReturn(true).when(topic).isClosingOrDeleting();
+        assertTrue(deduplication.checkStatus().isCompletedExceptionally());
+        doReturn(true).when(topic).isDeduplicationEnabled();
+        assertTrue(deduplication.checkStatus().isCompletedExceptionally());
+        assertEquals(deletes.size(), 1);
+        assertEquals(opens.size(), 0);
+        assertEquals(deduplication.getStatus(), MessageDeduplication.Status.Failed);
+
+        // on, and the delete fails again
+        doReturn(false).when(topic).isClosingOrDeleting();
+        CompletableFuture<Void> enabled = deduplication.checkStatus();
+        deletes.get(1).deleteCursorFailed(failure, null);
+        assertTrue(enabled.isCompletedExceptionally());
+        assertEquals(deduplication.getStatus(), MessageDeduplication.Status.Failed);
+        assertEquals(opens.size(), 0);
+
+        // on, and off while the delete is pending
+        enabled = deduplication.checkStatus();
+        doReturn(false).when(topic).isDeduplicationEnabled();
+        CompletableFuture<Void> disabled = deduplication.checkStatus();
+        assertEquals(deletes.size(), 3);
+        assertEquals(deduplication.isDuplicate(getPublishContext("producer", 0), null),
+                MessageDeduplication.MessageDupStatus.NotDup);
+        deletes.get(2).deleteCursorComplete(null);
+        assertFalse(disabled.isDone());
+        ManagedCursor cursor = mock(ManagedCursor.class);
+        opens.get(0).openCursorComplete(cursor, null);
+        assertTrue(enabled.isDone());
+        // off removes the new cursor once deduplication is enabled
+        Awaitility.await().untilAsserted(() -> assertEquals(deletes.size(), 4));
+        deletes.get(3).deleteCursorComplete(null);
+        assertTrue(disabled.isDone() && !disabled.isCompletedExceptionally());
+        assertEquals(deduplication.getStatus(), MessageDeduplication.Status.Disabled);
+
+        // on: there is no failed delete left to complete
+        doReturn(true).when(topic).isDeduplicationEnabled();
+        deduplication.checkStatus();
+        assertEquals(deletes.size(), 4);
+        assertEquals(opens.size(), 2);
     }
 
     @Test
