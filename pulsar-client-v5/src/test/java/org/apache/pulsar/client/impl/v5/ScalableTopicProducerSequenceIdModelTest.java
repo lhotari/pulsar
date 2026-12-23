@@ -144,16 +144,19 @@ public class ScalableTopicProducerSequenceIdModelTest {
             }
         }, threads);
         var broker = CompletableFuture.runAsync(() -> {
-            while (!done.get()) {
+            while (!done.get() && !Thread.currentThread().isInterrupted()) {
                 if (!cluster.answerNext(false)) {
                     Thread.yield();
                 }
             }
         }, threads);
-        CompletableFuture.allOf(senders.toArray(CompletableFuture[]::new)).get(30, TimeUnit.SECONDS);
-        layouts.get(30, TimeUnit.SECONDS);
-        CompletableFuture.allOf(sends.values().toArray(CompletableFuture[]::new)).get(30, TimeUnit.SECONDS);
-        done.set(true);
+        try {
+            CompletableFuture.allOf(senders.toArray(CompletableFuture[]::new)).get(30, TimeUnit.SECONDS);
+            layouts.get(30, TimeUnit.SECONDS);
+            CompletableFuture.allOf(sends.values().toArray(CompletableFuture[]::new)).get(30, TimeUnit.SECONDS);
+        } finally {
+            done.set(true);
+        }
         broker.get(30, TimeUnit.SECONDS);
 
         assertThat(cluster.stored()).as("round %s", round).containsExactlyElementsOf(sends.keySet());

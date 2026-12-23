@@ -54,8 +54,11 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
 import org.apache.pulsar.client.api.PulsarClientException.CryptoException;
+import org.apache.pulsar.client.api.PulsarClientException.IncompatibleSchemaException;
 import org.apache.pulsar.client.api.PulsarClientException.InvalidMessageException;
+import org.apache.pulsar.client.api.PulsarClientException.NotAllowedException;
 import org.apache.pulsar.client.api.PulsarClientException.NotFoundException;
+import org.apache.pulsar.client.api.PulsarClientException.ProducerFencedException;
 import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
 import org.apache.pulsar.client.api.v5.PulsarClientException.TimeoutException;
 import org.apache.pulsar.client.api.v5.schema.Schema;
@@ -70,6 +73,7 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -111,6 +115,9 @@ public class ScalableTopicProducerOrderingTest {
     private ExecutorProvider external;
     /** What the segment producers' {@code closeAsync} returns. */
     private volatile CompletableFuture<Void> segmentCloseResult;
+    /** Runs once, while the next message is built for a segment producer. */
+    private Runnable whileBuilding;
+    private boolean batching;
     private MemoryLimitController memory;
     private PulsarClientImpl v4;
     private PulsarClientV5 client;
@@ -122,6 +129,8 @@ public class ScalableTopicProducerOrderingTest {
         sent.clear();
         sendTimeouts.clear();
         closedSegments.clear();
+        whileBuilding = null;
+        batching = false;
         segmentCloseResult = CompletableFuture.completedFuture(null);
         for (var layout : List.of(L0, L1, L2, ALL_MERGED, MERGED, MERGED_THEN_SPLIT)) {
             for (var segment : layout.activeSegments()) {
@@ -805,11 +814,7 @@ public class ScalableTopicProducerOrderingTest {
         AtomicBoolean expired = new AtomicBoolean();
         producer.queuedDispatchHook = __ -> {
             if (expired.compareAndSet(false, true)) {
-                try {
-                    sendTimeouts.get(0).fire();
-                } catch (Exception e) {
-                    throw new IllegalStateException(e);
-                }
+                fire(sendTimeouts.get(0));
             }
         };
         complete(2, new TopicTerminatedException("sealed"));
@@ -984,6 +989,112 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    /** Refusals that say nothing permanent about the message. */
+    @DataProvider
+    private Object[][] refusals() {
+        return new Object[][] {
+                {new NotAllowedException("exceeds the maximum delivery delay"), false},
+                {new CryptoException("the key provider failed"), false},
+                {new IncompatibleSchemaException("incompatible"), false},
+                // The batch was too large.
+                {new InvalidMessageException("too large"), true}};
+    }
+
+    @Test(dataProvider = "refusals")
+    public void aRefusalThatIsNotPermanentFailsTheWaitingSequenceIds(Exception refusal, boolean batched) {
+        batching = batched;
+        create(L2);
+        var s7 = send(KEY_B, 7);
+        var s8 = send(KEY_A, 8);
+        applyLayout(ALL_MERGED, L2);
+        var s9 = send(KEY_B, 9);
+        assertThat(producer.waitingSendCount()).isEqualTo(1);
+
+        complete(2, refusal);
+        assertThat(s7).isCompletedExceptionally();
+        assertThat(s9).isCompletedExceptionally();
+        completeAll();
+        assertThat(s8).isCompleted();
+        assertThat(values(9)).isEmpty();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** Segment 1's producer waits for exclusive access, so nothing but the failure of 7 can end 8. */
+    @Test
+    public void aSequenceIdQueuedJustAfterAnEarlierOneFailedDoesNotWaitForItsSegmentProducer() {
+        create(L1, 0);
+        var s7 = send(KEY_B, 7);
+        doAnswer(__ -> new CompletableFuture<>()).when(v4).createSegmentProducerAsync(any(), any());
+        // 8 is routed, but not in the queue yet.
+        producer.queuedDispatchHook = __ -> complete(2, new ProducerFencedException("fenced"));
+        var s8 = send(KEY_A, 8);
+        assertThat(s7).isCompletedExceptionally();
+        assertThat(s8).isCompletedExceptionally();
+        assertThat(producer.queuedDispatchCount()).isZero();
+        assertThat(producer.inFlightSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aSequenceIdIsNotHandedOverWhenAnEarlierOneFailsWhileItsMessageIsBuilt() {
+        create(L1);
+        var s7 = send(KEY_B, 7);
+        whileBuilding = () -> complete(2, new ProducerFencedException("fenced"));
+        var s8 = send(KEY_B, 8);
+        assertThat(s7).isCompletedExceptionally();
+        assertThat(s8).isCompletedExceptionally();
+        assertThat(values(2)).containsExactly("7");
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aSequenceIdCoveredByAnEarlierFailureDoesNotFailTheOneSentAgain() {
+        create(L1, 1000);
+        var s7 = send(KEY_B, 7);
+        applyLayout(MERGED, L1);
+        var s8 = send(KEY_A, 8);
+        // The application sends 7 again as soon as it fails. 8 is released, but not dispatched yet.
+        List<CompletableFuture<?>> retried = new ArrayList<>();
+        s7.whenComplete((__, ___) -> retried.add(send(KEY_B, 7)));
+        producer.queuedDispatchHook = __ -> {
+            producer.queuedDispatchHook = null;
+            fire(sendTimeouts.get(0));
+        };
+        complete(2, new TopicTerminatedException("sealed"));
+        assertTimedOut(s7);
+        assertTimedOut(s8);
+        assertThat(values(5)).containsExactly("7");
+        completeAll();
+        assertThat(retried).singleElement().satisfies(retry -> assertThat(retry).isCompleted());
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void flushFailsWithASequenceIdWhoseFutureTheCallerCompletesMeanwhile() {
+        TestExecutor completions = new TestExecutor();
+        completions.testThread = Thread.currentThread();
+        completions.paused = true;
+        when(external.getExecutor()).thenReturn(completions);
+        create(L1);
+        var s7 = send(KEY_B, 7);
+        var flushed = producer.flushAsync();
+        complete(2, new ProducerFencedException("fenced"));
+        // The failure is on its way to the caller.
+        assertThat(s7.complete(null)).isTrue();
+        completions.paused = false;
+        completions.runAll();
+        assertThat(flushed).isCompletedExceptionally();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    private static void fire(TestTimeout timeout) {
+        try {
+            timeout.fire();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     private static void recordFailure(CompletableFuture<?> send, String value, List<String> failures) {
         send.whenComplete((__, failure) -> {
             if (failure != null) {
@@ -1022,6 +1133,7 @@ public class ScalableTopicProducerOrderingTest {
         conf.setTopicName(TOPIC.toString());
         conf.setSendTimeoutMs(sendTimeoutMs);
         conf.setBlockIfQueueFull(blockIfQueueFull);
+        conf.setBatchingEnabled(batching);
         dispatchExecutor.testThread = Thread.currentThread();
         producer = new ScalableTopicProducer<>(client, Schema.string(), conf, watch, initial);
     }
@@ -1092,6 +1204,11 @@ public class ScalableTopicProducerOrderingTest {
     private Producer<String> segmentProducer(long segmentId) {
         Producer<String> producer = mock(Producer.class);
         when(producer.newMessage()).thenAnswer(__ -> {
+            Runnable action = whileBuilding;
+            whileBuilding = null;
+            if (action != null) {
+                action.run();
+            }
             TypedMessageBuilderImpl<String> builder = mock(TypedMessageBuilderImpl.class, RETURNS_SELF);
             String[] key = new String[1];
             String[] value = new String[1];
