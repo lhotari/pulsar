@@ -28,6 +28,10 @@ workloads:
       prefix: topic://public/default/iot-fleet-telemetry-
       scalable:
         initialSegments: 16
+    gateways:
+      producer:
+        # The V5 client's own routing
+        keyRouting: null
     applications:
       # The type of the consumer decides what the subscription type does for the v4 client
       subscriptionType: null

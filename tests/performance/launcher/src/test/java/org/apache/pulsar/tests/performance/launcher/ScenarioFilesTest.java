@@ -246,8 +246,15 @@ public class ScenarioFilesTest {
         assertThat(scalableWorkload.topics().scalable().initialSegments())
                 .isEqualTo(controlWorkload.topics().partitions());
         assertThat(scalableWorkload.topics().scalable().autoScale()).isFalse();
+        assertThat(scalableWorkload.gateways().producer().keyRouting()).isNull();
+        assertThat(controlWorkload.gateways().producer().keyRouting())
+                .isEqualTo(IotScenario.Producer.SEGMENT_RANGES);
+        assertThat(control.at("/cluster/brokers/env/PULSAR_PREFIX_scalableTopicEntryBucketBudget").asText())
+                .isEqualTo("1");
+        assertThat(control.at("/topicStats/source").asText()).isEqualTo(TopicStatsSettings.METRICS);
         for (ObjectNode resolved : List.of(scalable, control)) {
             ObjectNode workload = (ObjectNode) loader.select(resolved, "workloads.iotTelemetry");
+            ((ObjectNode) workload.path("gateways").path("producer")).remove("keyRouting");
             ((ObjectNode) workload.path("topics")).remove(List.of("prefix", "partitions", "scalable"));
             ((ObjectNode) workload.path("applications")).remove(List.of("subscriptionType", "acknowledgment",
                     "scalableConsumer", "receiveThreads"));
