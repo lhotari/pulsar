@@ -578,7 +578,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             log.debug()
                     .attr("txnId", txnID)
                     .log("Transaction pending ack store commit individual success");
-            // Not under the lock, see releaseAcks. Only this executor changes the acks of the transaction.
+            // Not under the lock, see releaseAcks. Only this executor changes the acks of the transaction: other
+            // threads change the ack sets of individualAckPositions, which are copies.
             return individualAckCommitCommon(txnID, getIndividualAcks(txnID), properties);
         }, internalPinnedExecutor);
     }

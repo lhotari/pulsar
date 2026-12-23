@@ -289,13 +289,23 @@ public class PendingAckHandleImplThreadingTest {
         CompletableFuture<Void> reset = new CompletableFuture<>();
         when(subscription.getLastCursorResetFuture()).thenReturn(duringReset ? reset : null);
         when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        // The transaction acknowledges index 0 of a batch of 3 messages
+        Position position = createPositionWithAckSet(5, 5, new long[]{0b110});
         doAnswer(invocation -> {
             assertLockNotHeld();
+            // Another thread can acknowledge index 1 without a transaction meanwhile
+            CompletableFuture.runAsync(() -> handle.syncBatchPositionAckSetForTransaction(
+                    createPositionWithAckSet(5, 5, new long[]{0b101}))).get(10, TimeUnit.SECONDS);
+            assertThat(getAckSetArrayOrNull(handle.getPositionInPendingAck(position))).containsExactly(0b100L);
+            List<Position> acknowledged = invocation.getArgument(0);
+            assertThat(acknowledged).containsExactly(position);
+            assertThat(getAckSetArrayOrNull(acknowledged.get(0)))
+                    .as("The commit must acknowledge only the messages of the transaction").containsExactly(0b110L);
             return CompletableFuture.completedFuture(null);
         }).when(subscription).acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any());
 
         TxnID txnID = new TxnID(1, 5);
-        handle.individualAcknowledgeMessage(txnID, positions(5, 5)).get(10, TimeUnit.SECONDS);
+        handle.individualAcknowledgeMessage(txnID, List.of(MutablePair.of(position, 3))).get(10, TimeUnit.SECONDS);
         CompletableFuture<Void> commit = handle.commitTxn(txnID, Map.of(), 0L);
         if (duringReset) {
             verify(subscription, timeout(10_000)).getLastCursorResetFuture();
@@ -304,8 +314,7 @@ public class PendingAckHandleImplThreadingTest {
         }
         commit.get(10, TimeUnit.SECONDS);
 
-        verify(subscription).acknowledgeMessageAsync(eq(List.of(PositionFactory.create(5, 5))),
-                eq(AckType.Individual), any());
+        verify(subscription).acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any());
         assertThat(handle.getStats(false).ongoingTxnSize).isEqualTo(0);
     }
 
