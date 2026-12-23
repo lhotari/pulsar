@@ -325,6 +325,12 @@ replace=1
 vm.swappiness=1
 kernel.numa_balancing=0
 
+# TuneD 2.25 has the dirty-page ratios of latency-performance here instead. TuneD
+# applies the host's own sysctls after them, and then finds that the ratios differ
+# when it verifies the profile
+[vm]
+enabled=0
+
 # Kyber throttles requests to meet its latency targets, which adds a feedback
 # loop on top of the fsync'd BookKeeper journal writes. Device mapper, RAID and
 # zram devices have no scheduler of their own: TuneD fails on those without a
