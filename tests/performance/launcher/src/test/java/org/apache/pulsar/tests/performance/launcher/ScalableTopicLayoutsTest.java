@@ -45,6 +45,7 @@ import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata.HashRange;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata.SegmentInfo;
+import org.apache.pulsar.common.policies.data.ScalableTopicStats;
 import org.apache.pulsar.tests.performance.tools.IotScenario;
 import org.mockito.InOrder;
 import org.testng.annotations.AfterMethod;
@@ -160,13 +161,38 @@ public class ScalableTopicLayoutsTest {
     }
 
     @Test
-    public void rejectsATopicThatExistsWithOtherSegments() throws Exception {
+    public void rejectsATopicThatExists() throws Exception {
         doThrow(new PulsarAdminException.ConflictException(new IllegalStateException(), "exists", 409))
                 .when(scalableTopics).createScalableTopic(anyString(), anyInt());
-        when(scalableTopics.getMetadata(TOPIC)).thenReturn(SPLIT);
+        // even with the same segments, since it may have other policies, subscriptions and messages
+        when(scalableTopics.getMetadata(TOPIC)).thenReturn(TWO_SEGMENTS);
 
         assertThatThrownBy(() -> ScalableTopicLayouts.create(admin, scenario(false), run))
-                .hasMessageContaining("exists with 3 active segments, not 2");
+                .hasMessageContaining("The topic " + TOPIC + " exists already");
+    }
+
+    @Test
+    public void recordsTheEntryBucketsAndTheConsumersSegments() throws Exception {
+        SegmentInfo split = new SegmentInfo(1, new HashRange(0x8000, 0xffff), "ACTIVE", List.of(), List.of(), 0, -1,
+                null, List.of(0x4000, 0x8000, 0xc000));
+        when(scalableTopics.getMetadata(TOPIC)).thenReturn(metadata(0, segment(0, 0, 0x7fff, "ACTIVE"), split));
+        ScalableTopicStats.ConsumerStats pod = new ScalableTopicStats.ConsumerStats();
+        pod.setConsumerName("pod-0");
+        pod.setConnected(true);
+        pod.setSegmentIds(List.of(1L, 0L));
+        ScalableTopicStats.SubscriptionStats subscription = new ScalableTopicStats.SubscriptionStats();
+        subscription.setConsumers(List.of(pod));
+        ScalableTopicStats stats = new ScalableTopicStats();
+        stats.setSubscriptions(Map.of("app-0", subscription));
+        when(scalableTopics.getStats(TOPIC)).thenReturn(stats);
+
+        ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario(false), run);
+        layouts.recordConsumers(admin, 1, 1);
+        layouts.recordAfter(admin);
+
+        assertThat(recorded().at("/topics/0/before/segments/0/entryBuckets").asInt()).isEqualTo(1);
+        assertThat(recorded().at("/topics/0/before/segments/1/entryBuckets").asInt()).isEqualTo(4);
+        assertThat(recorded().at("/topics/0/consumers/app-0/pod-0").toString()).isEqualTo("[0,1]");
     }
 
     private JsonNode recorded() throws IOException {

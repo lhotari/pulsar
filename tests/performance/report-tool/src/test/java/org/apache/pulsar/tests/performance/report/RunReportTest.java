@@ -840,12 +840,65 @@ public class RunReportTest {
 
         assertThat(samples.backlog()).containsOnlyKeys("a", "b");
         assertThat(samples.dispatched()).containsOnlyKeys("a", "b");
-        assertThat(samples.backlog().get("a")).containsExactly(30.0, 30.0, 90.0, 0.0);
-        assertThat(samples.backlog().get("b")).containsExactly(3.0, 3.0, 9.0, 0.0);
         // Round 2 has t-0 only, and round 3 has t-1 without a previous sample: the sums would be partial
-        assertThat(samples.dispatched().get("a")[1]).isEqualTo(70.0);
+        assertThat(samples.backlog().get("a")).containsExactly(30.0, Double.NaN, 90.0, 0.0);
+        assertThat(samples.backlog().get("b")).containsExactly(3.0, Double.NaN, 9.0, 0.0);
+        assertThat(samples.dispatched().get("a")[1]).isNaN();
         assertThat(samples.dispatched().get("a")[2]).isNaN();
         assertThat(samples.dispatched().get("a")[3]).isEqualTo(140.0 + 150.0);
+    }
+
+    @Test
+    public void leavesOutTheRatesOfACounterThatRestarted() throws IOException {
+        // t-0 was reloaded in the second round, which t-1's messages would hide in the sum
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000,t-0,a,0,500,500\n1000,t-1,a,0,500,500\n"
+                + "2000,t-0,a,0,100,100\n2000,t-1,a,0,1500,1500\n"
+                + "3000,t-0,a,0,200,200\n3000,t-1,a,0,1700,1700\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        assertThat(samples.published()).containsExactly(Double.NaN, Double.NaN, 300.0);
+        assertThat(samples.dispatched().get("a")).containsExactly(Double.NaN, Double.NaN, 300.0);
+    }
+
+    @Test
+    public void keepsTheSumsOfSegmentsThatAreGoneForGood() throws IOException {
+        String s0 = "segment://public/default/t/0000-ffff-0";
+        String s1 = "segment://public/default/t/0000-7fff-1";
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000," + s0 + ",a,5,100,100\n1000," + s1 + ",a,1,0,0\n"
+                + "2000," + s1 + ",a,2,10,10\n3000," + s1 + ",a,3,30,30\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        assertThat(samples.backlog().get("a")).containsExactly(6.0, 2.0, 3.0);
+        // the first segment's last messages aren't in the second round
+        assertThat(samples.dispatched().get("a")).containsExactly(Double.NaN, Double.NaN, 20.0);
+    }
+
+    @Test
+    public void totalsTheSubscriptionsOnlyWhenEachIsKnown() throws IOException {
+        // b joins in the second round, and the third doesn't know its backlog
+        Files.writeString(run.resolve(RunReport.TOPIC_STATS_FILE), RunReport.TOPIC_STATS_HEADER + "\n"
+                + "1000,t,a,10,0,0\n2000,t,a,20,10,10\n2000,t,b,1,10,0\n3000,t,a,30,20,20\n3000,t,b,,20,\n");
+
+        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+
+        assertThat(samples.total(samples.backlog())).containsExactly(10.0, 21.0, Double.NaN);
+        assertThat(samples.total(samples.dispatched())).containsOnly(Double.NaN);
+    }
+
+    @Test
+    public void reportsHowTheMessagesSpreadOverThePartitions() throws IOException {
+        StringBuilder report = new StringBuilder();
+        RunReport.appendMessagesPerPartition(report, run);
+        assertThat(report).isEmpty();
+        Files.writeString(run.resolve(RunReport.MESSAGES_PER_PARTITION_FILE), RunReport.MESSAGES_PER_PARTITION_HEADER
+                + "\nt,t-partition-0,1000\nt,t-partition-1,3000\nu,u-partition-0,5\nu,u-partition-1,\n");
+        RunReport.appendMessagesPerPartition(report, run);
+        assertThat(report.toString()).contains("| `t` | 2 | 4,000 | 1,000 | 2,000 | 3,000 | 1.500 |")
+                .contains("| `u` | 2 | unknown for 1 |");
     }
 
     @Test
@@ -945,21 +998,28 @@ public class RunReportTest {
         StringBuilder report = new StringBuilder();
         RunReport.appendScalableTopics(report, run, mapper);
         assertThat(report).isEmpty();
-        String before = "{\"epoch\": 0, \"segments\": [{\"segmentId\": 0, \"state\": \"ACTIVE\"}]}";
+        String before = "{\"epoch\": 0, \"segments\": [{\"segmentId\": 0, \"state\": \"ACTIVE\","
+                + " \"entryBuckets\": 1}]}";
         Files.writeString(run.resolve(RunReport.SCALABLE_TOPICS_FILE), "{\"autoScale\": true, \"changed\": true,"
                 + " \"topics\": [{\"topic\": \"topic://public/default/t\", \"before\": " + before + ", \"after\":"
-                + " {\"epoch\": 1, \"segments\": [{\"segmentId\": 0, \"state\": \"SEALED\"}, {\"segmentId\": 1,"
-                + " \"state\": \"ACTIVE\"}, {\"segmentId\": 2, \"state\": \"ACTIVE\"}]}}]}");
+                + " {\"epoch\": 1, \"segments\": [{\"segmentId\": 0, \"state\": \"SEALED\","
+                + " \"entryBuckets\": 1}, {\"segmentId\": 1, \"state\": \"ACTIVE\", \"entryBuckets\": 2},"
+                + " {\"segmentId\": 2, \"state\": \"ACTIVE\", \"entryBuckets\": 2}]},"
+                + " \"consumers\": {\"app-0\": {\"pod-0\": [0]}}}]}");
         RunReport.appendScalableTopics(report, run, mapper);
         assertThat(report.toString()).contains("## Scalable topics").contains("splits and merges on")
                 .contains("**The layout changed during the run.**")
-                .contains("| `topic://public/default/t` | 0 | 1 active (0) | 1 | 2 active (1, 2), 1 sealed (0) |");
+                .contains("| `topic://public/default/t` | 0 | 1 active (0); entry buckets per segment: 1 | 1 |"
+                        + " 2 active (1, 2), 1 sealed (0); entry buckets per segment: 1 to 2 |")
+                .contains("| `topic://public/default/t` | `app-0` | `pod-0` | 1 (0) |");
         // a run that failed before it read the layouts again
         Files.writeString(run.resolve(RunReport.SCALABLE_TOPICS_FILE), "{\"topics\": [{\"topic\": \"t\","
                 + " \"before\": " + before + ", \"after\": null}]}");
         report.setLength(0);
         RunReport.appendScalableTopics(report, run, mapper);
-        assertThat(report.toString()).contains("| `t` | 0 | 1 active (0) | not recorded | not recorded |")
+        assertThat(report.toString()).contains("| `t` | 0 | 1 active (0); entry buckets per segment: 1 | not recorded |"
+                        + " not recorded |")
+                .contains("| `t` | not recorded | | |")
                 .contains("Whether the layout changed is unknown");
     }
 }

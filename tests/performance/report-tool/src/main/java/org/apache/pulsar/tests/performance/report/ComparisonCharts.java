@@ -26,9 +26,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.Callable;
 import org.HdrHistogram.Histogram;
 import org.HdrHistogram.HistogramIterationValue;
@@ -135,14 +133,19 @@ public final class ComparisonCharts implements Callable<Integer> {
         JsonNode producer = new ObjectMapper().readTree(run.resolve("gateways/gateways-summary.json").toFile());
         long start = producer.path("measurementStartEpochMs").asLong();
         double finished = (producer.path("measurementEndEpochMs").asLong() - start) / 1000.0;
-        RunReport.Samples samples = RunReport.readSamples(run.resolve(RunReport.TOPIC_STATS_FILE));
+        Path stats = run.resolve(RunReport.TOPIC_STATS_FILE);
+        if (!Files.isRegularFile(stats)) {
+            throw new IllegalArgumentException(run + " has no " + RunReport.TOPIC_STATS_FILE + " to compare; a scenario"
+                    + " with topicStats.source: none doesn't sample them");
+        }
+        RunReport.Samples samples = RunReport.readSamples(stats);
         double[] seconds = new double[samples.epochMillis().length];
         for (int round = 0; round < seconds.length; round++) {
             seconds[round] = (samples.epochMillis()[round] - start) / 1000.0;
         }
         String name = label != null ? label : run.getParent().getFileName().toString();
         return new RunData(name, name + " " + run.getFileName(), finished, consumersFinished(run, start), seconds,
-                samples.published(), sum(samples.dispatched(), seconds.length), sum(samples.backlog(), seconds.length),
+                samples.published(), samples.total(samples.dispatched()), samples.total(samples.backlog()),
                 latencies(run));
     }
 
@@ -281,20 +284,6 @@ public final class ComparisonCharts implements Callable<Integer> {
         }
         return new Curve(name, positions.stream().mapToDouble(Double::doubleValue).toArray(),
                 millis.stream().mapToDouble(Double::doubleValue).toArray());
-    }
-
-    // The subscriptions' values summed per sample, NaN where none has a value
-    private static double[] sum(Map<String, double[]> bySubscription, int rounds) {
-        double[] total = new double[rounds];
-        Arrays.fill(total, Double.NaN);
-        for (double[] values : bySubscription.values()) {
-            for (int round = 0; round < rounds; round++) {
-                if (!Double.isNaN(values[round])) {
-                    total[round] = (Double.isNaN(total[round]) ? 0 : total[round]) + values[round];
-                }
-            }
-        }
-        return total;
     }
 
     // The largest value of the lines within the x axis, at least 1
