@@ -164,7 +164,6 @@ public class ScalableTopicController {
     private volatile String autoScaleBlockedReason;
     private volatile LastLayoutOperation lastLayoutOperation;
 
-    private static final Duration LEGACY_TERMINATION_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration LEGACY_TERMINATION_MAX_BACKOFF = Duration.ofMinutes(1);
 
     /**
@@ -174,6 +173,8 @@ public class ScalableTopicController {
      */
     enum LegacyTopic { WRITABLE, TERMINATED, MISSING }
 
+    @VisibleForTesting
+    volatile Duration legacyTerminationTimeout = Duration.ofSeconds(30);
     // Both hold the state of the current leadership term. Guarded by "this" for writes.
     private final Map<String, LegacyTopic> legacyTopics = new ConcurrentHashMap<>();
     private final Map<String, ScheduledFuture<?>> legacyTerminationRetries = new HashMap<>();
@@ -612,7 +613,7 @@ public class ScalableTopicController {
         }
         // The copy expires: a late answer of this attempt has no effect.
         request.copy()
-                .orTimeout(LEGACY_TERMINATION_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                .orTimeout(legacyTerminationTimeout.toMillis(), TimeUnit.MILLISECONDS)
                 .whenComplete((__, ex) -> onLegacyTermination(term, segment, backoff,
                         ex == null ? null : FutureUtil.unwrapCompletionException(ex)));
     }
@@ -2814,10 +2815,14 @@ public class ScalableTopicController {
         if (seg.isLegacy()) {
             // The stats list only the cursors that the topic has loaded: all of them are read from the metadata
             // store, after the stats, as below.
-            return isSealedLegacyDrained(seg, backlogs -> segmentDurableSubscriptions(seg)
-                    .thenApply(durable -> backlogs.values().stream().allMatch(backlog -> backlog <= 0)
-                            && Stream.concat(subs.stream(), durable.stream().flatMap(Set::stream))
-                                    .allMatch(backlogs::containsKey)));
+            return isSealedLegacyDrained(seg, backlogs -> {
+                if (!backlogs.keySet().containsAll(subs)
+                        || !backlogs.values().stream().allMatch(backlog -> backlog <= 0)) {
+                    return CompletableFuture.completedFuture(false);
+                }
+                return segmentDurableSubscriptions(seg).thenApply(durable ->
+                        durable.stream().flatMap(Set::stream).allMatch(backlogs::containsKey));
+            });
         }
         // The stats first: the cursors read after them from the metadata store include every durable subscription
         // in the stats, and a subscription created between the two reads is among the durable ones but not in the

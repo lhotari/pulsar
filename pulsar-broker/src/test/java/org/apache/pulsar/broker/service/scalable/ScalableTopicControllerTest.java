@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service.scalable;
 import static org.apache.pulsar.broker.delayed.bucket.BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyDouble;
@@ -57,6 +58,7 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -86,6 +88,7 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.ScalableTopics;
 import org.apache.pulsar.client.admin.Topics;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
 import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
 import org.apache.pulsar.common.naming.TopicName;
@@ -1865,6 +1868,150 @@ public class ScalableTopicControllerTest {
         assertFalse(controller.getLayout().get().getAllSegments().containsKey(0L),
                 "once every durable subscription drained the sealed segment, the GC prunes it");
         verify(scalableTopics).deleteSegmentAsync(anyString(), anyBoolean());
+    }
+
+    // --- Termination of the topics that a migration left behind ---
+
+    private record Scheduled(Runnable task, long delayMs, ScheduledFuture<?> future) {
+    }
+
+    /** Make the controller's executor only record what is scheduled, for the test to run. */
+    private List<Scheduled> captureScheduledTasks() {
+        ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        when(pulsar.getExecutor()).thenReturn(executor);
+        List<Scheduled> scheduled = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            ScheduledFuture<?> future = mock(ScheduledFuture.class);
+            scheduled.add(new Scheduled(invocation.getArgument(0), invocation.getArgument(1), future));
+            return future;
+        }).when(executor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        return scheduled;
+    }
+
+    private TopicName createMigratedTopic(int partitions) throws Exception {
+        TopicName migrated = TopicName.get("topic://tenant/ns/migrated");
+        resources.createScalableTopicAsync(migrated, ScalableTopicController.createMigratedMetadata(
+                TopicName.get("persistent://tenant/ns/migrated"), partitions, 4)).get();
+        controller.close().get();
+        controller = newController(migrated);
+        return migrated;
+    }
+
+    private void awaitLegacyStates(ScalableTopicController.LegacyTopic... states) {
+        Awaitility.await().untilAsserted(
+                () -> assertThat(controller.legacyTopicStates()).containsExactlyInAnyOrder(states));
+    }
+
+    @Test
+    public void testEachLegacyTerminationIsRetriedOnItsOwnAndExpires() throws Exception {
+        List<Scheduled> scheduled = captureScheduledTasks();
+        createMigratedTopic(2);
+        String unanswered = "persistent://tenant/ns/migrated-partition-0";
+        String failing = "persistent://tenant/ns/migrated-partition-1";
+        CompletableFuture<MessageId> lateAnswer = new CompletableFuture<>();
+        when(topics.terminateTopicAsync(unanswered))
+                .thenReturn(lateAnswer, CompletableFuture.completedFuture(null));
+        when(topics.terminateTopicAsync(failing)).thenReturn(
+                CompletableFuture.failedFuture(new PulsarAdminException("first")),
+                CompletableFuture.failedFuture(new PulsarAdminException("second")),
+                CompletableFuture.completedFuture(null));
+        controller.legacyTerminationTimeout = Duration.ofSeconds(3);
+        controller.initialize().get();
+
+        // The failing partition is retried while the other one waits for its answer.
+        for (int retry = 0; retry < 2; retry++) {
+            int expected = retry + 1;
+            Awaitility.await().until(() -> scheduled.size() == expected);
+            scheduled.get(retry).task().run();
+        }
+        awaitLegacyStates(ScalableTopicController.LegacyTopic.WRITABLE,
+                ScalableTopicController.LegacyTopic.TERMINATED);
+        verify(topics).terminateTopicAsync(unanswered);
+
+        // The unanswered attempt expires, and the next one succeeds.
+        Awaitility.await().until(() -> scheduled.size() == 3);
+        scheduled.get(2).task().run();
+        awaitLegacyStates(ScalableTopicController.LegacyTopic.TERMINATED,
+                ScalableTopicController.LegacyTopic.TERMINATED);
+        lateAnswer.completeExceptionally(new PulsarAdminException("late"));
+        assertThat(controller.legacyTopicStates()).containsOnly(ScalableTopicController.LegacyTopic.TERMINATED);
+        assertThat(scheduled).hasSize(3);
+    }
+
+    @Test
+    public void testNoLegacyTerminationIsRetriedAfterTheControllerCloses() throws Exception {
+        List<Scheduled> scheduled = captureScheduledTasks();
+        createMigratedTopic(2);
+        String failing = "persistent://tenant/ns/migrated-partition-0";
+        String inFlight = "persistent://tenant/ns/migrated-partition-1";
+        CompletableFuture<MessageId> answer = new CompletableFuture<>();
+        when(topics.terminateTopicAsync(failing))
+                .thenReturn(CompletableFuture.failedFuture(new PulsarAdminException("injected")));
+        when(topics.terminateTopicAsync(inFlight)).thenReturn(answer);
+        controller.initialize().get();
+        Awaitility.await().until(() -> scheduled.size() == 1);
+        verify(topics, timeout(5000)).terminateTopicAsync(inFlight);
+
+        controller.close().get();
+        verify(scheduled.get(0).future()).cancel(false);
+        // Neither a task that was already running nor a late failure starts another attempt.
+        scheduled.get(0).task().run();
+        answer.completeExceptionally(new PulsarAdminException("late"));
+        assertThat(scheduled).hasSize(1);
+        verify(topics).terminateTopicAsync(failing);
+        verify(topics).terminateTopicAsync(inFlight);
+    }
+
+    @Test
+    public void testNewControllerDoesNotTakeAnEarlierAnswerForItsOwn() throws Exception {
+        captureScheduledTasks();
+        TopicName migrated = createMigratedTopic(0);
+        String legacy = "persistent://tenant/ns/migrated";
+        CompletableFuture<MessageId> first = new CompletableFuture<>();
+        CompletableFuture<MessageId> second = new CompletableFuture<>();
+        when(topics.terminateTopicAsync(legacy)).thenReturn(first, second);
+        controller.initialize().get();
+        verify(topics, timeout(5000)).terminateTopicAsync(legacy);
+        controller.close().get();
+
+        controller = newController(migrated);
+        controller.initialize().get();
+        verify(topics, timeout(5000).times(2)).terminateTopicAsync(legacy);
+        first.complete(null);
+        assertThat(controller.legacyTopicStates()).containsOnly(ScalableTopicController.LegacyTopic.WRITABLE);
+        second.complete(null);
+        awaitLegacyStates(ScalableTopicController.LegacyTopic.TERMINATED);
+        verify(topics, times(2)).terminateTopicAsync(legacy);
+    }
+
+    @Test
+    public void testLegacyTerminationAfterFailureResetsTheDrainPoller() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("scalableTopicDrainPollIntervalSeconds", "1,64");
+        ServiceConfiguration config = PulsarConfigurationLoader.create(properties, ServiceConfiguration.class);
+        when(pulsar.getConfig()).thenReturn(config);
+        List<Scheduled> scheduled = captureScheduledTasks();
+        createMigratedTopic(0);
+        String legacy = "persistent://tenant/ns/migrated";
+        when(topics.terminateTopicAsync(legacy)).thenReturn(
+                CompletableFuture.failedFuture(new PulsarAdminException("injected")),
+                CompletableFuture.completedFuture(null));
+        controller.initialize().get();
+        Awaitility.await().until(() -> scheduled.size() == 1);
+        Scheduled retry = scheduled.get(0);
+
+        controller.registerConsumer("sub", "c1", 1L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+        for (int i = 0; i < 4; i++) {
+            scheduled.get(scheduled.size() - 1).task().run();
+        }
+        Scheduled backedOff = scheduled.get(scheduled.size() - 1);
+        assertThat(backedOff.delayMs()).isGreaterThan(8_000);
+
+        retry.task().run();
+        awaitLegacyStates(ScalableTopicController.LegacyTopic.TERMINATED);
+        Awaitility.await().untilAsserted(() -> verify(backedOff.future()).cancel(false));
+        Awaitility.await().untilAsserted(
+                () -> assertThat(scheduled.get(scheduled.size() - 1).delayMs()).isLessThan(2_000));
     }
 
     /**
