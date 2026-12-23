@@ -48,6 +48,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -118,6 +119,7 @@ public class ScalableTopicProducerOrderingTest {
 
     private final List<Sent> sent = Collections.synchronizedList(new ArrayList<>());
     private final Set<Long> closedSegments = ConcurrentHashMap.newKeySet();
+    private volatile Thread closeThread;
     /** The segments whose producer was closed, once for each call. */
     private final List<Long> closes = Collections.synchronizedList(new ArrayList<>());
     private final Map<String, Long> segmentIds = new HashMap<>();
@@ -1905,7 +1907,7 @@ public class ScalableTopicProducerOrderingTest {
         });
     }
 
-    /** A broker that hasn't seen the latest layout can send an older one after a reconnect. */
+    /** The topic was deleted and created again, or an earlier layout arrives late. */
     @Test
     public void aSegmentThatIsBackInTheLayoutGetsMessagesAgain() {
         create(L0);
@@ -1922,6 +1924,91 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    @DataProvider
+    public static Object[][] booleans() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** @param refusedFirst the segment refuses the message before it is back, but the message is released after that */
+    @Test(dataProvider = "booleans")
+    public void aMessageRefusedByASegmentThatIsBackIsSentAgain(boolean refusedFirst) {
+        create(L0);
+        var a1 = send(KEY_A, "a1");
+        applyLayout(L1, L0);
+        var a2 = send(KEY_A, "a2");
+        if (refusedFirst) {
+            dispatchExecutor.paused = true;
+            complete(0, new TopicTerminatedException("sealed"));
+            applyLayout(L0, L1);
+            dispatchExecutor.paused = false;
+            dispatchExecutor.runAll();
+        } else {
+            applyLayout(L0, L1);
+            complete(0, new TopicTerminatedException("sealed"));
+        }
+        assertThat(values(0)).containsExactly("a1", "a1", "a2");
+        completeAll();
+        assertThat(a1).isCompleted();
+        assertThat(a2).isCompleted();
+        assertThat(producer.flushAsync()).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The queue is being worked off when its segment is dropped and comes back, and waits when it's dropped again. */
+    @Test
+    public void aQueueOfASegmentThatIsDroppedAgainDoesNotWaitForItsRegistration() {
+        create(L0);
+        var test = new TestTransaction();
+        pendingRegistration(test, 0);
+        whileBuilding = () -> {
+            send(KEY_A, "b", test);
+            applyLayout(L1, L0);
+            applyLayout(L0, L1);
+        };
+        send(KEY_A, "a");
+        awaitRegistrationRequest(test, 1);
+        applyLayout(L1, L0);
+        assertThat(values(0)).containsExactly("a");
+        complete(0, null);
+        awaitValues(1, "b");
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** Another producer holds one of the new segments. The segments' producers share a thread with the sends. */
+    @Test
+    public void anExclusiveProducerThatWaitsForASegmentDoesNotHoldUpTheOthers() throws Exception {
+        ExecutorService singleThread = Executors.newSingleThreadExecutor();
+        CompletableFuture<Void> attaching = new CompletableFuture<>();
+        try {
+            when(v4.getInternalExecutorService()).thenReturn(singleThread);
+            doAnswer(invocation -> {
+                ProducerConfigurationData conf = invocation.getArgument(0);
+                long segmentId = segmentIds.get(conf.getTopicName());
+                if (segmentId == 1) {
+                    attaching.complete(null);
+                    return new CompletableFuture<>();
+                }
+                return CompletableFuture.completedFuture(segmentProducer(segmentId));
+            }).when(v4).createSegmentProducerAsync(any(), any());
+            accessMode = ProducerAccessMode.WaitForExclusive;
+            create(L0);
+            producer.eagerAttachInitialAsync().get(10, TimeUnit.SECONDS);
+            send(KEY_A, "a");
+            send(KEY_B, "b");
+            Awaitility.await().untilAsserted(() -> assertThat(values(0)).containsExactly("a", "b"));
+            applyLayout(L1, L0);
+            attaching.get(10, TimeUnit.SECONDS);
+            complete(0, new TopicTerminatedException("sealed"));
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(closes).containsExactly(0L);
+                assertThat(values(2)).containsExactly("b");
+            });
+        } finally {
+            singleThread.shutdownNow();
+        }
+    }
+
     /** Closing doesn't depend on the task that closes the producer of a dropped segment. */
     @Test(dataProvider = "creationsOfADroppedSegment")
     public void closeDoesNotDependOnTheDispatchExecutor(boolean refuses) {
@@ -1932,13 +2019,21 @@ public class ScalableTopicProducerOrderingTest {
         dispatchExecutor.shutdown = refuses;
         segmentCloseResult = new CompletableFuture<>();
         complete(0, null);
-        assertThat(closes).hasSize(refuses ? 1 : 0);
+        if (refuses) {
+            // Not on this thread: the segment's producer is still going through its pending messages.
+            Awaitility.await().until(() -> !closes.isEmpty());
+            assertThat(closeThread).isNotSameAs(Thread.currentThread());
+        } else {
+            assertThat(closes).isEmpty();
+        }
 
         var closed = producer.closeAsync();
         assertThat(closes).containsExactly(0L);
         assertThat(closed).isNotDone();
         segmentCloseResult.complete(null);
         assertThat(closed).isCompleted();
+        // Nothing keeps the segment's producer, although the task hasn't run.
+        assertThat(producer.closingSegmentProducerCount()).isZero();
 
         // The task does nothing more, if it ever runs.
         dispatchExecutor.shutdown = false;
@@ -2132,6 +2227,7 @@ public class ScalableTopicProducerOrderingTest {
     /** A segment producer that records the messages it is given, for the test to complete. */
     @SuppressWarnings("unchecked")
     private Producer<String> segmentProducer(long segmentId) {
+        closedSegments.remove(segmentId);
         Producer<String> producer = mock(Producer.class);
         when(producer.getTopic()).thenAnswer(__ -> {
             Runnable action = afterTaken;
@@ -2196,6 +2292,7 @@ public class ScalableTopicProducerOrderingTest {
         when(producer.getLastSequenceId()).thenAnswer(__ -> lastSequenceIds.getOrDefault(segmentId, -1L));
         when(producer.closeAsync()).thenAnswer(__ -> {
             closedSegments.add(segmentId);
+            closeThread = Thread.currentThread();
             closes.add(segmentId);
             return segmentCloseResult;
         });

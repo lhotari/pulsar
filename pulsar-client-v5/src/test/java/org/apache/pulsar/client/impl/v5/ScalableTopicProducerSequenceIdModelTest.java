@@ -239,11 +239,11 @@ public class ScalableTopicProducerSequenceIdModelTest {
                 }
             }
             assertThat(cluster.stored()).as("stored").containsAll(succeeded);
-            assertThat(cluster.stored()).as("stored, of those that the application sent once")
-                    .filteredOn(id -> !sentAgain.contains(id)).doesNotHaveDuplicates();
             while (cluster.finishCreation(false) != null || cluster.answerNext(false)) {
                 executor.runAll();
             }
+            assertThat(cluster.stored()).as("stored, of those that the application sent once")
+                    .filteredOn(id -> !sentAgain.contains(id)).doesNotHaveDuplicates();
             assertThat(client.producer.waitingSendCount()).isZero();
             assertThat(client.producer.inFlightSendCount()).isZero();
             assertThat(client.memory.currentUsage()).isZero();
@@ -303,7 +303,6 @@ public class ScalableTopicProducerSequenceIdModelTest {
         /** The sequence IDs in the order in which the producer was given them. */
         final List<Long> received = new ArrayList<>();
         final Queue<Frame> frames = new ArrayDeque<>();
-        boolean producerClosed;
 
         Segment(long id, int start, int end) {
             this.id = id;
@@ -438,9 +437,10 @@ public class ScalableTopicProducerSequenceIdModelTest {
             return segmentId;
         }
 
-        private synchronized CompletableFuture<MessageId> receive(long segmentId, long sequenceId) {
+        private synchronized CompletableFuture<MessageId> receive(long segmentId, AtomicBoolean closed,
+                                                                  long sequenceId) {
             Segment segment = segments.get(segmentId);
-            if (segment.producerClosed) {
+            if (closed.get()) {
                 return CompletableFuture.failedFuture(new AlreadyClosedException("closed"));
             }
             Frame frame = new Frame(sequenceId, new CompletableFuture<>());
@@ -451,14 +451,15 @@ public class ScalableTopicProducerSequenceIdModelTest {
 
         @SuppressWarnings("unchecked")
         private Producer<String> producer(long segmentId) {
+            AtomicBoolean closed = new AtomicBoolean();
             return mock(Producer.class, withSettings().stubOnly().defaultAnswer(call ->
                     switch (call.getMethod().getName()) {
-                        case "newMessage" -> message(segmentId);
+                        case "newMessage" -> message(segmentId, closed);
                         case "closeAsync" -> {
                             List<Frame> unanswered;
                             synchronized (this) {
                                 Segment segment = segments.get(segmentId);
-                                segment.producerClosed = true;
+                                closed.set(true);
                                 unanswered = new ArrayList<>(segment.frames);
                                 segment.frames.clear();
                             }
@@ -470,7 +471,7 @@ public class ScalableTopicProducerSequenceIdModelTest {
                     }));
         }
 
-        private Object message(long segmentId) {
+        private Object message(long segmentId, AtomicBoolean closed) {
             long[] sequenceId = new long[1];
             return mock(TypedMessageBuilderImpl.class, withSettings().stubOnly().defaultAnswer(call ->
                     switch (call.getMethod().getName()) {
@@ -478,7 +479,7 @@ public class ScalableTopicProducerSequenceIdModelTest {
                             sequenceId[0] = call.getArgument(0);
                             yield call.getMock();
                         }
-                        case "sendAsync" -> receive(segmentId, sequenceId[0]);
+                        case "sendAsync" -> receive(segmentId, closed, sequenceId[0]);
                         default -> call.getMock();
                     }));
         }
