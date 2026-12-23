@@ -1330,7 +1330,7 @@ public class ScalableTopicProducerOrderingTest {
         send(KEY_A, "a");
         complete(0, null);
         var test = new TestTransaction();
-        var registration = pendingRegistration(test, 0);
+        pendingRegistration(test, 0);
         var b = send(KEY_A, "b", test);
         var c = send(KEY_A, "c");
         awaitRegistrationRequest(test, 1);
@@ -1339,8 +1339,7 @@ public class ScalableTopicProducerOrderingTest {
         assertClosedFailure(c);
 
         dispatchExecutor.paused = true;
-        registration.complete(null);
-        awaitRegistered(test, 0);
+        completeRegistration(test, 0);
         assertThat(dispatchExecutor.tasks).isEmpty();
         assertThat(values(0)).containsExactly("a");
         assertThat(memory.currentUsage()).isZero();
@@ -1411,7 +1410,7 @@ public class ScalableTopicProducerOrderingTest {
         create(L0, 1000);
         var first = new TestTransaction();
         var second = new TestTransaction();
-        var firstRegistration = pendingRegistration(first, 0);
+        pendingRegistration(first, 0);
         var secondRegistration = pendingRegistration(second, 0);
         var a = send(KEY_A, "a", first);
         send(KEY_A, "b", second);
@@ -1423,8 +1422,7 @@ public class ScalableTopicProducerOrderingTest {
         awaitRegistrationRequest(second, 1);
 
         dispatchExecutor.paused = true;
-        firstRegistration.complete(null);
-        awaitRegistered(first, 0);
+        completeRegistration(first, 0);
         assertThat(dispatchExecutor.tasks).isEmpty();
         dispatchExecutor.paused = false;
         assertThat(sent).isEmpty();
@@ -1535,10 +1533,9 @@ public class ScalableTopicProducerOrderingTest {
         return registration;
     }
 
-    /** Until the registration is done, and its callbacks have run. */
-    private void awaitRegistered(TestTransaction test, long segmentId) {
-        var registration = test.txn.registerTopic(segmentTopic(segmentId));
-        Awaitility.await().until(() -> registration.isDone() && registration.getNumberOfDependents() == 0);
+    /** Ends a registration on this thread, so that what the producer does then is done when this returns. */
+    private void completeRegistration(TestTransaction test, long segmentId) {
+        assertThat(test.txn.registerTopic(segmentTopic(segmentId)).complete(null)).isTrue();
     }
 
     private static void awaitRegistrationRequest(TestTransaction test, int count) {
