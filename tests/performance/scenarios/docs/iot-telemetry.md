@@ -249,6 +249,7 @@ workloads:
         precreateConcurrency: 32  # with precreate, producers created at the same time, in a random order
         # batchingMaxPublishDelayMillis: 10  # how long a batch waits for more messages; the client's default is 1 ms
         # memoryLimitMb: 64    # with clientCount, each client's memory limit; 64 is the client's default
+        # keyRouting: segmentRanges  # with topics.partitions, route the keys as a scalable topic does
         # chunkMaxMessageSizeBytes: 131072  # chunk larger messages into chunks of this size; needs no batching
       env:                     # the gateways' container, which runs every gateway; from the memory configuration
         PULSAR_MEM: -Xms512m -Xmx512m -XX:MaxDirectMemorySize=256m -XX:+UseTransparentHugePages -XX:+AlwaysPreTouch
@@ -460,7 +461,21 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-max-rate.yaml` | `iot-scalable-telemetry-max-rate-control.yaml` | Queue consumers and Shared subscriptions without a rate limit |
 | `iot-scalable-telemetry-stream-max-rate.yaml` | `iot-scalable-telemetry-stream-max-rate-control.yaml` | Stream consumers and Failover subscriptions with cumulative acknowledgment, without a rate limit |
 
-Each scenario extends its control and changes only the topics and the client. Run both with the same segments and
+Each scenario extends its control and changes only the topics and the client. The controls have what makes the two
+comparable, which the scenarios inherit:
+
+- `gateways.producer.keyRouting: segmentRanges` routes each key to the partition with the index of the segment that a
+  scalable topic with as many segments routes it to: by the high 16 bits of its Murmur3 hash, whose range the segments
+  divide equally. Partitions and segments then get the same devices. The client's default, the Java string hash modulo
+  the partitions, spreads `device-<ID>` keys unevenly over many partitions: with 64, the largest gets 1.7 times the mean
+  and the smallest 0.3 times, while the segments stay within 2 %. The scalable scenarios unset it. The report's Messages
+  per partition section, from `messages-per-partition.csv`, shows how the messages were spread in either.
+- The broker setting `scalableTopicEntryBucketBudget` of 1 gives each segment one entry bucket. With the default, 4 for a
+  topic, segments have several when there are fewer than 4, and the producers then batch the messages of each bucket
+  separately and several stream consumers share a segment, neither of which a partition has.
+- `topicStats` samples both in the same way, see [Stats and layout](#stats-and-layout).
+
+Run both with the same segments and
 partitions, consumer type and payload:
 
 ```bash
@@ -488,6 +503,19 @@ match the two:
 - With `stream`, one thread receives from each consumer, since more would lose the order. Its control has one listener
   thread per pod.
 
+### Running with splits
+
+`topics.scalable.autoScale: true` leaves the broker's splits and merges on. It evaluates the traffic every 60 seconds,
+longer than a short run, and splits a segment above 10,000 messages per second. `conf/broker.conf` doesn't have the
+settings, which an environment variable with the prefix `PULSAR_PREFIX_` adds:
+
+```bash
+./gradlew :tests:performance:launcher:run --args="--scenario $S/iot-scalable-telemetry-max-rate.yaml \
+  --set workloads.iotTelemetry.topics.scalable.initialSegments=2 \
+  --set workloads.iotTelemetry.topics.scalable.autoScale=true \
+  --set cluster.brokers.env.PULSAR_PREFIX_scalableTopicAutoScaleIntervalSeconds=5"
+```
+
 ### What the comparison can't match
 
 Settings left unset have the same defaults in both clients: batching, the 1,000-message receiver queue, the 100 ms
@@ -505,16 +533,45 @@ acknowledgment grouping and each client's 64 MB memory limit. These differences 
 - A pod has a V5 consumer per topic, but one v4 multi-topics consumer for all topics. With 3 topics, a pod has 3
   receiving threads and queues.
 - The V5 client has threads of its own besides the ones that the settings count.
+- The V5 producer counts 1,024 bytes besides the payload against the client's memory limit for each pending message, and
+  the v4 one only the payload. With 64 MB and small payloads, the V5 producers may wait for memory at a
+  `maxOutstanding` that the v4 ones don't. If so, the pending messages in the gateways' progress stay below
+  `maxOutstanding`; raise `gateways.producer.memoryLimitMb` in both.
+- The end-to-end latency starts at the message's publish time. The V5 producer sets it after it has chosen the segment
+  and waited for that segment's producer, so a wait there isn't in the end-to-end latency. It is in the gateways'
+  publish latency, which starts before the client is called: compare that too.
+
+These limits are the workload's, for both clients:
+
+- One thread, `main` in the gateways' container, generates and sends all messages. When it's the limit, the scenario
+  measures the client's send path, not the broker: the thread uses close to a whole CPU while the pending messages stay
+  below `maxOutstanding`. `docker exec <gateways' container> top -H` shows its CPU use during a run, and the
+  `cpu-threads.html` flame graph of a run with `--extends configs/profile-gateways` shows its share of the samples.
+- The checks of the received messages share state between an application's pods: the sequence per device, the counters and
+  the latency histogram. When they're the limit, the receiving threads, `<pod>-topic-<n>-receive-<n>` for the V5 client
+  and `pulsar-external-listener-*` for the v4 one, use close to a whole CPU each or wait for each other's locks, and the
+  backlog grows. With `--extends configs/profile-applications`, look for `TelemetryConsumer`'s `recordReceipt` and
+  `DeviceSequenceTracker.received` in the CPU and off-CPU flame graphs. If throughput grows with more
+  receiving or listener threads, the applications were the limit, not the broker.
+- A received message is checked for its length, its header and its key, not for the rest of its payload, nor for the
+  topic that it was sent to. Corruption in the filler bytes, or a delivery from another of the topics, isn't noticed.
 
 ### Stats and layout
 
-`topic-stats.csv` has a row for each segment and subscription, sealed segments included, which the launcher finds in
-the topics' layouts every second. The stats come from the brokers' metrics, since the admin API doesn't have a
-segment's message counters. A value that couldn't be read is empty, and the charts leave out a sum that lacks a
-segment's stats, rather than count it as 0.
+With `topicStats.source: metrics`, `topic-stats.csv` has a row for each partition or segment, sealed ones included, and
+subscription, from one request of each broker's Prometheus metrics per sample. The admin API, which other scenarios use,
+doesn't have a segment's message counters. A value that couldn't be read is empty, and the report and its charts leave out
+a sum that lacks one, rather than count it as 0. With `autoScale`, a sample in which a topic's layout changed, or couldn't
+be read, has nothing of the topic.
 
-`scalable-topics.json` has each topic's layout, its epoch and segments, before and after the workloads, which the
-report's Scalable topics section shows. A run without `autoScale` whose layout changed fails.
+Generating the metrics costs the broker CPU, which grows with the topics, subscriptions and consumers. A scenario and its
+control sample equally often, every 5 seconds, and `topic-stats-sampling.json` and the report show how long the requests
+took. To measure the cost, compare with runs with `--set topicStats.source=none`, which have neither the backlog nor the
+charts over time; the metrics collection's own scrapes, every 5 seconds too, are turned off with `--no-metrics`.
+
+`scalable-topics.json` has each topic's layout before and after the workloads, its epoch and segments with their entry
+buckets, and the segments that each consumer had when the gateways started, which the report's Scalable topics section
+shows. A run without `autoScale` whose layout changed fails, as does one whose topics exist already.
 
 ## Profiling with jonoffcpu
 
