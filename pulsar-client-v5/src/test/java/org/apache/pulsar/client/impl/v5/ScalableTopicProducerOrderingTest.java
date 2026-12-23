@@ -54,6 +54,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
@@ -1766,7 +1772,9 @@ public class ScalableTopicProducerOrderingTest {
         var a1 = send(KEY_A, "a1");
         var a2 = send(KEY_A, "a2");
         applyLayout(L1, L0);
-        complete(0, new AlreadyClosedException("closed"));
+        List<String> warnings = warningsDuring(() -> complete(0, new AlreadyClosedException("closed")));
+        assertThat(warnings).as("one for all messages of the segment").singleElement().asString()
+                .contains("unknown whether the segment stored the messages in flight");
         assertThat(values(1)).containsExactly("a1", "a2");
         completeAll();
         assertThat(a1).isCompleted();
@@ -2067,6 +2075,28 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(closes).containsExactly(0L);
     }
 
+    /** The answers of a batch fail its messages one after the other, on the thread that completes them. */
+    @Test
+    public void aRefusedCloseTaskDoesNotDisturbTheFailureOfABatch() {
+        create(L0);
+        var failed = List.of(send(KEY_A, "a1"), send(KEY_B, "b"), send(KEY_A, "a2"));
+        assertThat(memory.currentUsage()).isPositive();
+        applyLayout(L1, L0);
+        dispatchExecutor.shutdown = true;
+        List<Long> closesSeen = new ArrayList<>();
+        failed.get(0).whenComplete((__, ___) -> closesSeen.addAll(closes));
+
+        complete(0, new InvalidMessageException("refused"));
+        assertThat(failed).allMatch(CompletableFuture::isCompletedExceptionally);
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(closesSeen).as("closed before the last failure").isEmpty();
+        Awaitility.await().until(() -> producer.closingSegmentProducerCount() == 0);
+        assertThat(closes).containsExactly(0L);
+        assertThat(closeThread).isNotSameAs(Thread.currentThread());
+        assertThat(memory.currentUsage()).isZero();
+        dispatchExecutor.shutdown = false;
+    }
+
     @Test
     public void closeFailsTheMessagesThatADroppedSegmentHasNotAnswered() {
         create(L0);
@@ -2208,6 +2238,33 @@ public class ScalableTopicProducerOrderingTest {
     }
 
     /** Deliver the result of the sends pending on a segment: acknowledge them, or fail them. */
+    /** The warnings that the producer logs while the action runs. */
+    private static List<String> warningsDuring(Runnable action) {
+        String loggerName = ScalableTopicProducer.class.getName();
+        LoggerContext context = (LoggerContext) LogManager.getContext(false);
+        LoggerConfig loggerConfig = context.getConfiguration().getLoggerConfig(loggerName);
+        List<String> warnings = Collections.synchronizedList(new ArrayList<>());
+        AbstractAppender appender = new AbstractAppender("warnings", null, null, false, null) {
+            @Override
+            public void append(LogEvent event) {
+                if (loggerName.equals(event.getLoggerName())) {
+                    warnings.add(event.getMessage().getFormattedMessage());
+                }
+            }
+        };
+        appender.start();
+        loggerConfig.addAppender(appender, Level.WARN, null);
+        context.updateLoggers();
+        try {
+            action.run();
+        } finally {
+            loggerConfig.removeAppender(appender.getName());
+            context.updateLoggers();
+            appender.stop();
+        }
+        return warnings;
+    }
+
     private void complete(long segmentId, Throwable failure) {
         complete(s -> s.segmentId() == segmentId, failure);
     }
