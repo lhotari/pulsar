@@ -89,7 +89,8 @@ final class ScalableStreamConsumer<T>
      * it drains and closes, so that the acks that complete the drain reach the consumer being drained; only then is
      * the segment attached again. Reconciles are the only ones to attach and release segments, one at a time.
      */
-    private final ConcurrentHashMap<Long, SegmentAttachment<T>> attachments = new ConcurrentHashMap<>();
+    @VisibleForTesting
+    final ConcurrentHashMap<Long, SegmentAttachment<T>> attachments = new ConcurrentHashMap<>();
 
     // The receive loops of the segments subscribed before the initial subscribe completed, which start once it
     // has; both fields are guarded by deferredReceiveLoops

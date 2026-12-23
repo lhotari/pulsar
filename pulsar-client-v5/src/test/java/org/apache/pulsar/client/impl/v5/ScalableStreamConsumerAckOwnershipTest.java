@@ -55,6 +55,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
 import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
 import org.apache.pulsar.client.api.PulsarClientException.TransactionConflictException;
+import org.apache.pulsar.client.api.transaction.Transaction.State;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.Transaction;
@@ -761,6 +762,130 @@ public class ScalableStreamConsumerAckOwnershipTest {
         return new Object[][]{{false}, {true}};
     }
 
+    /** Acks of two transactions overlap and both fail: the message can still be acked with the id of its first copy. */
+    @Test(timeOut = 60_000)
+    public void failedAcksOfOverlappingTransactionsCanBeRetriedWithTheEarlierId() throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.deliver(0);
+        var first = consumer.receive(SHORT);
+        var second = consumer.receive(SHORT);
+        CompletableFuture<Void> firstAck = new CompletableFuture<>();
+        segment.ackResult = firstAck;
+        consumer.acknowledgeCumulative(first.id(), transaction(1));
+        CompletableFuture<Void> secondAck = new CompletableFuture<>();
+        segment.ackResult = secondAck;
+        Transaction txn = transaction(2);
+        consumer.acknowledgeCumulative(second.id(), txn);
+        firstAck.completeExceptionally(new IllegalStateException("ack failed"));
+        consumer.acknowledgeCumulative(first.id(), txn);
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 0)));
+        secondAck.completeExceptionally(new IllegalStateException("ack failed"));
+
+        segment.ackResult = CompletableFuture.completedFuture(null);
+        consumer.acknowledgeCumulative(first.id(), transaction(3));
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 0), position(0, 0)));
+    }
+
+    /** Nothing of a message is kept once its deliveries are acked, in whichever order they came and were acked. */
+    @Test(timeOut = 60_000)
+    public void ackedMessageIsNotTrackedAnyMore() throws Exception {
+        ScalableStreamConsumer<byte[]> impl = create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.deliver(0);
+        MutableTransaction aborted = new MutableTransaction(1);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id(), aborted.handle);
+        consumer.receive(SHORT);
+        aborted.state = State.ABORTED;
+        segment.deliver(0);
+        MutableTransaction committed = new MutableTransaction(2);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id(), committed.handle);
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 0)));
+        committed.state = State.COMMITTED;
+        segment.deliver(1);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id());
+        assertEquals(impl.attachments.get(0L).trackedCount(), 0);
+    }
+
+    /** The end of a transaction can fail and leave it in between: that must not keep what it has acked. */
+    @Test(timeOut = 60_000, dataProvider = "endingStates")
+    public void transactionThatDoesNotEndIsNotKept(State ending) throws Exception {
+        ScalableStreamConsumer<byte[]> impl = create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        MutableTransaction txn = new MutableTransaction(1);
+        var received = consumer.receive(SHORT);
+        consumer.acknowledgeCumulative(received.id(), txn.handle);
+        txn.state = ending;
+        consumer.acknowledgeCumulative(received.id(), new MutableTransaction(2).handle);
+        assertEquals(segment.acked, List.of(position(0, 0)));
+        assertEquals(impl.attachments.get(0L).trackedCount(), 0);
+    }
+
+    @DataProvider
+    public Object[][] endingStates() {
+        return new Object[][]{{State.COMMITTING}, {State.ABORTING}, {State.COMMITTED}};
+    }
+
+    /** A plain ack in flight can still fail, so another delivery of the message is acked too, but once per call. */
+    @Test(timeOut = 60_000)
+    public void plainAckIsIssuedWhileAnotherOneIsInFlight() throws Exception {
+        ScalableStreamConsumer<byte[]> impl = create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        for (int i = 0; i < 3; i++) {
+            segment.deliver(0);
+        }
+        CompletableFuture<Void> firstAck = new CompletableFuture<>();
+        segment.ackResult = firstAck;
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id());
+        consumer.receive(SHORT);
+        segment.ackResult = CompletableFuture.completedFuture(null);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id());
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 0)));
+        firstAck.complete(null);
+        assertEquals(impl.attachments.get(0L).trackedCount(), 0);
+    }
+
+    /** A plain ack covers all deliveries of the message before it, also one after the abort of a transaction. */
+    @Test(timeOut = 60_000)
+    public void plainAckCoversADeliveryAfterAnAbort() throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        segment.deliver(0);
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id(), transaction(1));
+        var second = consumer.receive(SHORT);
+        segment.deliver(0);
+        var redelivered = consumer.receive(SHORT);
+        consumer.acknowledgeCumulative(second.id());
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 0)));
+        consumer.acknowledgeCumulative(redelivered.id(), transaction(2));
+        assertEquals(segment.acked, List.of(position(0, 0), position(0, 0)));
+    }
+
+    /**
+     * A transaction with a conflict is given the redelivered message too, before the application notices that it can't
+     * commit. The next transaction must not commit without an ack of the message.
+     */
+    @Test(timeOut = 60_000)
+    public void messageAckedInATransactionThatHasAConflictCanBeAckedAgain() throws Exception {
+        create(List.of(sharedSegment(TOPIC, 0)));
+        SegmentConsumer segment = segmentConsumer(0);
+        segment.deliver(0);
+        Transaction conflicting = transaction(1);
+        segment.ackResult = CompletableFuture.failedFuture(new TransactionConflictException("in pending ack status"));
+        consumer.acknowledgeCumulative(consumer.receive(SHORT).id(), conflicting);
+        segment.deliver(0);
+        var redelivered = consumer.receive(SHORT);
+        segment.ackResult = CompletableFuture.failedFuture(new IllegalStateException("ack failed"));
+        consumer.acknowledgeCumulative(redelivered.id(), conflicting);
+        segment.ackResult = CompletableFuture.completedFuture(null);
+        consumer.acknowledgeCumulative(redelivered.id(), transaction(2));
+        assertEquals(segment.acked.size(), 3, "the redelivered message must be acked in the second transaction");
+    }
+
     /** The messages whose ack wasn't issued can be acked at once, while the acks issued before them are in flight. */
     @Test(timeOut = 60_000)
     public void acksThatWereNotIssuedCanBeRetriedAtOnce() throws Exception {
@@ -968,9 +1093,20 @@ public class ScalableStreamConsumerAckOwnershipTest {
     }
 
     private static Transaction transaction(long id) {
-        var v4Txn = mock(org.apache.pulsar.client.api.transaction.Transaction.class);
-        when(v4Txn.getTxnID()).thenReturn(new TxnID(0, id));
-        return new TransactionV5(v4Txn);
+        return new MutableTransaction(id).handle;
+    }
+
+    /** A transaction whose state is set by the test. */
+    private static final class MutableTransaction {
+        private volatile State state = State.OPEN;
+        private final Transaction handle;
+
+        MutableTransaction(long id) {
+            var v4Txn = mock(org.apache.pulsar.client.api.transaction.Transaction.class);
+            when(v4Txn.getTxnID()).thenReturn(new TxnID(0, id));
+            when(v4Txn.getState()).thenAnswer(__ -> state);
+            handle = new TransactionV5(v4Txn);
+        }
     }
 
     private ScalableStreamConsumer<byte[]> create(List<ActiveSegment> assignment) {

@@ -18,12 +18,11 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import com.google.common.annotations.VisibleForTesting;
+import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -110,30 +109,36 @@ final class SegmentAttachment<T> {
     private final TreeMap<Long, TrackedMessage> unattempted = new TreeMap<>();
     /** The deliveries whose ack has failed, which a later ack covers again. */
     private final TreeMap<Long, TrackedMessage> failed = new TreeMap<>();
-    /** Connects a new delivery with the earlier ones of the same message that still need an ack. */
+    /** The messages of these deliveries and of the acks in flight. */
     private final Map<MessageId, TrackedMessage> trackedMessages = new HashMap<>();
-    /**
-     * The messages of a shared segment that each open transaction has acked. The broker rejects a second ack of a
-     * message in a transaction, which aborts it. Entries are removed by the next ack in a transaction after the end.
-     */
-    private final Map<TxnID, TransactionAcks> acksInTransactions = new HashMap<>();
 
-    private record TransactionAcks(Transaction txn, Set<MessageId> messageIds) {
-    }
-
-    /** A message of a shared segment, shared by its deliveries until an ack of it has succeeded. */
+    /** A message of a shared segment, for as long as a delivery that needs an ack or an ack in flight refers to it. */
     private static final class TrackedMessage {
         private final MessageId messageId;
-        /** Whether an ack outside a transaction has succeeded, so that the other deliveries need none. */
+        /** The number of deliveries that need an ack and of acks in flight. */
+        private int references;
+        /** Whether a plain ack has succeeded. The deliveries before that need none, and a later one starts anew. */
         private boolean acked;
+        /**
+         * The acks in transactions that are in flight or have succeeded. The broker rejects a second ack of a message
+         * in a transaction, which aborts it.
+         */
+        private final Map<TxnID, Ack> acks = new HashMap<>(2);
 
         TrackedMessage(MessageId messageId) {
             this.messageId = messageId;
         }
     }
 
-    /** An ack of a message, and the first of the deliveries that it covers, from which on it can be retried. */
-    private record Ack(long sequence, TrackedMessage message) {
+    private static final class Ack {
+        private final TrackedMessage message;
+        /** The first of the deliveries that it covers, from which on the message can be acked again if it fails. */
+        private long sequence;
+
+        Ack(TrackedMessage message, long sequence) {
+            this.message = message;
+            this.sequence = sequence;
+        }
     }
 
     /**
@@ -226,7 +231,9 @@ final class SegmentAttachment<T> {
         lastDelivered = messageId;
         long sequence = ++deliveredCount;
         if (token.shared) {
-            unattempted.put(sequence, trackedMessages.computeIfAbsent(messageId, TrackedMessage::new));
+            TrackedMessage message = trackedMessages.computeIfAbsent(messageId, TrackedMessage::new);
+            message.references++;
+            unattempted.put(sequence, message);
         } else if (ackedWithoutSequence != null && ackedWithoutSequence.compareTo(messageId) >= 0) {
             ackedSequence = sequence;
         }
@@ -301,7 +308,7 @@ final class SegmentAttachment<T> {
             return;
         }
         if (txn == null) {
-            List<MessageId> messageIds = acks.stream().map(ack -> ack.message().messageId).toList();
+            List<MessageId> messageIds = acks.stream().map(ack -> ack.message.messageId).toList();
             consumer.thenCompose(c -> c.acknowledgeAsync(messageIds))
                     .whenComplete((__, ex) -> settle(acks, null, ex));
             return;
@@ -312,7 +319,7 @@ final class SegmentAttachment<T> {
             List<Ack> ack = acks.subList(i, i + 1);
             CompletableFuture<Void> result;
             try {
-                result = segmentConsumer.acknowledgeAsync(ack.get(0).message().messageId, txn);
+                result = segmentConsumer.acknowledgeAsync(ack.get(0).message.messageId, txn);
             } catch (RuntimeException e) {
                 // The transaction doesn't know about the rest: the caller has to know, and can try again at once.
                 settle(acks.subList(i, acks.size()), txn, e);
@@ -331,54 +338,68 @@ final class SegmentAttachment<T> {
         if (failed.isEmpty() && unattempted.isEmpty()) {
             return List.of();
         }
-        Set<MessageId> ackedInTransaction = Set.of();
-        if (txn != null) {
-            acksInTransactions.values().removeIf(acks -> isTerminal(acks.txn().getState()));
-            ackedInTransaction = acksInTransactions
-                    .computeIfAbsent(txn.getTxnID(), __ -> new TransactionAcks(txn, new HashSet<>())).messageIds();
-        }
-        Map<MessageId, Ack> acks = new LinkedHashMap<>();
+        TxnID txnId = txn != null ? txn.getTxnID() : null;
+        List<Ack> acks = new ArrayList<>();
         for (var deliveries : List.of(failed, unattempted)) {
             // A restored id doesn't know the order of delivery: all that is left is to compare the positions.
             boolean bySequence = position.attachment() != null;
             var candidates = bySequence ? deliveries.headMap(position.sequence(), true) : deliveries;
             for (var it = candidates.entrySet().iterator(); it.hasNext();) {
                 var delivery = it.next();
+                long sequence = delivery.getKey();
                 TrackedMessage message = delivery.getValue();
                 if (!bySequence && message.messageId.compareTo(position.messageId()) > 0) {
                     continue;
                 }
-                var ack = new Ack(delivery.getKey(), message);
                 it.remove();
-                if (message.acked || ackedInTransaction.contains(message.messageId)) {
-                    trackedMessages.remove(message.messageId, message);
+                Ack ack = message.acks.get(txnId);
+                if (message.acked) {
+                    release(message);
+                } else if (ack != null) {
+                    ack.sequence = Math.min(ack.sequence, sequence);
+                    release(message);
                 } else {
-                    acks.merge(message.messageId, ack, (a, b) -> a.sequence() <= b.sequence() ? a : b);
+                    // The delivery's reference is the ack's from now on.
+                    ack = new Ack(message, sequence);
+                    message.acks.put(txnId, ack);
+                    acks.add(ack);
                 }
             }
         }
-        if (txn != null) {
-            ackedInTransaction.addAll(acks.keySet());
+        if (txn == null) {
+            // Only one per message here, but the next plain ack is issued even if these are still in flight.
+            acks.forEach(ack -> ack.message.acks.remove(null));
         }
-        return List.copyOf(acks.values());
+        return acks;
     }
 
     private synchronized void settle(List<Ack> acks, Transaction txn, Throwable ex) {
         acksInFlight -= acks.size();
         for (Ack ack : acks) {
-            TrackedMessage message = ack.message();
-            // Not tried again after a conflict: the message is acked, or in another transaction whose abort redelivers
-            // it. Otherwise each later transaction would ack it too, and be aborted, once it is acked for good.
-            if (ex == null || FutureUtil.unwrapCompletionException(ex) instanceof TransactionConflictException) {
-                message.acked |= ex == null && txn == null;
-                trackedMessages.remove(message.messageId, message);
-            } else {
-                failed.put(ack.sequence(), message);
-                TransactionAcks inTransaction = txn != null ? acksInTransactions.get(txn.getTxnID()) : null;
-                if (inTransaction != null) {
-                    inTransaction.messageIds().remove(message.messageId);
+            TrackedMessage message = ack.message;
+            if (ex != null) {
+                if (txn != null) {
+                    message.acks.remove(txn.getTxnID());
                 }
+                // Not tried again after a conflict: the message is acked, or in another transaction whose abort
+                // redelivers it. Otherwise each later transaction would ack it too, and be aborted, once it is acked
+                // for good.
+                if (!(FutureUtil.unwrapCompletionException(ex) instanceof TransactionConflictException)) {
+                    message.references++;
+                    failed.put(ack.sequence, message);
+                }
+            } else if (txn == null) {
+                message.acked = true;
+                trackedMessages.remove(message.messageId, message);
             }
+            release(message);
+        }
+    }
+
+    /** A delivery or an ack doesn't refer to the message any more. Called with the monitor held. */
+    private void release(TrackedMessage message) {
+        if (--message.references == 0) {
+            trackedMessages.remove(message.messageId, message);
         }
     }
 
@@ -525,6 +546,12 @@ final class SegmentAttachment<T> {
         return acksClosed;
     }
 
+    /** The number of messages of a shared segment that are kept. */
+    @VisibleForTesting
+    synchronized int trackedCount() {
+        return trackedMessages.size();
+    }
+
     /** End this attachment. Called with the consumer's delivery lock held. */
     synchronized void retire() {
         state = State.RETIRED;
@@ -533,7 +560,6 @@ final class SegmentAttachment<T> {
         unattempted.clear();
         failed.clear();
         trackedMessages.clear();
-        acksInTransactions.clear();
     }
 
     /**
