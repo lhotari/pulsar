@@ -291,7 +291,8 @@ public class ScalableTopicLegacySegmentTest extends V5ClientBaseTest {
     private ScalableTopicController controller(String topic) throws Exception {
         ScalableTopicController controller = getPulsar().getBrokerService().getScalableTopicService()
                 .getOrCreateController(TopicName.get(topic)).get();
-        Awaitility.await().until(controller::legacyTopicsSealed);
+        Awaitility.await().until(() -> !controller.legacyTopicStates()
+                .contains(ScalableTopicController.LegacyTopic.WRITABLE));
         return controller;
     }
 

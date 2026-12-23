@@ -30,11 +30,14 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
+import org.apache.pulsar.broker.service.scalable.ScalableTopicController.LegacyTopic;
 import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
@@ -72,6 +75,8 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
     private volatile CountDownLatch stuckRelease;
     /** Whether the request for all partitions, which the migration sends, is failed. */
     private volatile boolean migrationTerminationFails;
+    /** Whether the stats requests of regular topics are answered with 404. */
+    private volatile boolean statsNotFound;
 
     @BeforeMethod(alwaysRun = true)
     @Override
@@ -85,6 +90,7 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
         stuckPath = null;
         stuckRelease = new CountDownLatch(1);
         migrationTerminationFails = false;
+        statsNotFound = false;
         admin.namespaces().setRetention("my-property/my-ns", new RetentionPolicies(0, 0));
     }
 
@@ -141,7 +147,7 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
 
         assertThat(publish(v4Producer, "late")).isTrue();
         terminationsToFail.set(0);
-        awaitTerminated(topic);
+        awaitRecorded(topic, LegacyTopic.TERMINATED);
         TopicName scalable = TopicName.get(topic).toScalableTopic();
         controller(scalable).runGcTickAsync().get(30, TimeUnit.SECONDS);
         assertThat(admin.topics().getList("my-property/my-ns")).contains(topic);
@@ -166,7 +172,7 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
         TopicName scalable = TopicName.get(topic).toScalableTopic();
         controller(scalable).runGcTickAsync().get(30, TimeUnit.SECONDS);
         terminationsToFail.set(0);
-        awaitTerminated(topic);
+        awaitRecorded(topic, LegacyTopic.TERMINATED);
         controller(scalable).runGcTickAsync().get(30, TimeUnit.SECONDS);
         assertThat(admin.topics().getList("my-property/my-ns")).contains(topic);
 
@@ -178,6 +184,49 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
         var message = consumer.receive(10, TimeUnit.SECONDS);
         assertThat(message).isNotNull();
         assertThat(message.getValue()).isEqualTo("late");
+    }
+
+    /** Both 404s can come from one stale lookup of the topic: its managed ledger tells that it exists. */
+    @Test
+    public void testStreamConsumerWaitsForTopicThatLooksGone() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        PulsarClient v5 = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
+        @Cleanup
+        org.apache.pulsar.client.api.Producer<String> v4Producer = v4Producer(topic);
+        v4Producer.send("before");
+        admin.topics().createSubscription(topic, "stream-sub", org.apache.pulsar.client.api.MessageId.earliest);
+        failureStatus = 404;
+        statsNotFound = true;
+        migrate(topic, Integer.MAX_VALUE);
+        awaitRecorded(topic, LegacyTopic.MISSING);
+
+        @Cleanup
+        StreamConsumer<String> consumer = streamConsumer(v5, topic);
+        // Not acknowledged: the subscription hasn't read the old topic.
+        receive(consumer, "before");
+        @Cleanup
+        org.apache.pulsar.client.api.v5.Producer<String> v5Producer =
+                v5.newProducer(Schema.string()).topic(topic).create();
+        v5Producer.newMessage().value("child").send();
+        assertThat(consumer.receive(Duration.ofSeconds(8))).as("a child of an undrained segment").isNull();
+    }
+
+    @Test
+    public void testGcKeepsTopicWithoutCursorsThatLooksGone() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        org.apache.pulsar.client.api.Producer<String> v4Producer = v4Producer(topic);
+        v4Producer.send("before");
+        failureStatus = 404;
+        statsNotFound = true;
+        migrate(topic, Integer.MAX_VALUE);
+        awaitRecorded(topic, LegacyTopic.MISSING);
+
+        TopicName scalable = TopicName.get(topic).toScalableTopic();
+        controller(scalable).runGcTickAsync().get(30, TimeUnit.SECONDS);
+        assertThat(admin.topics().getList("my-property/my-ns")).contains(topic);
+        assertThat(admin.scalableTopics().getMetadata(scalable.toString()).getSegments()).containsKey(0L);
     }
 
     /** With a termination that keeps failing, no segment is drained and nothing is deleted. */
@@ -229,9 +278,8 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
         assertThat(oldTopic(topic).getManagedLedger().isTerminated()).isFalse();
 
         terminationsToFail.set(0);
-        controller(scalable);
-        Awaitility.await().untilAsserted(
-                () -> assertThat(oldTopic(topic).getManagedLedger().isTerminated()).isTrue());
+        awaitRecorded(topic, LegacyTopic.TERMINATED);
+        assertThat(oldTopic(topic).getManagedLedger().isTerminated()).isTrue();
         // The success is remembered: the GC sends no further request before it deletes the topic.
         int requests = terminationRequests.get();
         controller(scalable).runGcTickAsync().get(30, TimeUnit.SECONDS);
@@ -285,6 +333,7 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
         Awaitility.await().untilAsserted(() -> assertThat(admin.topics().getStats(topic)
                 .getSubscriptions().get("stream-sub").getMsgBacklog()).isZero());
         // The retry comes at the longest delay, and neither the GC nor the drain checks send a request.
+        awaitRecorded(topic, LegacyTopic.MISSING);
         int requests = terminationRequests.get();
         for (int i = 0; i < 3; i++) {
             controller(scalable).runGcTickAsync().get(30, TimeUnit.SECONDS);
@@ -306,10 +355,16 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
         org.apache.pulsar.client.api.Producer<String> v4Producer = v4Producer(topic);
         migrate(topic, Integer.MAX_VALUE);
         TopicName scalable = TopicName.get(topic).toScalableTopic();
-        controller(scalable);
+        ScalableTopicController controller = controller(scalable);
+        // A retry that isn't about to run: no attempt is in flight then.
+        AtomicReference<ScheduledFuture<?>> retry = new AtomicReference<>();
+        Awaitility.await().pollInterval(Duration.ofMillis(50)).until(() -> {
+            var retries = controller.legacyTerminationRetries();
+            retry.set(retries.isEmpty() ? null : retries.get(0));
+            return retry.get() != null && retry.get().getDelay(TimeUnit.MILLISECONDS) > 500;
+        });
         pulsar.getBrokerService().getScalableTopicService().releaseController(scalable).get(10, TimeUnit.SECONDS);
-        // A request that was sent before the release is counted by now.
-        Thread.sleep(500);
+        assertThat(retry.get().isCancelled()).isTrue();
         int requests = terminationRequests.get();
         Awaitility.await().during(Duration.ofSeconds(5)).atMost(Duration.ofSeconds(10))
                 .until(() -> terminationRequests.get() == requests);
@@ -363,7 +418,8 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
     private void migrate(String topic, int failures) {
         terminationsToFail.set(failures);
         assertThatThrownBy(() -> admin.scalableTopics().migrateToScalable(topic, true))
-                .isInstanceOf(PulsarAdminException.class);
+                .isInstanceOf(PulsarAdminException.class)
+                .hasMessageContaining("injected termination failure");
         // The migration was committed all the same.
         assertThatCode(() -> admin.scalableTopics().getMetadata(TopicName.get(topic).toScalableTopic().toString()))
                 .doesNotThrowAnyException();
@@ -397,6 +453,11 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
                 () -> assertThat(oldTopic(topic).getManagedLedger().isTerminated()).isTrue());
     }
 
+    private void awaitRecorded(String topic, LegacyTopic state) {
+        Awaitility.await().untilAsserted(() -> assertThat(
+                controller(TopicName.get(topic).toScalableTopic()).legacyTopicStates()).containsOnly(state));
+    }
+
     private ScalableTopicController controller(TopicName scalable) throws Exception {
         ScalableTopicController controller = pulsar.getBrokerService().getScalableTopicService()
                 .getOrCreateController(scalable).get(10, TimeUnit.SECONDS);
@@ -412,6 +473,10 @@ public class ScalableTopicMigrationTerminationTest extends ProducerConsumerBase 
             String path = ((HttpServletRequest) request).getRequestURI();
             if (migrationTerminationFails && path.endsWith("/terminate/partitions")) {
                 ((HttpServletResponse) response).sendError(500, "injected termination failure");
+                return;
+            }
+            if (statsNotFound && path.contains("/persistent/") && path.endsWith("/stats")) {
+                ((HttpServletResponse) response).sendError(404, "injected stats failure");
                 return;
             }
             String stuck = stuckPath;

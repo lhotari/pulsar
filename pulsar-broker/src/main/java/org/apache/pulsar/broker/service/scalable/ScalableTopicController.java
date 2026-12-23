@@ -47,7 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 import lombok.Getter;
@@ -172,7 +172,7 @@ public class ScalableTopicController {
      * these topics only after it has created the scalable topic, so a failed or interrupted one leaves them
      * writable.
      */
-    private enum LegacyTopic { WRITABLE, TERMINATED, MISSING }
+    enum LegacyTopic { WRITABLE, TERMINATED, MISSING }
 
     // Both hold the state of the current leadership term. Guarded by "this" for writes.
     private final Map<String, LegacyTopic> legacyTopics = new ConcurrentHashMap<>();
@@ -610,25 +610,37 @@ public class ScalableTopicController {
         } catch (Exception e) {
             request = CompletableFuture.failedFuture(e);
         }
-        // The dependent future expires: a late answer of this attempt has no effect.
-        request.thenApply(__ -> true)
+        // The copy expires: a late answer of this attempt has no effect.
+        request.copy()
                 .orTimeout(LEGACY_TERMINATION_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
                 .whenComplete((__, ex) -> onLegacyTermination(term, segment, backoff,
                         ex == null ? null : FutureUtil.unwrapCompletionException(ex)));
     }
 
-    private synchronized void onLegacyTermination(long term, SegmentInfo segment, Backoff backoff, Throwable failure) {
-        if (!isCurrentTerm(term)) {
-            return;
-        }
-        String legacyTopic = segment.legacyTopicName();
-        if (failure == null) {
-            legacyTerminationRetries.remove(legacyTopic);
-            if (legacyTopics.put(legacyTopic, LegacyTopic.TERMINATED) != null) {
-                log.info().attr("legacyTopic", legacyTopic).log("Terminated the migrated topic");
+    private void onLegacyTermination(long term, SegmentInfo segment, Backoff backoff, Throwable failure) {
+        List<SubscriptionCoordinator> recovered = List.of();
+        synchronized (this) {
+            if (!isCurrentTerm(term)) {
+                return;
             }
-            return;
+            if (failure != null) {
+                retryLegacyTermination(term, segment, backoff, failure);
+            } else {
+                String legacyTopic = segment.legacyTopicName();
+                legacyTerminationRetries.remove(legacyTopic);
+                if (legacyTopics.put(legacyTopic, LegacyTopic.TERMINATED) != null) {
+                    log.info().attr("legacyTopic", legacyTopic).log("Terminated the migrated topic");
+                    recovered = List.copyOf(subscriptions.values());
+                }
+            }
         }
+        // Their drain checks failed while the topic wasn't terminated, and may have backed off for long.
+        recovered.forEach(SubscriptionCoordinator::resetAndRearmDrainPoll);
+    }
+
+    private synchronized void retryLegacyTermination(long term, SegmentInfo segment, Backoff backoff,
+                                                     Throwable failure) {
+        String legacyTopic = segment.legacyTopicName();
         // A 404 can come from a stale cache of the topic's owner: keep asking, at the longest delay.
         boolean missing = failure instanceof PulsarAdminException.NotFoundException;
         LegacyTopic previous = legacyTopics.put(legacyTopic, missing ? LegacyTopic.MISSING : LegacyTopic.WRITABLE);
@@ -641,16 +653,19 @@ public class ScalableTopicController {
                 () -> terminateLegacyTopic(term, segment, backoff), delayMs, TimeUnit.MILLISECONDS));
     }
 
-    /**
-     * Whether this leadership term knows of every legacy topic in the layout that it is terminated or missing:
-     * until then the drain checks and the GC keep its segment.
-     */
+    /** What this leadership term knows about each legacy topic in the layout. */
     @VisibleForTesting
-    boolean legacyTopicsSealed() {
+    List<LegacyTopic> legacyTopicStates() {
         return currentLayout.getAllSegments().values().stream()
                 .filter(SegmentInfo::isLegacy)
-                .allMatch(segment -> legacyTopics.getOrDefault(segment.legacyTopicName(), LegacyTopic.WRITABLE)
-                        != LegacyTopic.WRITABLE);
+                .map(segment -> legacyTopics.getOrDefault(segment.legacyTopicName(), LegacyTopic.WRITABLE))
+                .toList();
+    }
+
+    /** The scheduled retries of this leadership term; the one of an attempt that is in flight is done. */
+    @VisibleForTesting
+    synchronized List<ScheduledFuture<?>> legacyTerminationRetries() {
+        return List.copyOf(legacyTerminationRetries.values());
     }
 
     private synchronized void cancelLegacyTerminations() {
@@ -662,19 +677,24 @@ public class ScalableTopicController {
     /**
      * Whether the topic of a legacy segment can't take a message anymore and {@code drained} holds for the
      * backlogs of its subscriptions, or the topic is gone. False, without a request, while neither a termination
-     * nor a 404 has been seen: a backlog of zero means nothing on a writable topic. A topic that the termination
-     * didn't find is gone only if its stats aren't found either.
+     * nor a 404 has been seen: a backlog of zero means nothing on a writable topic. A 404 from the stats doesn't
+     * make the topic gone, since it comes from the same lookup as the one of the termination, which may be stale:
+     * the topic is gone once the metadata store has no managed ledger for it.
      */
     private CompletableFuture<Boolean> isSealedLegacyDrained(SegmentInfo segment,
-                                                             Predicate<Map<String, Long>> drained) {
+            Function<Map<String, Long>, CompletableFuture<Boolean>> drained) {
         LegacyTopic state = legacyTopics.getOrDefault(segment.legacyTopicName(), LegacyTopic.WRITABLE);
         if (state == LegacyTopic.WRITABLE) {
             return CompletableFuture.completedFuture(false);
         }
-        return legacySubscriptionBacklogs(segment).thenApply(backlogs -> backlogs
-                .map(bySubscription -> state == LegacyTopic.TERMINATED && drained.test(bySubscription))
-                // The topic is gone, and its data with it.
-                .orElse(true));
+        return legacySubscriptionBacklogs(segment).thenCompose(backlogs -> {
+            if (backlogs.isEmpty()) {
+                return segmentDurableSubscriptions(segment).thenApply(Optional::isEmpty);
+            }
+            return state == LegacyTopic.TERMINATED
+                    ? drained.apply(backlogs.get())
+                    : CompletableFuture.completedFuture(false);
+        });
     }
 
     /**
@@ -1292,10 +1312,10 @@ public class ScalableTopicController {
      */
     private CompletableFuture<Boolean> isSegmentDrained(SegmentInfo segment, String subscription) {
         if (segment.isLegacy()) {
-            return isSealedLegacyDrained(segment, bySubscription -> {
-                Long backlog = bySubscription.get(subscription);
+            return isSealedLegacyDrained(segment, backlogs -> {
+                Long backlog = backlogs.get(subscription);
                 // No cursor: the subscription hasn't attached to the legacy topic yet.
-                return backlog != null && backlog <= 0;
+                return CompletableFuture.completedFuture(backlog != null && backlog <= 0);
             });
         }
         String segmentTopicName = toSegmentPersistentName(segment);
@@ -2794,16 +2814,10 @@ public class ScalableTopicController {
         if (seg.isLegacy()) {
             // The stats list only the cursors that the topic has loaded: all of them are read from the metadata
             // store, after the stats, as below.
-            Set<String> listed = new HashSet<>();
-            return isSealedLegacyDrained(seg, bySubscription -> {
-                listed.addAll(bySubscription.keySet());
-                return listed.containsAll(subs)
-                        && bySubscription.values().stream().allMatch(backlog -> backlog <= 0);
-            }).thenCompose(drained -> !drained
-                    ? CompletableFuture.completedFuture(false)
-                    : segmentDurableSubscriptions(seg)
-                            // The managed ledger is gone, and its data with it.
-                            .thenApply(durable -> durable.map(listed::containsAll).orElse(true)));
+            return isSealedLegacyDrained(seg, backlogs -> segmentDurableSubscriptions(seg)
+                    .thenApply(durable -> backlogs.values().stream().allMatch(backlog -> backlog <= 0)
+                            && Stream.concat(subs.stream(), durable.stream().flatMap(Set::stream))
+                                    .allMatch(backlogs::containsKey)));
         }
         // The stats first: the cursors read after them from the metadata store include every durable subscription
         // in the stats, and a subscription created between the two reads is among the durable ones but not in the

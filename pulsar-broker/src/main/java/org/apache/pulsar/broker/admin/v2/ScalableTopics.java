@@ -375,8 +375,7 @@ public class ScalableTopics extends AdminResource {
     }
 
     private void createControllerAfterFailedMigration(TopicName scalableName) {
-        CompletableFuture.completedFuture(null)
-                .thenCompose(__ -> pulsar().getBrokerService().getScalableTopicService()
+        FutureUtil.supplySafely(() -> pulsar().getBrokerService().getScalableTopicService()
                         .getOrCreateController(scalableName))
                 .exceptionally(ex -> {
                     log.warn().attr("topic", scalableName).exceptionMessage(ex)
