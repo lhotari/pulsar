@@ -306,6 +306,10 @@ public class PerformanceLauncher implements Callable<Integer> {
             workload.put("authTokenFilePath", jwt.workloadTokenFilePath());
         }
         checkWorkload(loader.mapper(), workload);
+        // The launcher creates scalable topics in its own cluster only, and offloading's checks read a topic's ledgers
+        if (workload.path("topics").path("scalable").isObject() && (remote != null || offloadSettings != null)) {
+            throw new IllegalArgumentException("topics.scalable doesn't support cluster.remote or offload");
+        }
         if (offloadSettings != null) {
             offloadSettings.checkTopics(workload.path("topics").path("prefix").textValue());
         }
@@ -541,6 +545,9 @@ public class PerformanceLauncher implements Callable<Integer> {
         GenericContainer<?> consumer = null;
         GenericContainer<?> producer = null;
         TopicStatsSampler topicStatsSampler = null;
+        // With scalable topics, instead of the topic stats sampler
+        SegmentStatsSampler segmentStatsSampler = null;
+        ScalableTopicLayouts layouts = null;
         TopicStatsSampler remoteTopicStatsSampler = null;
         ProgressMonitor progress = null;
         HostStatsSampler hostStatsSampler = startHostStatsSampler(sensors, runOutput);
@@ -619,6 +626,9 @@ public class PerformanceLauncher implements Callable<Integer> {
             if (iotScenario.topics().partitioned()) {
                 createPartitionedTopics(cluster, iotScenario, adminToken);
             }
+            if (iotScenario.scalable()) {
+                layouts = createScalableTopics(cluster, iotScenario, adminToken, runOutput);
+            }
             if (metrics) {
                 String composeFile = System.getProperty("performance.metrics.composeFile");
                 metricsCollection = MetricsCollection.start(cluster, composeFile != null ? Path.of(composeFile) : null,
@@ -663,8 +673,12 @@ public class PerformanceLauncher implements Callable<Integer> {
                 status(String.format(Locale.ROOT, "Started the remote applications in %.0f s",
                         (System.nanoTime() - remoteApplicationsStart) / 1e9));
             }
-            topicStatsSampler = startTopicStatsSampler(cluster, adminToken, iotScenario, runOutput,
-                    remoteCluster != null, TopicStatsSampler.FILE_NAME);
+            if (iotScenario.scalable()) {
+                segmentStatsSampler = startSegmentStatsSampler(cluster, adminToken, iotScenario, runOutput);
+            } else {
+                topicStatsSampler = startTopicStatsSampler(cluster, adminToken, iotScenario, runOutput,
+                        remoteCluster != null, TopicStatsSampler.FILE_NAME);
+            }
             if (remoteCluster != null) {
                 // The remote subscriptions' backlog tells messages that the remote topics lack from messages that the
                 // remote applications didn't receive
@@ -677,9 +691,11 @@ public class PerformanceLauncher implements Callable<Integer> {
                         offloadSettings != null, runOutput, coordinationDirectory, runId, PerformanceLauncher::status);
             }
             TopicStatsSampler backlogSource = topicStatsSampler;
+            SegmentStatsSampler segmentBacklogSource = segmentStatsSampler;
             progress = new ProgressMonitor(loader.mapper(), System.out,
                     workload.path("payload").path("size").intValue(),
-                    applications, () -> backlogSource != null ? backlogSource.latestBacklog() : null);
+                    applications, () -> backlogSource != null ? backlogSource.latestBacklog()
+                    : segmentBacklogSource != null ? segmentBacklogSource.latestBacklog() : null);
             GenericContainer<?> runningConsumer = consumer;
             progress.follow(APPLICATIONS_DIRECTORY, controlUrl(consumer), runningConsumer::isRunning);
             if (remoteConsumer != null) {
@@ -787,6 +803,13 @@ public class PerformanceLauncher implements Callable<Integer> {
             }
             // The run's end in the charts: every consumer has finished, before the profiles are processed
             workloadFinished = ZonedDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+            if (layouts != null) {
+                recordLayoutsAfter(cluster, adminToken, layouts);
+                // Taken, so that a failure below doesn't record them again
+                ScalableTopicLayouts recorded = layouts;
+                layouts = null;
+                recorded.verifyUnchanged();
+            }
             status("Every application has received every message; verifying the device sequences");
             verifyStates(runOutput, runOutput.resolve(APPLICATIONS_DIRECTORY), workload, applications);
             verifyDrained(topicStatsSampler, iotScenario);
@@ -816,12 +839,21 @@ public class PerformanceLauncher implements Callable<Integer> {
         } catch (Exception e) {
             // Reported before the shutdown, which takes a while, so that the failure is the last thing on the console
             reportFailure(e);
+            if (layouts != null) {
+                // The segments may explain the failure
+                try {
+                    recordLayoutsAfter(cluster, adminToken, layouts);
+                } catch (IOException | PulsarAdminException | RuntimeException layoutFailure) {
+                    log().warn().exception(layoutFailure).log("Couldn't record the scalable topics' layouts");
+                }
+            }
             throw new ReportedFailure(e);
         } finally {
             // A failure while shutting down is only a warning: it must not hide the run's result or its failure
             ProgressMonitor progressToClose = progress;
             TopicStatsSampler topicStatsToClose = topicStatsSampler;
             TopicStatsSampler remoteTopicStatsToClose = remoteTopicStatsSampler;
+            SegmentStatsSampler segmentStatsToClose = segmentStatsSampler;
             Thread gateToStop = measurementGate;
             JoinPreparation joinPreparationToClose = joinPreparation;
             shutDown("stopping the join preparation", () -> {
@@ -846,6 +878,11 @@ public class PerformanceLauncher implements Callable<Integer> {
             shutDown("closing the topic stats sampler", () -> {
                 if (topicStatsToClose != null) {
                     topicStatsToClose.close();
+                }
+            });
+            shutDown("closing the segment stats sampler", () -> {
+                if (segmentStatsToClose != null) {
+                    segmentStatsToClose.close();
                 }
             });
             shutDown("closing the remote topic stats sampler", () -> {
@@ -1168,6 +1205,31 @@ public class PerformanceLauncher implements Callable<Integer> {
                 scenario.topics().count(), scenario.topics().partitions()));
     }
 
+    /** Creates the workload's scalable topics, before the workloads start, and records their layouts. */
+    private static ScalableTopicLayouts createScalableTopics(PulsarCluster cluster, IotScenario scenario,
+                                                             String adminToken, Path runOutput)
+            throws IOException, PulsarAdminException {
+        try (PulsarAdmin admin = JwtSettings.adminBuilder(cluster.getHttpServiceUrl(), adminToken)
+                .build()) {
+            ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario, runOutput);
+            status(String.format(Locale.ROOT, "Created %d scalable topic(s) of %d segments, %s",
+                    scenario.topics().count(), scenario.topics().scalable().initialSegments(),
+                    scenario.topics().scalable().autoScale() ? "which the brokers may split and merge"
+                            : "with their scaling off"));
+            return layouts;
+        }
+    }
+
+    private static void recordLayoutsAfter(PulsarCluster cluster, String adminToken, ScalableTopicLayouts layouts)
+            throws IOException, PulsarAdminException {
+        try (PulsarAdmin admin = JwtSettings.adminBuilder(cluster.getHttpServiceUrl(), adminToken)
+                .connectionTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.SECONDS)
+                .build()) {
+            layouts.recordAfter(admin);
+        }
+    }
+
     // The version that a broker reports, or empty when it doesn't answer; it names a release such as latest, which
     // the whole cluster runs
     private static String brokerVersion(PulsarCluster cluster, String adminToken) {
@@ -1289,6 +1351,20 @@ public class PerformanceLauncher implements Callable<Integer> {
             return TopicStatsSampler.start(brokerHttpUrls, adminToken, topics, runOutput, replicated, fileName);
         } catch (Exception e) {
             System.out.println("Topic stats sampling is off for this run: " + e);
+            return null;
+        }
+    }
+
+    /** Starts sampling the stats of the scalable topics' segments, without which the run goes on, as the others'. */
+    private static SegmentStatsSampler startSegmentStatsSampler(PulsarCluster cluster, String adminToken,
+                                                                IotScenario scenario, Path runOutput) {
+        try {
+            return SegmentStatsSampler.start(cluster.getBrokers().stream().map(BrokerContainer::getHttpServiceUrl)
+                            .toList(), adminToken, scenario.topicNames(),
+                    IntStream.range(0, scenario.applicationCount()).mapToObj(scenario::subscriptionName).toList(),
+                    runOutput);
+        } catch (Exception e) {
+            System.out.println("Segment stats sampling is off for this run: " + e);
             return null;
         }
     }
