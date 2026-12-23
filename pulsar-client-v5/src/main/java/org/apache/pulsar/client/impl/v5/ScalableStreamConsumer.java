@@ -22,25 +22,20 @@ import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import org.apache.pulsar.client.api.KeySharedPolicy;
 import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.SubscriptionType;
-import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.Messages;
@@ -51,7 +46,6 @@ import org.apache.pulsar.client.api.v5.async.AsyncStreamConsumer;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
-import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.ScalableTopicConstants;
@@ -91,14 +85,11 @@ final class ScalableStreamConsumer<T>
     private final String subscriptionName;
 
     /**
-     * Per-segment v4 consumers. Stores futures so concurrent operations (ack, close)
-     * can chain on in-flight subscribes without racing against subscribe completion.
+     * The attachment to each segment, from before it is subscribed until it is closed. A release keeps it here while
+     * it drains and closes, so that the acks that complete the drain reach the consumer being drained; only then is
+     * the segment attached again. Reconciles are the only ones to attach and release segments, one at a time.
      */
-    private final ConcurrentHashMap<Long, CompletableFuture<org.apache.pulsar.client.api.Consumer<T>>>
-            segmentConsumers = new ConcurrentHashMap<>();
-    // PIP-486: the entry-bucket ranges each segment consumer was last subscribed with, so a change in
-    // ownership (a consumer joined/left) re-subscribes the segment with the new ranges.
-    private final ConcurrentHashMap<Long, List<HashRange>> segmentBucketRanges = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, SegmentAttachment<T>> attachments = new ConcurrentHashMap<>();
 
     // The receive loops of the segments subscribed before the initial subscribe completed, which start once it
     // has; both fields are guarded by deferredReceiveLoops
@@ -121,63 +112,6 @@ final class ScalableStreamConsumer<T>
      */
     private final Object deliveryLock = new Object();
 
-    /**
-     * PIP-486: for bucket-shared segments — Key_Shared under the hood, where cumulative acks are not
-     * permitted — the ids delivered to this consumer and not yet acked, in delivery order. A cumulative
-     * ack up to a segment's vector position is translated into individually acking every tracked id up
-     * to that position. Whole-segment (Exclusive) consumers have no entry here and ack cumulatively.
-     */
-    private final ConcurrentHashMap<Long, ConcurrentLinkedQueue<org.apache.pulsar.client.api.MessageId>>
-            sharedSegmentUnacked = new ConcurrentHashMap<>();
-
-    /**
-     * PIP-486: per whole-segment (Exclusive) consumer, the highest position the application has
-     * cumulatively acked — the release drain barrier for segments without individual-ack tracking.
-     */
-    private final ConcurrentHashMap<Long, org.apache.pulsar.client.api.MessageId> lastCumulativeAcked =
-            new ConcurrentHashMap<>();
-
-    /**
-     * Per segment, the highest position known to be cumulatively acked at the broker — a plain
-     * ack that completed at the v4 consumer, or a transactional ack whose transaction has
-     * committed — tagged with the delivery generation it belongs to. Only this decides whether a
-     * later ack is redundant: a transactional ack may still abort and a failed ack never reached
-     * the broker, so neither advances it until the commit is confirmed, and retrying the same
-     * position afterwards still goes through. A backwards delivery (the broker redelivering after
-     * a reconnect, seek or nack) bumps the generation, and a completion that captured an older one
-     * is rejected rather than resurrecting a position the broker may never have received.
-     * {@link #lastCumulativeAcked} keeps recording every attempt, which is what the PIP-486
-     * release drain compares against.
-     */
-    private final ConcurrentHashMap<Long, AckWatermark> cumulativeAckWatermark = new ConcurrentHashMap<>();
-
-    private record AckWatermark(long generation, org.apache.pulsar.client.api.MessageId position) {
-    }
-
-    /**
-     * Per segment, the highest position each not-yet-terminal transaction has cumulatively acked.
-     * The broker rejects a transactional cumulative ack at or below the subscription's
-     * mark-delete position (and a repeat of a position the same transaction already acked), and
-     * the failed operation then aborts the whole transaction at commit — so a transactional ack
-     * must only be issued for a position that advances past both {@link #cumulativeAckWatermark}
-     * and this transaction's own entry here. On commit the position is promoted into the
-     * watermark; on abort it never is, and the entry is pruned lazily by the next transactional
-     * ack on the segment once the transaction is terminal.
-     */
-    private final ConcurrentHashMap<Long, ConcurrentHashMap<TxnID, PendingTransactionalAck>>
-            pendingTransactionalAcks = new ConcurrentHashMap<>();
-
-    private record PendingTransactionalAck(org.apache.pulsar.client.api.transaction.Transaction txn,
-                                           org.apache.pulsar.client.api.MessageId position) {
-    }
-
-    /**
-     * Serializes transactional-ack dedup decisions against watermark advances (plain-ack
-     * completions and transaction-commit promotions), so an ack is never issued for a position
-     * a just-completed ack or just-committed transaction already covered.
-     */
-    private final Object cumulativeAckLock = new Object();
-
     /** Test seam: runs after a plain ack has been issued and before its completion is observed. */
     @VisibleForTesting
     volatile Runnable beforeAckWatermarkUpdateHook;
@@ -191,25 +125,6 @@ final class ScalableStreamConsumer<T>
      * already handed to the application can drain before the segment consumer is closed.
      */
     private final Set<Long> pausedSegments = ConcurrentHashMap.newKeySet();
-
-    /**
-     * PIP-486: segment consumers currently draining for a release. A drain completes only when the
-     * application acks what it was handed, so the ack path must keep reaching the old consumer after
-     * its {@link #segmentConsumers} slot is vacated (or repopulated with the re-subscribe chain on a
-     * mode flip) — {@link #ackSegmentUpTo} consults this map first.
-     */
-    private final ConcurrentHashMap<Long, CompletableFuture<org.apache.pulsar.client.api.Consumer<T>>>
-            drainingConsumers = new ConcurrentHashMap<>();
-
-    /**
-     * PIP-486: the broker acks issued for a segment while it is draining. The release barrier
-     * waits for these to settle, so the old consumer is not closed while its acks are still in
-     * flight (a close racing an unapplied ack would redeliver messages the application already
-     * processed). Settling, not succeeding: a failed ack resolves to redelivery, which is the
-     * correct at-least-once outcome and must not wedge the release.
-     */
-    private final ConcurrentHashMap<Long, ConcurrentLinkedQueue<CompletableFuture<?>>>
-            pendingDrainAcks = new ConcurrentHashMap<>();
 
     /**
      * PIP-486: per-segment receive epoch, bumped when a release drain starts. Each receive-loop
@@ -392,184 +307,13 @@ final class ScalableStreamConsumer<T>
         }
     }
 
-    /**
-     * Ack one segment up to the given position. Whole-segment (Exclusive) consumers ack
-     * cumulatively. PIP-486 bucket-shared segments are Key_Shared underneath, where cumulative acks
-     * are not permitted — the ack is translated into individually acking every delivered-but-unacked
-     * id up to the position (exactly the messages this consumer received: its buckets' share).
-     */
+    /** Ack one segment up to the given position, on its current attachment. */
     private void ackSegmentUpTo(long segmentId, org.apache.pulsar.client.api.MessageId position,
                                 org.apache.pulsar.client.api.transaction.Transaction v4Txn) {
-        // A draining consumer takes precedence: during a release the segment's slot in
-        // segmentConsumers is vacated (or already holds the re-subscribe chain), but the acks that
-        // complete the drain must still reach the consumer being drained.
-        var draining = drainingConsumers.get(segmentId);
-        var future = draining != null ? draining : segmentConsumers.get(segmentId);
-        if (future == null) {
-            return;
+        var attachment = attachments.get(segmentId);
+        if (attachment != null) {
+            attachment.ackUpTo(position, v4Txn, beforeAckWatermarkUpdateHook);
         }
-        var unacked = sharedSegmentUnacked.get(segmentId);
-        if (unacked == null) {
-            if (v4Txn != null) {
-                ackSegmentUpToInTransaction(segmentId, position, v4Txn, future);
-                return;
-            }
-            // The vector names every segment on every message, so all but the message's own
-            // segment usually repeat a position an earlier ack already covered. Skip those
-            // rather than issuing one v4 cumulative ack per segment per message.
-            long generation = 0;
-            var watermark = cumulativeAckWatermark.get(segmentId);
-            if (watermark != null) {
-                if (watermark.position() != null && watermark.position().compareTo(position) >= 0) {
-                    return;
-                }
-                generation = watermark.generation();
-            }
-            lastCumulativeAcked.merge(segmentId, position,
-                    (a, b) -> a.compareTo(b) >= 0 ? a : b);
-            CompletableFuture<Void> ack = future.thenCompose(c -> c.acknowledgeCumulativeAsync(position));
-            long issuedIn = generation;
-            Runnable hook = beforeAckWatermarkUpdateHook;
-            if (hook != null) {
-                hook.run();
-            }
-            ack.thenRun(() -> advanceAckWatermark(segmentId, issuedIn, position));
-            trackDrainAck(segmentId, ack);
-            return;
-        }
-        // Redeliveries can enqueue ids out of order, so scan the whole queue rather than stopping at
-        // the first id past the position. Concurrent acks may race on an id; individually re-acking
-        // an already-acked id is a harmless no-op.
-        List<org.apache.pulsar.client.api.MessageId> toAck = new ArrayList<>();
-        for (var it = unacked.iterator(); it.hasNext();) {
-            var msgId = it.next();
-            if (msgId.compareTo(position) <= 0) {
-                it.remove();
-                toAck.add(msgId);
-            }
-        }
-        if (toAck.isEmpty()) {
-            return;
-        }
-        trackDrainAck(segmentId, future.thenCompose(c -> {
-            if (v4Txn == null) {
-                return c.acknowledgeAsync(toAck);
-            }
-            List<CompletableFuture<Void>> acks = new ArrayList<>(toAck.size());
-            for (var msgId : toAck) {
-                acks.add(c.acknowledgeAsync(msgId, v4Txn));
-            }
-            return FutureUtil.waitForAll(acks);
-        }));
-    }
-
-    /**
-     * Transactional cumulative ack of one whole segment. Unlike a plain ack, issuing one for a
-     * position the subscription has already acked — the idle segments/topics a position vector
-     * repeats on every message — is not a harmless no-op: the broker rejects the pending ack and
-     * the transaction aborts at commit. So issue only when the position advances past the
-     * committed watermark and past what this same transaction has already acked, record it as
-     * pending for the transaction, and promote it into the watermark only once the coordinator
-     * confirms the commit. An abort (or timeout) never promotes it, so the position stays
-     * ackable by a later transaction.
-     */
-    private void ackSegmentUpToInTransaction(long segmentId, org.apache.pulsar.client.api.MessageId position,
-                                             org.apache.pulsar.client.api.transaction.Transaction v4Txn,
-                                             CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> future) {
-        synchronized (cumulativeAckLock) {
-            var watermark = cumulativeAckWatermark.get(segmentId);
-            if (watermark != null && watermark.position() != null
-                    && watermark.position().compareTo(position) >= 0) {
-                return;
-            }
-            long generation = watermark == null ? 0 : watermark.generation();
-            var perTxn = pendingTransactionalAcks.computeIfAbsent(segmentId,
-                    __ -> new ConcurrentHashMap<>());
-            // Entries of terminal transactions are dead weight: a committed one's position was
-            // promoted into the watermark by its commit action, an aborted one's must not dedup
-            // anything. Prune them here so the map only ever holds open transactions.
-            perTxn.entrySet().removeIf(entry -> isTerminal(entry.getValue().txn().getState()));
-            var pending = perTxn.get(v4Txn.getTxnID());
-            if (pending != null && pending.position().compareTo(position) >= 0) {
-                return;
-            }
-            perTxn.put(v4Txn.getTxnID(), new PendingTransactionalAck(v4Txn, position));
-            lastCumulativeAcked.merge(segmentId, position,
-                    (a, b) -> a.compareTo(b) >= 0 ? a : b);
-            // Register the commit promotion before issuing the ack, so commit cannot overtake
-            // the registration. The promotion additionally requires the ack itself to have
-            // completed successfully: if the segment consumer never became ready the ack was
-            // never registered as a transaction operation, commit can still succeed, and the
-            // position must not be recorded as acked.
-            var ackFutureRef = new AtomicReference<CompletableFuture<Void>>();
-            if (v4Txn instanceof TransactionImpl txnImpl) {
-                txnImpl.registerCommitAction(() -> {
-                    synchronized (cumulativeAckLock) {
-                        var current = pendingTransactionalAcks.get(segmentId);
-                        if (current != null) {
-                            current.remove(v4Txn.getTxnID());
-                            if (current.isEmpty()) {
-                                pendingTransactionalAcks.remove(segmentId, current);
-                            }
-                        }
-                    }
-                    var ackFuture = ackFutureRef.get();
-                    if (ackFuture != null && ackFuture.isDone()
-                            && !ackFuture.isCompletedExceptionally() && !ackFuture.isCancelled()) {
-                        advanceAckWatermark(segmentId, generation, position);
-                    }
-                });
-            }
-            CompletableFuture<Void> ack = future.thenCompose(c ->
-                    c.acknowledgeCumulativeAsync(position, v4Txn));
-            ackFutureRef.set(ack);
-            trackDrainAck(segmentId, ack);
-        }
-    }
-
-    private static boolean isTerminal(org.apache.pulsar.client.api.transaction.Transaction.State state) {
-        return state == org.apache.pulsar.client.api.transaction.Transaction.State.COMMITTED
-                || state == org.apache.pulsar.client.api.transaction.Transaction.State.ABORTED
-                || state == org.apache.pulsar.client.api.transaction.Transaction.State.ERROR
-                || state == org.apache.pulsar.client.api.transaction.Transaction.State.TIME_OUT;
-    }
-
-    /**
-     * A cumulative ack is now durable at the broker (a plain ack completed, or a transactional
-     * ack's transaction committed): record its position for the deduplication, unless the
-     * segment's delivery restarted since the ack was issued — the broker may never have received
-     * it, so the application's re-ack must go through. Atomic per segment.
-     */
-    private void advanceAckWatermark(long segmentId, long issuedIn,
-                                     org.apache.pulsar.client.api.MessageId position) {
-        synchronized (cumulativeAckLock) {
-            cumulativeAckWatermark.compute(segmentId, (id, current) -> {
-                long generation = current == null ? 0 : current.generation();
-                if (generation != issuedIn
-                        || (current != null && current.position() != null
-                                && current.position().compareTo(position) >= 0)) {
-                    return current;
-                }
-                return new AckWatermark(generation, position);
-            });
-        }
-    }
-
-    /**
-     * Forget what a segment's plain acks have covered and start a new delivery generation, so
-     * completions of acks issued before this point can no longer count.
-     */
-    private void resetAckWatermark(long segmentId) {
-        cumulativeAckWatermark.compute(segmentId, (id, current) ->
-                new AckWatermark((current == null ? 0 : current.generation()) + 1, null));
-    }
-
-    private void trackDrainAck(long segmentId, CompletableFuture<?> ackFuture) {
-        if (!drainingConsumers.containsKey(segmentId)) {
-            return;
-        }
-        pendingDrainAcks.computeIfAbsent(segmentId, __ -> new ConcurrentLinkedQueue<>())
-                .add(ackFuture.exceptionally(ex -> null));
     }
 
     @Override
@@ -604,37 +348,21 @@ final class ScalableStreamConsumer<T>
     }
 
     CompletableFuture<Void> closeAsync() {
-        closed = true;
+        List<SegmentAttachment<T>> closing;
+        // Under the lock that attachSegment takes: either a segment is part of the snapshot, or it isn't attached.
+        synchronized (deliveryLock) {
+            closed = true;
+            closing = List.copyOf(attachments.values());
+        }
         receiveQueue.close();
         session.close();
 
-        // Draining consumers live outside segmentConsumers; their drain loops observe the closed
-        // flag and finish on their own, but they are closed here too (idempotent) so this future
-        // does not complete before they are gone. Two ordered snapshots, segmentConsumers first:
-        // a release migrates a consumer by registering it in drainingConsumers BEFORE vacating its
-        // segmentConsumers slot, so this order guarantees a concurrently-migrating consumer shows
-        // up in at least one snapshot (a single concatenated traversal binds both spliterators up
-        // front and could miss it in both).
-        Set<CompletableFuture<org.apache.pulsar.client.api.Consumer<T>>> toClose =
-                new LinkedHashSet<>(segmentConsumers.values());
-        toClose.addAll(drainingConsumers.values());
         List<CompletableFuture<Void>> futures = new ArrayList<>();
-        for (var future : toClose) {
-            futures.add(future
-                    .handle((consumer, ex) -> consumer)
-                    .thenCompose(consumer -> consumer != null ? consumer.closeAsync()
-                            : CompletableFuture.completedFuture(null)));
+        for (var attachment : closing) {
+            futures.add(attachment.closeConsumer());
         }
         return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
-                .whenComplete((__, ___) -> {
-                    segmentConsumers.clear();
-                    drainingConsumers.clear();
-                    pendingDrainAcks.clear();
-                    sharedSegmentUnacked.clear();
-                    lastCumulativeAcked.clear();
-                    cumulativeAckWatermark.clear();
-                    pendingTransactionalAcks.clear();
-                })
+                .whenComplete((__, ___) -> attachments.clear())
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
 
@@ -684,7 +412,7 @@ final class ScalableStreamConsumer<T>
                 result.completeExceptionally(ex);
                 return;
             }
-            evictFailedSegmentConsumers();
+            evictFailedAttachments();
             Duration delay;
             synchronized (this) {
                 delay = reconcileBackoff.next();
@@ -721,7 +449,7 @@ final class ScalableStreamConsumer<T>
             return;
         }
         // Evict failed subscribe futures so this attempt re-tries them.
-        evictFailedSegmentConsumers();
+        evictFailedAttachments();
         List<ActiveSegment> target = latestAssignment;
         subscribeAssigned(target).whenComplete((__, ex) -> {
             reconcileInProgress.set(false);
@@ -775,11 +503,10 @@ final class ScalableStreamConsumer<T>
         }, delay.toMillis(), TimeUnit.MILLISECONDS);
     }
 
-    private void evictFailedSegmentConsumers() {
-        for (var entry : segmentConsumers.entrySet()) {
-            var future = entry.getValue();
-            if (future.isCompletedExceptionally()) {
-                segmentConsumers.remove(entry.getKey(), future);
+    private void evictFailedAttachments() {
+        for (var attachment : attachments.values()) {
+            if (attachment.consumer.isCompletedExceptionally()) {
+                attachments.remove(attachment.segmentId, attachment);
             }
         }
     }
@@ -803,22 +530,12 @@ final class ScalableStreamConsumer<T>
         // the new owner can attach. Sealed-and-drained segments take a different
         // path: the receive loop closes them on TopicTerminated.
         List<CompletableFuture<?>> futures = new ArrayList<>();
-        for (var entry : segmentConsumers.entrySet()) {
-            if (!assignedIds.contains(entry.getKey())) {
-                long segmentId = entry.getKey();
-                var existing = entry.getValue();
-                log.info().attr("segmentId", segmentId)
+        for (var attachment : attachments.values()) {
+            if (!assignedIds.contains(attachment.segmentId)) {
+                log.info().attr("segmentId", attachment.segmentId)
                         .log("Releasing segment removed from assignment");
-                segmentBucketRanges.remove(segmentId);
-                futures.add(drainAndClose(segmentId, existing)
-                        .whenComplete((__, ___) -> {
-                            sharedSegmentUnacked.remove(segmentId);
-                            lastCumulativeAcked.remove(segmentId);
-                            resetAckWatermark(segmentId);
-                            latestDelivered.remove(segmentId);
-                            segmentReceiveEpoch.remove(segmentId);
-                            pendingTransactionalAcks.remove(segmentId);
-                        }));
+                futures.add(drainAndClose(attachment)
+                        .whenComplete((__, ___) -> segmentReceiveEpoch.remove(attachment.segmentId)));
             }
         }
 
@@ -827,34 +544,18 @@ final class ScalableStreamConsumer<T>
             // PIP-486: if the controller changed which entry-buckets we own on a segment we are
             // already subscribed to (a consumer joined or left), re-subscribe with the new ranges so
             // the broker's exclusive bucket selector sees a consistent, non-overlapping assignment.
-            var existing = segmentConsumers.get(seg.segmentId());
-            if (existing != null
-                    && !seg.ownedBucketRanges().equals(segmentBucketRanges.get(seg.segmentId()))) {
+            var existing = attachments.get(seg.segmentId());
+            if (existing == null) {
+                futures.add(attachSegment(seg));
+            } else if (!seg.ownedBucketRanges().equals(existing.bucketRanges)) {
                 log.info().attr("segmentId", seg.segmentId())
                         .log("Re-subscribing segment for changed entry-bucket ownership");
                 // Drain what the application already holds, then await our own close before
                 // re-subscribing with the new mode: the subscription type cannot change while the
-                // old consumer is still attached. The drain must start outside computeIfAbsent —
-                // it vacates this segment's slot itself, and ConcurrentHashMap forbids mutating
-                // the map from within the mapping function.
-                var drained = drainAndClose(seg.segmentId(), existing)
-                        .whenComplete((__, ___) -> {
-                            // A completed drain proves everything delivered was acked: reset the
-                            // release state (as the drop path does) so a watermark from this
-                            // consumer generation cannot leak into the next one — a stale
-                            // delivered-vs-acked pair from an earlier mode would wedge a later
-                            // drain that has nothing left to ack.
-                            sharedSegmentUnacked.remove(seg.segmentId());
-                            lastCumulativeAcked.remove(seg.segmentId());
-                            resetAckWatermark(seg.segmentId());
-                            latestDelivered.remove(seg.segmentId());
-                            pendingTransactionalAcks.remove(seg.segmentId());
-                        });
-                futures.add(registerSegmentConsumer(seg.segmentId(), id ->
-                        drained.thenCompose(__ -> createSegmentConsumerAsync(seg))));
+                // old consumer is still attached.
+                futures.add(drainAndClose(existing).thenCompose(__ -> attachSegment(seg)));
             } else {
-                futures.add(registerSegmentConsumer(seg.segmentId(),
-                        id -> createSegmentConsumerAsync(seg)));
+                futures.add(existing.consumer);
             }
         }
 
@@ -871,25 +572,20 @@ final class ScalableStreamConsumer<T>
      * visibly, rather than silently breaking per-key order. Terminates early only when this
      * consumer closes.
      */
-    private CompletableFuture<Void> drainAndClose(
-            long segmentId, CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> existing) {
+    private CompletableFuture<Void> drainAndClose(SegmentAttachment<T> attachment) {
+        long segmentId = attachment.segmentId;
         // Fence the receive that may already be in flight: any completion armed under the old
-        // epoch is discarded, so nothing new can reach the application or the tracking maps
+        // epoch is discarded, so nothing new can reach the application or the attachment
         // once the drain is underway.
         segmentReceiveEpoch.merge(segmentId, 1L, Long::sum);
-        // Register as draining before vacating the segmentConsumers slot, so at every instant the
-        // ack path resolves to the consumer being drained — the drain only completes through those
-        // acks. The slot removal lives here (not at the call sites) to keep that ordering.
-        drainingConsumers.put(segmentId, existing);
-        segmentConsumers.remove(segmentId, existing);
+        attachment.draining = true;
         pausedSegments.add(segmentId);
-        return awaitReleaseDrained(segmentId, 0, false)
-                .thenCompose(__ -> existing.handle((c, ex) -> c))
-                .thenCompose(c -> c != null ? c.closeAsync() : CompletableFuture.completedFuture(null))
+        return awaitReleaseDrained(attachment, 0, false)
+                .thenCompose(__ -> attachment.closeConsumer())
                 .whenComplete((__, ___) -> {
-                    drainingConsumers.remove(segmentId, existing);
-                    pendingDrainAcks.remove(segmentId);
                     pausedSegments.remove(segmentId);
+                    latestDelivered.remove(segmentId);
+                    attachments.remove(segmentId, attachment);
                 });
     }
 
@@ -899,23 +595,23 @@ final class ScalableStreamConsumer<T>
      * publish one more message to the tracking maps microseconds after a first check read them,
      * and the 50ms-later confirmation is far past that window.
      */
-    private CompletableFuture<Void> awaitReleaseDrained(long segmentId, int pollCount,
+    private CompletableFuture<Void> awaitReleaseDrained(SegmentAttachment<T> attachment, int pollCount,
                                                         boolean drainedOnPreviousPoll) {
         if (closed) {
             return CompletableFuture.completedFuture(null);
         }
-        boolean drained = isReleaseDrained(segmentId);
+        boolean drained = isReleaseDrained(attachment);
         if (drained && drainedOnPreviousPoll) {
             return CompletableFuture.completedFuture(null);
         }
         if (pollCount > 0 && pollCount % 200 == 0) {
             // ~every 10s at the 50ms poll interval: make a stalled release observable.
-            log.warn().attr("segmentId", segmentId)
+            log.warn().attr("segmentId", attachment.segmentId)
                     .log("Still waiting for the application to ack the segment's messages "
                             + "before releasing it");
         }
         CompletableFuture<Void> result = new CompletableFuture<>();
-        scheduler().schedule(() -> awaitReleaseDrained(segmentId, pollCount + 1, drained)
+        scheduler().schedule(() -> awaitReleaseDrained(attachment, pollCount + 1, drained)
                         .whenComplete((__, ex) -> {
                             if (ex != null) {
                                 result.completeExceptionally(ex);
@@ -927,48 +623,38 @@ final class ScalableStreamConsumer<T>
         return result;
     }
 
-    /**
-     * Whether everything this consumer handed to the application for the segment has been acked:
-     * bucket-shared segments track individual ids; whole (Exclusive) segments compare the
-     * cumulative-ack high-water mark against the latest delivered position. Additionally, every
-     * broker ack issued during the drain must have settled, so the close cannot overtake an ack
-     * still in flight.
-     */
-    private boolean isReleaseDrained(long segmentId) {
-        var drainAcks = pendingDrainAcks.get(segmentId);
-        if (drainAcks != null) {
-            for (var ack : drainAcks) {
-                if (!ack.isDone()) {
-                    return false;
-                }
-            }
-        }
-        var unacked = sharedSegmentUnacked.get(segmentId);
-        if (unacked != null) {
-            return unacked.isEmpty();
-        }
-        org.apache.pulsar.client.api.MessageId delivered = latestDelivered.get(segmentId);
-        if (delivered == null) {
-            return true; // nothing was ever handed to the application
-        }
-        org.apache.pulsar.client.api.MessageId acked = lastCumulativeAcked.get(segmentId);
-        return acked != null && acked.compareTo(delivered) >= 0;
+    /** Whether everything handed to the application is acked, or the segment has reached its end meanwhile. */
+    private boolean isReleaseDrained(SegmentAttachment<T> attachment) {
+        return attachments.get(attachment.segmentId) != attachment
+                || attachment.isDrained(latestDelivered.get(attachment.segmentId));
     }
 
-    /**
-     * Register the segment's consumer future in {@link #segmentConsumers} (creating it if absent).
-     * {@link #closeAsync()} sets {@code closed} before it snapshots the map, so a future put after
-     * that snapshot is never closed by it; re-checking {@code closed} after the put closes such a
-     * consumer here instead. Closing twice is harmless.
-     */
-    private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> registerSegmentConsumer(
-            long segmentId,
-            Function<Long, CompletableFuture<org.apache.pulsar.client.api.Consumer<T>>> creator) {
-        var future = segmentConsumers.computeIfAbsent(segmentId, creator);
-        if (closed) {
-            future.thenAccept(consumer -> consumer.closeAsync());
+    /** Attach a segment that isn't attached, unless this consumer is closed. */
+    private CompletableFuture<Void> attachSegment(ActiveSegment segment) {
+        var attachment = new SegmentAttachment<T>(segment.segmentId(), segment.ownedBucketRanges());
+        synchronized (deliveryLock) {
+            if (closed) {
+                return CompletableFuture.completedFuture(null);
+            }
+            attachments.put(segment.segmentId(), attachment);
         }
-        return future;
+        CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> subscribe;
+        try {
+            subscribe = createSegmentConsumerAsync(segment);
+        } catch (RuntimeException e) {
+            subscribe = CompletableFuture.failedFuture(e);
+        }
+        return subscribe
+                .whenComplete((v4Consumer, ex) -> {
+                    // Before the first message is delivered, so that its ack finds the consumer.
+                    if (ex != null) {
+                        attachment.consumer.completeExceptionally(ex);
+                    } else {
+                        attachment.consumer.complete(v4Consumer);
+                    }
+                })
+                .thenAccept(v4Consumer -> startReceiveLoopWhenDelivering(v4Consumer, attachment,
+                        segmentReceiveEpoch.getOrDefault(segment.segmentId(), 0L)));
     }
 
     private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> createSegmentConsumerAsync(
@@ -1001,14 +687,6 @@ final class ScalableStreamConsumer<T>
             // (the gate that keeps plain Key_Shared subscriptions dispatching by key).
             segConf.setEntryBucketDispatch(true);
         }
-        segmentBucketRanges.put(segment.segmentId(), ownedBucketRanges);
-        if (ownedBucketRanges.isEmpty()) {
-            sharedSegmentUnacked.remove(segment.segmentId());
-        } else {
-            // Key_Shared consumers cannot ack cumulatively: track delivered ids so a cumulative ack
-            // can be translated into individual acks (see sharedSegmentUnacked).
-            sharedSegmentUnacked.put(segment.segmentId(), new ConcurrentLinkedQueue<>());
-        }
         // Only legacy segments wrap a persistent:// topic that the regular-to-scalable
         // migration pre-check inspects, so mark just those connections as V5-managed —
         // connections to real segment:// topics are never examined.
@@ -1020,12 +698,7 @@ final class ScalableStreamConsumer<T>
         if (consumerConf.getConsumerName() != null) {
             segConf.setConsumerName(consumerConf.getConsumerName() + "-seg-" + segment.segmentId());
         }
-        return v4Client.subscribeSegmentAsync(segConf, v4Schema)
-                .thenApply(consumer -> {
-                    startReceiveLoopWhenDelivering(consumer, segment.segmentId(),
-                            segmentReceiveEpoch.getOrDefault(segment.segmentId(), 0L));
-                    return consumer;
-                });
+        return v4Client.subscribeSegmentAsync(segConf, v4Schema);
     }
 
     /**
@@ -1034,14 +707,14 @@ final class ScalableStreamConsumer<T>
      * initial-subscribe retry that releases the segment would wait forever for its drain.
      */
     private void startReceiveLoopWhenDelivering(org.apache.pulsar.client.api.Consumer<T> v4Consumer,
-                                                long segmentId, long armedEpoch) {
+                                                SegmentAttachment<T> attachment, long armedEpoch) {
         synchronized (deferredReceiveLoops) {
             if (!deliveryStarted) {
-                deferredReceiveLoops.add(() -> startReceiveLoop(v4Consumer, segmentId, armedEpoch));
+                deferredReceiveLoops.add(() -> startReceiveLoop(v4Consumer, attachment, armedEpoch));
                 return;
             }
         }
-        startReceiveLoop(v4Consumer, segmentId, armedEpoch);
+        startReceiveLoop(v4Consumer, attachment, armedEpoch);
     }
 
     /**
@@ -1073,8 +746,9 @@ final class ScalableStreamConsumer<T>
      * (or already) released and is discarded — the message stays unacked and redelivers, in
      * order, to the segment's next owner.
      */
-    private void startReceiveLoop(org.apache.pulsar.client.api.Consumer<T> v4Consumer, long segmentId,
-                                  long armedEpoch) {
+    private void startReceiveLoop(org.apache.pulsar.client.api.Consumer<T> v4Consumer,
+                                  SegmentAttachment<T> attachment, long armedEpoch) {
+        long segmentId = attachment.segmentId;
         v4Consumer.receiveAsync().thenAccept(v4Msg -> {
             org.apache.pulsar.client.api.MessageId v4MsgId = v4Msg.getMessageId();
             boolean enqueued;
@@ -1088,15 +762,10 @@ final class ScalableStreamConsumer<T>
                     // Delivery went backwards: the broker is redelivering (reconnect, seek, nack).
                     // Acks issued before it may never have reached the broker, so forget what this
                     // segment has covered and let the application's re-acks through.
-                    resetAckWatermark(segmentId);
+                    attachment.resetAckWatermark();
                 }
 
-                // PIP-486 bucket-shared segment: remember the id so a cumulative ack can be translated
-                // into individual acks (Key_Shared consumers cannot ack cumulatively).
-                var unacked = sharedSegmentUnacked.get(segmentId);
-                if (unacked != null) {
-                    unacked.add(v4MsgId);
-                }
+                attachment.recordDelivery(v4MsgId);
 
                 // Snapshot the position vector (all segments, including this one). Already immutable,
                 // so MessageIdV5's own defensive Map.copyOf() returns it as is instead of copying again.
@@ -1119,7 +788,7 @@ final class ScalableStreamConsumer<T>
                 // A paused segment is being released (PIP-486): stop pulling so the messages
                 // already handed to the application can drain before the close.
                 if (!closed && !pausedSegments.contains(segmentId)) {
-                    startReceiveLoop(v4Consumer, segmentId, armedEpoch);
+                    startReceiveLoop(v4Consumer, attachment, armedEpoch);
                 }
             });
         }).exceptionally(ex -> {
@@ -1139,19 +808,15 @@ final class ScalableStreamConsumer<T>
                 // the end and the entry is gone).
                 log.info().attr("segmentId", segmentId)
                         .log("Sealed segment drained, closing v4 consumer");
-                segmentConsumers.remove(segmentId);
-                sharedSegmentUnacked.remove(segmentId);
-                lastCumulativeAcked.remove(segmentId);
-                            resetAckWatermark(segmentId);
+                attachments.remove(segmentId, attachment);
                 latestDelivered.remove(segmentId);
                 segmentReceiveEpoch.remove(segmentId);
-                pendingTransactionalAcks.remove(segmentId);
-                v4Consumer.closeAsync();
+                attachment.closeConsumer();
                 return null;
             }
             log.warn().attr("segmentId", segmentId)
                     .exception(ex).log("Error receiving from segment, retrying");
-            startReceiveLoop(v4Consumer, segmentId, armedEpoch);
+            startReceiveLoop(v4Consumer, attachment, armedEpoch);
             return null;
         });
     }
