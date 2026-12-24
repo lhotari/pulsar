@@ -261,6 +261,8 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
 
         CompletableFuture<Void> nextAck = acknowledge(ackType, txn2);
         verify(gatingStore, timeout(10_000)).getHeader(txn1Key);
+        // The header is read on the handle's executor, and the outcome is postponed there before this task runs
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
         assertThat(nextAck).isNotDone();
 
         append.complete(null);

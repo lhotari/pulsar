@@ -656,9 +656,12 @@ public class MetadataPendingAckStoreTest {
         CompletableFuture<Void> ack = ackStore.appendCumulativeAck(txnId, PositionFactory.create(3, 5));
         commitHeader(txnId);
 
-        ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+        CompletableFuture<Void> applied = ackStore.applyIfTerminal(txnId);
+        // The read of the header before this one has postponed the outcome
+        txnStore.getHeader(TxnIds.toKey(txnId)).get(5, TimeUnit.SECONDS);
         verify(handle, never()).commitTxn(any(), any(), anyLong());
         verify(handle, never()).abortTxn(any(), any(), anyLong());
+        assertThat(applied).isNotDone();
 
         if (appendSucceeds) {
             appending.complete(null);
@@ -671,6 +674,7 @@ public class MetadataPendingAckStoreTest {
             verify(handle, never()).commitTxn(any(), any(), anyLong());
             assertThat(ack).isCompletedExceptionally();
         }
+        applied.get(5, TimeUnit.SECONDS);
     }
 
     // ---- helpers ----------------------------------------------------------
