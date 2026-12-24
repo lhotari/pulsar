@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -113,6 +114,15 @@ public class PendingAckAbortDuringDispatchTest extends TransactionTestBase {
         }
     }
 
+    private static List<String> deadlockedThreads() {
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        long[] ids = threads.findDeadlockedThreads();
+        return ids == null ? List.of() : Arrays.stream(threads.getThreadInfo(ids))
+                .map(info -> info.getThreadName() + " waits for " + info.getLockName() + " held by "
+                        + info.getLockOwnerName())
+                .toList();
+    }
+
     @Test(timeOut = 120_000)
     public void testAbortWhileDispatcherAcknowledgesSkippedMessage() throws Exception {
         String topic = "persistent://" + NAMESPACE1 + "/abort-during-dispatch";
@@ -150,7 +160,7 @@ public class PendingAckAbortDuringDispatchTest extends TransactionTestBase {
 
         assertThat(filter.abortWaited.get(20, TimeUnit.SECONDS))
                 .as("The abort asked for the redelivery while the dispatcher was skipping the message").isTrue();
-        assertThat(abort).as("The abort, a timeout means a deadlock with the dispatcher")
+        assertThat(abort).as(() -> "The abort, deadlocked threads: " + deadlockedThreads())
                 .succeedsWithin(10, TimeUnit.SECONDS);
         Message<String> redelivered = consumer.receive(10, TimeUnit.SECONDS);
         assertThat(redelivered).isNotNull();
