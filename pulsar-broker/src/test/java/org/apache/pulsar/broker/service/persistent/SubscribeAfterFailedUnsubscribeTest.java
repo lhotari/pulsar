@@ -26,10 +26,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
@@ -90,7 +93,14 @@ public class SubscribeAfterFailedUnsubscribeTest extends MockedPulsarServiceBase
         Consumer<String> consumer = newConsumer(topic).subscribe();
         producer.send("first");
         producer.send("second");
-        consumer.acknowledge(consumer.receive(10, TimeUnit.SECONDS));
+        Message<String> first = consumer.receive(10, TimeUnit.SECONDS);
+        consumer.acknowledge(first);
+        // The client sends acks in groups, and an unsubscribe doesn't wait for them
+        MessageIdAdv firstId = (MessageIdAdv) first.getMessageId();
+        ManagedCursor cursor = ((PersistentSubscription) pulsar.getBrokerService().getTopicIfExists(topic).get()
+                .orElseThrow().getSubscription("sub")).getCursor();
+        Awaitility.await().untilAsserted(() -> assertThat(cursor.getPersistentMarkDeletedPosition())
+                .isEqualTo(PositionFactory.create(firstId.getLedgerId(), firstId.getEntryId())));
         AtomicBoolean failDelete = new AtomicBoolean(true);
         String cursorPath = "/managed-ledgers/" + TopicName.get(topic).getPersistenceNamingEncoding() + "/sub";
         mockZooKeeper.failConditional(Code.SESSIONEXPIRED, (op, path) ->
@@ -113,7 +123,7 @@ public class SubscribeAfterFailedUnsubscribeTest extends MockedPulsarServiceBase
         Consumer<String> connected = subscribing.get(30, TimeUnit.SECONDS);
         Message<String> msg = connected.receive(10, TimeUnit.SECONDS);
         assertThat(msg).isNotNull();
-        // The ack of the first message is part of the old position
+        // The first message was acknowledged before the unsubscribe
         assertThat(msg.getValue()).isEqualTo(repeatDelete ? "first" : "second");
     }
 
