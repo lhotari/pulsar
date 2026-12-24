@@ -1155,12 +1155,18 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 : CompletableFuture.completedFuture(null);
 
         return persistAborted
-                .thenCompose(__ -> persistWatermarkIfAdvanced().exceptionally(err -> {
+                .thenCompose(__ -> persistWatermarkIfAdvanced().exceptionallyCompose(err -> {
+                    if (FutureUtil.unwrapCompletionException(err)
+                            instanceof MetadataStoreException.BadVersionException) {
+                        // Another owner of the segment stored it. That one may not have applied the outcome yet, and
+                        // the coordinator announces it only as long as there are op records.
+                        return FutureUtil.failedFuture(err);
+                    }
                     // The outcome doesn't depend on it, and the next update stores it. If the op records stayed,
                     // nothing would delete them before the next load.
                     log.warn().attr("segment", segmentName).attr("txnId", txnIdKey).exception(err)
                             .log("Storing the watermark failed; the next update repeats it");
-                    return null;
+                    return CompletableFuture.completedFuture(null);
                 }))
                 .thenCompose(__ -> txnStore.deleteWriteOpsForSegmentAndTxn(segmentName, txnIdKey));
     }

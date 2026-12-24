@@ -24,6 +24,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
@@ -795,6 +797,75 @@ public class MetadataTransactionBufferTest {
         publish(tb, 20);
         Awaitility.await().untilAsserted(() -> assertThat(txnStore.getSegmentWatermark(SEGMENT).get().orElseThrow()
                 .value()).isEqualTo(new SegmentWatermark(10, 20)));
+    }
+
+    /** The op records of an ended txn are deleted, but the stored watermark is still the one from before it. */
+    @Test(dataProvider = "outcomeAndOtherOpenTxn")
+    public void reloadAfterFailedWatermarkWriteSeesTheOutcome(TxnState outcome, boolean otherOpen) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        TxnID other = new TxnID(1, 2);
+        createOpenHeader(txnId);
+        createOpenHeader(other);
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+        publish(tb, 20);
+        awaitLimitAndStoredWatermark(tb, PositionFactory.create(10, 20));
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        List<CompletableFuture<Position>> appends = new ArrayList<>();
+        appendAndAwaitSubmission(tb, txnId, appends, submitted);
+        confirm(submitted.get(0), 21);
+        if (otherOpen) {
+            appendAndAwaitSubmission(tb, other, appends, submitted);
+            confirm(submitted.get(1), 22);
+        }
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("injected")))
+                .when(spyStore).casSegmentWatermark(any(), any(), any());
+        endAndPublishEvent(txnId, outcome);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txnId)).isZero());
+        tb.closeAsync().get();
+        assertThat(storedWatermark()).isEqualTo(PositionFactory.create(10, 20));
+
+        MetadataTransactionBuffer reloaded = new MetadataTransactionBuffer(topic, txnStore);
+        reloaded.checkIfTBRecoverCompletely().get();
+
+        assertThat(reloaded.isTxnAborted(txnId, PositionFactory.create(10, 21)))
+                .isEqualTo(outcome == TxnState.ABORTED);
+        assertThat(reloaded.getMaxReadPosition())
+                .isEqualTo(otherOpen ? PositionFactory.create(10, 20) : ledger.getLastConfirmedEntry());
+        if (otherOpen) {
+            endAndPublishEvent(other, TxnState.COMMITTED);
+            awaitLimitAndStoredWatermark(reloaded, ledger.getLastConfirmedEntry());
+        }
+    }
+
+    @DataProvider
+    public Object[][] outcomeAndOtherOpenTxn() {
+        return new Object[][]{{TxnState.COMMITTED, false}, {TxnState.COMMITTED, true},
+                {TxnState.ABORTED, false}, {TxnState.ABORTED, true}};
+    }
+
+    /** Another owner has stored the watermark. It may still need the announcement of the outcome. */
+    @Test
+    public void opRecordsStayIfAnotherOwnerStoredTheWatermark() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        List<CompletableFuture<Position>> appends = new ArrayList<>();
+        appendAndAwaitSubmission(tb, txnId, appends, submitted);
+        confirm(submitted.get(0), 21);
+        clearInvocations(spyStore);
+        txnStore.casSegmentWatermark(SEGMENT, new SegmentWatermark(11, 0), Optional.of(-1L)).get();
+
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+
+        // It reads the record again after the failed write, as its last step
+        verify(spyStore, timeout(10_000)).getSegmentWatermark(SEGMENT);
+        verify(spyStore, after(200).never()).deleteWriteOpsForSegmentAndTxn(any(), any());
+        assertThat(writeOpsOf(txnId)).isOne();
     }
 
     @DataProvider
