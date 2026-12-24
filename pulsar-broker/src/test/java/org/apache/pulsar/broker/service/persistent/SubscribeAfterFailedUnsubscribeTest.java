@@ -76,8 +76,8 @@ public class SubscribeAfterFailedUnsubscribeTest extends MockedPulsarServiceBase
     }
 
     /**
-     * A new consumer waits instead of being connected without getting messages. It connects by itself once the delete is
-     * repeated, which starts a new subscription, or the topic is loaded again, which continues at the old position.
+     * A new consumer waits instead of being connected without getting messages. It connects by itself once the delete
+     * is repeated, which starts a new subscription, or the topic is loaded again, which continues at the old position.
      */
     @Test(dataProvider = "waysOut", timeOut = 60_000)
     public void newConsumerWaitsUntilDeleteIsRepeatedOrTopicIsLoadedAgain(boolean repeatDelete) throws Exception {
