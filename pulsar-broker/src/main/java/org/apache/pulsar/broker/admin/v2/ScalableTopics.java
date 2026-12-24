@@ -66,6 +66,7 @@ import org.apache.pulsar.broker.service.scalable.SegmentTopicStatsBuilder;
 import org.apache.pulsar.broker.topiclistlimit.TopicListing;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AuthAction;
@@ -872,6 +873,8 @@ public class ScalableTopics extends AdminResource {
             @ApiResponse(responseCode = "404", description = "Scalable topic doesn't exist"),
             @ApiResponse(responseCode = "409", description = "A migration to the scalable topic or a creation of it"
                     + " is in progress"),
+            @ApiResponse(responseCode = "412", description = "The topic has connected producers or consumers, and"
+                    + " force isn't set"),
             @ApiResponse(responseCode = "500", description = "Internal server error")})
     public void deleteScalableTopic(
             @Suspended final AsyncResponse asyncResponse,
@@ -915,7 +918,9 @@ public class ScalableTopics extends AdminResource {
                     // up segment topics and the schema they share (deleting a segment topic
                     // leaves the schema in place). The segments are read again after the
                     // release, to include those of a split that was still in flight.
-                    return resources().markScalableTopicDeletedAsync(tn)
+                    CompletableFuture<Void> precheck = force ? CompletableFuture.completedFuture(null)
+                            : checkNoConnectedClientsAsync(tn, optMd.get());
+                    return precheck.thenCompose(__ -> resources().markScalableTopicDeletedAsync(tn))
                             .thenCompose(__ -> releaseController(tn))
                             .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn, true))
                             .thenCompose(latest -> getAuthorizationService().removePermissionsAsync(tn)
@@ -958,6 +963,40 @@ public class ScalableTopics extends AdminResource {
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
+    }
+
+    /**
+     * As the delete of a regular topic without force does, refuse a topic with connected producers or consumers.
+     * Its segments would refuse their delete too, but by then the topic is marked as deleted.
+     */
+    private CompletableFuture<Void> checkNoConnectedClientsAsync(TopicName tn, ScalableTopicMetadata metadata) {
+        final PulsarAdmin admin;
+        try {
+            admin = pulsar().getAdminClient();
+        } catch (Exception e) {
+            return CompletableFuture.failedFuture(e);
+        }
+        List<CompletableFuture<Boolean>> connected = metadata.getSegments().values().stream()
+                .map(seg -> (seg.isLegacy()
+                        ? admin.topics().getStatsAsync(seg.legacyTopicName()).thenApply(stats ->
+                                !stats.getPublishers().isEmpty() || stats.getSubscriptions().values().stream()
+                                        .anyMatch(sub -> !sub.getConsumers().isEmpty()))
+                        : admin.scalableTopics().getSegmentStatsAsync(tn.toString(), seg.segmentId()).thenApply(stats ->
+                                !stats.getProducers().isEmpty() || stats.getSubscriptions().values().stream()
+                                        .anyMatch(sub -> !sub.getConsumers().isEmpty())))
+                        .exceptionallyCompose(ex -> isNotFound(ex) ? CompletableFuture.completedFuture(false)
+                                : CompletableFuture.failedFuture(ex)))
+                .toList();
+        return FutureUtil.waitForAll(connected).thenAccept(__ -> {
+            if (connected.stream().anyMatch(CompletableFuture::join)) {
+                throw new RestException(Response.Status.PRECONDITION_FAILED,
+                        "Scalable topic has connected producers or consumers: " + tn);
+            }
+        });
+    }
+
+    private static boolean isNotFound(Throwable ex) {
+        return FutureUtil.unwrapCompletionException(ex) instanceof PulsarAdminException.NotFoundException;
     }
 
     // --- Stats ---
