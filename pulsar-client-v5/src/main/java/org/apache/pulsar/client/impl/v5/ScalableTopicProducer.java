@@ -966,8 +966,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         result.whenComplete((__, ___) -> inFlightSends.remove(result));
         CompletableFuture<MessageId> settled = send.settled;
         if (settled != null) {
+            // Only this producer completes it, and then removes it.
             inFlightSends.add(settled);
-            settled.whenComplete((__, ___) -> inFlightSends.remove(settled));
         }
         if (send.txn != null && !registerWithTransaction(send)) {
             return;
@@ -1962,10 +1962,11 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     }
 
     /** Both get the actual result: the caller can have completed {@code future} with another one. */
-    private static void complete(CompletableFuture<MessageId> settled, CompletableFuture<MessageId> future,
-                                 MessageId messageId, Throwable failure) {
+    private void complete(CompletableFuture<MessageId> settled, CompletableFuture<MessageId> future,
+                          MessageId messageId, Throwable failure) {
         if (settled != null) {
             complete(settled, messageId, failure);
+            inFlightSends.remove(settled);
         }
         complete(future, messageId, failure);
     }
