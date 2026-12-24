@@ -480,6 +480,14 @@ public class TxnMetadataStore {
                 Optional.empty(), opts);
     }
 
+    /** @return the aborted-txn record of {@code (segment, txnId)} with its version, or empty if not present. */
+    public CompletableFuture<Optional<Versioned<AbortedTxnRecord>>> getAbortedTxn(String segment, String txnId) {
+        Set<Option> opts = Set.of(new Option.PartitionKey(TxnPaths.segmentKey(segment)));
+        return store.get(TxnPaths.segmentAbortedTxnPath(segment, txnId), opts)
+                .thenApply(opt -> opt.map(gr -> new Versioned<>(
+                        fromJson(gr.getValue(), AbortedTxnRecord.class), gr.getStat().getVersion())));
+    }
+
     /**
      * Stream all aborted-txn records for {@code segment} whose max position falls in
      * {@code [fromKeyInclusive, toKeyInclusive]} (use {@code null} on either bound for
