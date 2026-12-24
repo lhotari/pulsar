@@ -32,6 +32,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBufferProvider;
@@ -71,6 +72,8 @@ public class SegmentTransactionBufferRecoveryTest extends V5ClientBaseTest {
 
     private final List<String> received = new CopyOnWriteArrayList<>();
     private final AtomicBoolean stopped = new AtomicBoolean();
+    /** Completed when a recovery controlled by {@link #recoverWith} gets to the stage's read. */
+    private CompletableFuture<Void> reached;
     private TransactionBufferProvider originalProvider;
     private PulsarClient client;
     private String topic;
@@ -85,6 +88,7 @@ public class SegmentTransactionBufferRecoveryTest extends V5ClientBaseTest {
     public void createSegment() throws Exception {
         received.clear();
         stopped.set(false);
+        reached = new CompletableFuture<>();
         originalProvider = getPulsar().getTransactionBufferProvider();
         client = track(PulsarClient.builder()
                 .serviceUrl(getBrokerServiceUrl())
@@ -114,6 +118,7 @@ public class SegmentTransactionBufferRecoveryTest extends V5ClientBaseTest {
             admin.namespaces().unload(getNamespace());
 
             CompletableFuture<Void> consuming = consume();
+            assertThat(reached).as("the recovery's read of %s", held).succeedsWithin(Duration.ofSeconds(30));
             CompletableFuture<Void> published = CompletableFuture.runAsync(() -> publish("during", null));
             Awaitility.await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
                 assertThat(received).as("received while the recovery waits for %s", held).isEmpty();
@@ -160,8 +165,9 @@ public class SegmentTransactionBufferRecoveryTest extends V5ClientBaseTest {
             release.complete(null);
         }
 
-        Awaitility.await().untilAsserted(() -> assertThat(getTopicIfExists(segment).get(10, TimeUnit.SECONDS))
-                .as("the segment loaded again").isPresent());
+        // The failed load can still be there at first
+        Awaitility.await().untilAsserted(() -> assertThat(getTopicIfExists(segment)).as("the segment loaded again")
+                .succeedsWithin(Duration.ofSeconds(10)).satisfies(loaded -> assertThat(loaded).isPresent()));
         consume();
         assertOnlyThePlainMessageUntilTheCommit(open, "plain", "open");
     }
@@ -186,6 +192,26 @@ public class SegmentTransactionBufferRecoveryTest extends V5ClientBaseTest {
         publish("after", null);
         assertThat(loaded.getLastDispatchablePosition().get()).as("last position after a publish")
                 .isEqualTo(loaded.getManagedLedger().getLastConfirmedEntry());
+    }
+
+    @Test(timeOut = 90_000)
+    public void theTransactionsOutcomeIsAppliedWhileTheTopicsMonitorIsHeld() throws Exception {
+        // As by a search for the last position that ends meanwhile, and reads the buffer's max read position
+        Transaction open = client.newTransaction();
+        publish("open", open);
+        admin.namespaces().unload(getNamespace());
+        PersistentTopic loaded = (PersistentTopic) getTopicIfExists(segment).get(30, TimeUnit.SECONDS).orElseThrow();
+        assertThat(loaded.getMaxReadPosition()).isEqualTo(PositionFactory.EARLIEST);
+
+        synchronized (loaded) {
+            open.commit();
+            Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
+                    assertThat(CompletableFuture.supplyAsync(loaded::getMaxReadPosition))
+                            .as("max read position, from another thread").succeedsWithin(Duration.ofSeconds(5))
+                            .isEqualTo(loaded.getManagedLedger().getLastConfirmedEntry()));
+        }
+        consume();
+        Awaitility.await().untilAsserted(() -> assertThat(received).containsExactly("open"));
     }
 
     private static CompletableFuture<Void> done() {
@@ -253,13 +279,17 @@ public class SegmentTransactionBufferRecoveryTest extends V5ClientBaseTest {
             CompletableFuture<Void> gate = before.apply(generations.incrementAndGet());
             TxnMetadataStore store = txnStore();
             TxnMetadataStore controlled = spy(store);
+            Supplier<CompletableFuture<Void>> atGate = () -> {
+                reached.complete(null);
+                return gate;
+            };
             switch (stage) {
-                case WATERMARK -> doAnswer(call -> gate.thenCompose(__ ->
+                case WATERMARK -> doAnswer(call -> atGate.get().thenCompose(__ ->
                         store.getSegmentWatermark(call.getArgument(0)))).when(controlled).getSegmentWatermark(any());
-                case ABORTED_TXNS -> doAnswer(call -> gate.thenCompose(__ -> store.scanAbortedTxns(
+                case ABORTED_TXNS -> doAnswer(call -> atGate.get().thenCompose(__ -> store.scanAbortedTxns(
                         call.getArgument(0), call.getArgument(1), call.getArgument(2), call.getArgument(3))))
                         .when(controlled).scanAbortedTxns(any(), any(), any(), any());
-                case OPERATIONS -> doAnswer(call -> gate.thenCompose(__ -> store.listWritesBySegment(
+                case OPERATIONS -> doAnswer(call -> atGate.get().thenCompose(__ -> store.listWritesBySegment(
                         call.getArgument(0), call.getArgument(1)))).when(controlled).listWritesBySegment(any(), any());
                 default -> throw new IllegalArgumentException(stage.toString());
             }

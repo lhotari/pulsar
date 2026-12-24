@@ -36,6 +36,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -130,7 +132,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     private final boolean legacyAppend = TransactionBufferTrace.usesLegacyAppend(getClass(),
             MetadataTransactionBuffer.class);
-    /** Guards mutable state below. */
+    /**
+     * Guards mutable state below. The topic isn't called with it held: the topic takes its own monitor, and
+     * calls {@link #getMaxReadPosition} with that held.
+     */
     private final Object lock = new Object();
 
     /** In-memory per-txn state for txns this segment is involved in. */
@@ -158,7 +163,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     /**
      * Serialised chain for watermark-persist + op-record-cleanup. Each apply enqueues itself on the
-     * tail so we never have two in-flight watermark CASes racing.
+     * tail (see {@link #enqueueStateUpdate}) so we never have two in-flight watermark CASes racing.
      */
     private CompletableFuture<Void> stateTail = CompletableFuture.completedFuture(null);
 
@@ -336,9 +341,13 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             return FutureUtil.waitForAll(reads);
         })
         .thenAccept(__ -> {
+            boolean advanced;
             synchronized (lock) {
                 recovered = true;
-                recomputeMaxReadPositionLocked();
+                advanced = recomputeMaxReadPositionLocked();
+            }
+            if (advanced) {
+                maxReadPositionAdvanced();
             }
             // Terminal txns with leftover /txn/op records still need their outcome materialised and the
             // records cleaned up. That stores the watermark, so it can only start now that all open txns
@@ -756,6 +765,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             advanced = recomputeMaxReadPositionLocked();
         }
         if (advanced) {
+            maxReadPositionAdvanced();
             resetLastDispatchablePosition();
         }
     }
@@ -801,14 +811,26 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * watermark CAS.
      */
     private void enqueueApplyTerminal(String txnIdKey, TxnState newState) {
+        enqueueStateUpdate(() -> applyTerminalNow(txnIdKey, newState),
+                err -> log.warn().attr("segment", segmentName).attr("txnId", txnIdKey)
+                        .exception(err).log("Apply-terminal failed; will retry on next reconcile"));
+    }
+
+    /**
+     * Runs the update after the ones enqueued before it. Not to be called with {@link #lock} held: without an
+     * earlier update in progress, the update starts before this returns, and it calls the topic.
+     */
+    private void enqueueStateUpdate(Supplier<CompletableFuture<Void>> update, Consumer<Throwable> onFailure) {
+        CompletableFuture<Void> lockReleased = new CompletableFuture<>();
         synchronized (lock) {
-            stateTail = stateTail.thenCompose(__ -> applyTerminalNow(txnIdKey, newState))
+            stateTail = stateTail.thenCombine(lockReleased, (__, ___) -> null)
+                    .thenCompose(__ -> update.get())
                     .exceptionally(err -> {
-                        log.warn().attr("segment", segmentName).attr("txnId", txnIdKey)
-                                .exception(err).log("Apply-terminal failed; will retry on next reconcile");
+                        onFailure.accept(err);
                         return null;
                     });
         }
+        lockReleased.complete(null);
     }
 
     private CompletableFuture<Void> applyTerminalNow(String txnIdKey, TxnState newState) {
@@ -851,6 +873,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             txns.remove(txnIdKey);
         }
         if (advanced) {
+            maxReadPositionAdvanced();
             resetLastDispatchablePosition();
         }
         if (deleted) {
@@ -959,7 +982,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     // ---- maxReadPosition ---------------------------------------------------
 
-    /** Returns whether maxReadPosition moved forward. */
+    /** Returns whether maxReadPosition moved forward: {@link #maxReadPositionAdvanced} is to be called then. */
     private boolean recomputeMaxReadPositionLocked() {
         Position next;
         if (!recovered || recoveryDiscoveredOpen > 0) {
@@ -994,17 +1017,19 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }
         Position prev = maxReadPosition;
         maxReadPosition = next;
-        boolean advanced = next.compareTo(prev) > 0;
-        if (advanced && maxReadPositionCallBack != null) {
-            maxReadPositionCallBack.maxReadPositionMovedForward(prev, next);
+        return next.compareTo(prev) > 0;
+    }
+
+    /** Tells the topic that maxReadPosition moved forward. Not to be called with {@link #lock} held. */
+    private void maxReadPositionAdvanced() {
+        if (maxReadPositionCallBack != null) {
+            maxReadPositionCallBack.maxReadPositionMovedForward(null, getMaxReadPosition());
         }
-        return advanced;
     }
 
     /**
      * Makes the topic look up its last dispatchable position again, after maxReadPosition moved over entries
-     * that were hidden. Not to be called with {@link #lock} held: the topic takes its own monitor, and then
-     * this lock to read maxReadPosition.
+     * that were hidden. Not to be called with {@link #lock} held.
      */
     private void resetLastDispatchablePosition() {
         topic.updateLastDispatchablePosition(null);
@@ -1045,16 +1070,17 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         if (isMarkerMessage) {
             return;
         }
+        boolean advanced;
         synchronized (lock) {
-            recomputeMaxReadPositionLocked();
-            // Persist the new watermark if it advanced as a result of the non-txn append.
-            stateTail = stateTail.thenCompose(__ -> persistWatermarkIfAdvanced())
-                    .exceptionally(err -> {
-                        log.warn().attr("segment", segmentName).exception(err)
-                                .log("Watermark persist on normal publish failed; will retry");
-                        return null;
-                    });
+            advanced = recomputeMaxReadPositionLocked();
         }
+        if (advanced) {
+            maxReadPositionAdvanced();
+        }
+        // Persist the new watermark if it advanced as a result of the non-txn append.
+        enqueueStateUpdate(this::persistWatermarkIfAdvanced,
+                err -> log.warn().attr("segment", segmentName).exception(err)
+                        .log("Watermark persist on normal publish failed; will retry"));
         // Ignored by the topic when the position is above maxReadPosition, so it comes after the recomputation
         topic.updateLastDispatchablePosition(position);
     }
