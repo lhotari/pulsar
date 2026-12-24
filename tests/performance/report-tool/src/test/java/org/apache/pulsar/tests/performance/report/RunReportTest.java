@@ -1078,6 +1078,10 @@ public class RunReportTest {
                 + " \"messages\": 10}}, \"topics\": {\"scalable\": {}}}");
         assertThat(RunReport.consumerType(workload)).isEqualTo("stream consumers, cumulative acknowledgment after up"
                 + " to 10 messages, in a transaction");
+        assertThat(RunReport.consumerType(mapper.readTree("{\"applications\": {\"scalableConsumer\": \"stream\","
+                + " \"acknowledgmentBatch\": {\"mode\": \"plain\", \"messages\": 1}}, "
+                + "\"topics\": {\"scalable\": {}}}")))
+                .isEqualTo("stream consumers, cumulative acknowledgment after every message");
         JsonNode consumer = mapper.readTree("{\"applicationIndex\": 0, \"acknowledgmentBatch\":"
                 + " {\"failedCommits\": 0, \"measuredBatches\": 1000, \"measuredPartialBatches\": 3,"
                 + " \"measuredMessages\": 9990, \"lastMeasuredCommitEpochMs\": 11000,"
