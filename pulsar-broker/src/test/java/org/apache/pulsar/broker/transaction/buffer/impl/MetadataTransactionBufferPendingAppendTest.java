@@ -34,6 +34,7 @@ import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
@@ -281,6 +282,37 @@ public class MetadataTransactionBufferPendingAppendTest extends MockedBookKeeper
         assertThat(buffer.isTxnAborted(TXN, late)).isTrue();
         awaitStored(TXN);
         assertThat(abortedRecords()).containsExactly(TxnIds.toKey(TXN));
+    }
+
+    /** Another broker has fenced the ledger, and this one's topic isn't closed yet: the new owner stores the abort. */
+    @Test(dataProvider = "abortBeforeTheAppendFails")
+    public void abortWithEntryFailedByFencedLedgerIsLeftToTheNextOwner(boolean abortBefore) throws Exception {
+        append(OTHER_TXN).get();
+        bkc.promiseAfter(0);
+        CompletableFuture<Position> pending = appendAndAwaitPending(TXN, 1);
+        if (abortBefore) {
+            end(TXN, TxnState.ABORTED);
+            awaitAborted(1);
+        }
+
+        ledger.setFenced();
+        assertThatThrownBy(pending::get)
+                .hasCauseInstanceOf(ManagedLedgerException.ManagedLedgerFencedException.class);
+        if (!abortBefore) {
+            end(TXN, TxnState.ABORTED);
+            awaitAborted(1);
+        }
+
+        // Outcomes are stored one after the other
+        end(OTHER_TXN, TxnState.COMMITTED);
+        awaitStored(OTHER_TXN);
+        assertThat(operations(TXN)).as("operation records for the next owner").hasSize(1);
+        assertThat(abortedRecords()).isEmpty();
+    }
+
+    @DataProvider
+    public Object[][] abortBeforeTheAppendFails() {
+        return new Object[][]{{true}, {false}};
     }
 
     @Test
