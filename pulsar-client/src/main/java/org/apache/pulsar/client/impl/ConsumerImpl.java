@@ -3964,7 +3964,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             BitSetRecyclable bitSetRecyclable = BitSetRecyclable.create();
             bitSetRecyclable.set(0, messageIdAdv.getBatchSize());
             if (ackType == AckType.Cumulative) {
-                MessageIdAdvUtils.acknowledge(messageIdAdv, false);
                 bitSetRecyclable.clear(0, messageIdAdv.getBatchIndex() + 1);
             } else {
                 bitSetRecyclable.clear(messageIdAdv.getBatchIndex());
@@ -4077,7 +4076,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 bitSetRecyclable.set(0, messageIdAdv.getBatchSize());
                 messageIdData.setBatchSize(messageIdAdv.getBatchSize());
                 if (ackType == AckType.Cumulative) {
-                    MessageIdAdvUtils.acknowledge(messageIdAdv, false);
                     bitSetRecyclable.clear(0, messageIdAdv.getBatchIndex() + 1);
                 } else {
                     bitSetRecyclable.clear(messageIdAdv.getBatchIndex());
