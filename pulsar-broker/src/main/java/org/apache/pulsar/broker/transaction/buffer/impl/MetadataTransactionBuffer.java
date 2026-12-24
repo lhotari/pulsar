@@ -376,6 +376,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 }
                 recomputeMaxReadPositionLocked();
                 readable = maxReadPosition;
+                if (watermark != null) {
+                    // For the plain entries that the previous owner of the segment didn't cover any more: without this,
+                    // they could stay uncovered over any number of loads, and be hidden by a much later open txn
+                    requestWatermarkWriteLocked(false);
+                }
             }
             if (!readable.equals(PositionFactory.EARLIEST)) {
                 maxReadPositionAdvanced(readable);

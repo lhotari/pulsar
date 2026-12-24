@@ -560,6 +560,30 @@ public class MetadataTransactionBufferTest {
     }
 
     /** The watermark writes that the buffers created from now on schedule, for the test to run. */
+    @Test
+    public void loadWithPlainEntriesAboveTheWatermark_storesItWithoutAPublish() throws Exception {
+        List<Runnable> scheduled = captureScheduledWatermarkWrites();
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 3));
+        new MetadataTransactionBuffer(topic, txnStore).checkIfTBRecoverCompletely().get();
+        assertThat(scheduled).as("writes for a segment without a record").isEmpty();
+
+        txnStore.casSegmentWatermark(SEGMENT, new SegmentWatermark(10, 1), Optional.of(-1L)).get();
+        new MetadataTransactionBuffer(topic, txnStore).checkIfTBRecoverCompletely().get();
+        assertThat(scheduled).as("writes for the entries above the record").hasSize(1);
+        scheduled.remove(0).run();
+        Awaitility.await().untilAsserted(() ->
+                assertThat(storedWatermark()).isEqualTo(PositionFactory.create(10, 3)));
+
+        TxnID open = new TxnID(1, 1);
+        createOpenHeader(open);
+        txnStore.appendOp(TxnIds.toKey(open), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 4));
+        MetadataTransactionBuffer loadedAgain = new MetadataTransactionBuffer(topic, txnStore);
+        loadedAgain.checkIfTBRecoverCompletely().get();
+        assertThat(loadedAgain.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 3));
+        assertThat(scheduled).as("writes with an open transaction").isEmpty();
+    }
+
     private List<Runnable> captureScheduledWatermarkWrites() {
         captureTopicCloses();
         List<Runnable> scheduled = Collections.synchronizedList(new ArrayList<>());
