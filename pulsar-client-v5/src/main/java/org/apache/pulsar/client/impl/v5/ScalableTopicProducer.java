@@ -1186,8 +1186,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                                         new PulsarClientException.AlreadyClosedException("Producer already closed"));
                                 return;
                             }
-                        } catch (Exception e) {
-                            // Only this send fails; the chain stays healthy for the sends behind it.
+                        } catch (Throwable e) {
+                            // Only this send fails; the chain stays healthy for the sends behind it. Also for an
+                            // Error, such as one from a key/value schema, which encodes the value here: the send
+                            // was taken from the queue, so nothing else would fail it.
                             onSendFailure(queuedSend, routedSegmentId, e, isMessageRejected(e));
                             return;
                         }
@@ -2004,7 +2006,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 // The layout that dropped the segment may have looked for its queue before this one was added.
                 dropWaitingDispatch(segmentId, start);
             } else if (failedPrevious != null) {
-                // Keep a failed chain failed, including unexpected errors from a dispatch plugin.
+                // Keep a failed chain failed.
                 // This already-completed head invokes the callback outside dispatchLock.
                 var next = start;
                 failedPrevious.whenComplete((__, failure) -> next.head.completeExceptionally(failure));
