@@ -143,6 +143,10 @@ Means of three runs with each setting, at 30,000 msg/s to a scalable topic of 16
 | Publish latency, p50 | 2.5 ms | 2.9 ms |
 | Publish latency, p99 | 22 ms | 7 ms |
 
+The runs sent 1 million messages before the measurement. During a part of it, the bookies still had many page faults,
+and single adds took 30 ms or more, with both settings. In the seconds without such page faults, the p99 was 13 to 22 ms
+with 0 and about 6 ms with 1, so the difference doesn't come from them.
+
 Set `cluster.bookies.env.journalMaxGroupWaitMSec` to `0` to compare with runs from before the scenarios had the setting.
 
 The other setting stays different from the default: `journalSyncData` is `false`. A bookie then answers after the
