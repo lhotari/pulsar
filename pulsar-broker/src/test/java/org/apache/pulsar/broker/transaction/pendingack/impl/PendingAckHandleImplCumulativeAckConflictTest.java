@@ -70,9 +70,11 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
+import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.transaction.common.exception.TransactionConflictException;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -244,6 +246,38 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
 
         handle.individualAcknowledgeMessage(txn2, List.of(MutablePair.of(m0, 0), MutablePair.of(m1, 0)))
                 .get(10, TimeUnit.SECONDS);
+    }
+
+    /** The outcome of the first transaction waits for its ack, and the ack of the second one waits for the outcome. */
+    @Test(dataProvider = "ackTypes")
+    public void testNextTransactionAckAcceptedAfterAbortDuringAck(AckType ackType) throws Exception {
+        releaseReconcile.complete(null);
+        CompletableFuture<Stat> append = new CompletableFuture<>();
+        doReturn(append).when(gatingStore).appendOp(eq(txn1Key), any());
+        createOpenHeader(txn1);
+        CompletableFuture<Void> firstAck = acknowledge(ackType, txn1);
+        verify(gatingStore, timeout(10_000)).appendOp(eq(txn1Key), any());
+        endHeader(txn1, TxnState.ABORTED);
+
+        CompletableFuture<Void> nextAck = acknowledge(ackType, txn2);
+        verify(gatingStore, timeout(10_000)).getHeader(txn1Key);
+        assertThat(nextAck).isNotDone();
+
+        append.complete(null);
+
+        firstAck.get(10, TimeUnit.SECONDS);
+        nextAck.get(10, TimeUnit.SECONDS);
+    }
+
+    @DataProvider
+    public Object[][] ackTypes() {
+        return new Object[][] {{AckType.Individual}, {AckType.Cumulative}};
+    }
+
+    private CompletableFuture<Void> acknowledge(AckType ackType, TxnID txnID) {
+        Position m0 = PositionFactory.create(3, 0);
+        return ackType == AckType.Cumulative ? handle.cumulativeAcknowledgeMessage(txnID, List.of(m0))
+                : handle.individualAcknowledgeMessage(txnID, List.of(MutablePair.of(m0, 1)));
     }
 
     /** The header of the other transaction is read once, and only because of the conflict. */

@@ -451,12 +451,16 @@ public class MetadataPendingAckStoreTest {
             return CompletableFuture.completedFuture(null);
         }).when(handle).abortTxn(any(), any(), anyLong());
 
-        ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+        CompletableFuture<Void> applied = ackStore.applyIfTerminal(txnId);
+        // The read of the header before this one has postponed the outcome
+        txnStore.getHeader(TxnIds.toKey(txnId)).get(5, TimeUnit.SECONDS);
         releaseAppends.get(0).complete(null);
         ack1.get(5, TimeUnit.SECONDS);
         verify(handle, never()).abortTxn(any(), any(), anyLong());
+        assertThat(applied).isNotDone();
         releaseAppends.get(1).complete(null);
         ack2.get(5, TimeUnit.SECONDS);
+        applied.get(5, TimeUnit.SECONDS);
 
         Awaitility.await().untilAsserted(() -> {
             verify(handle).abortTxn(eq(txnId), any(), eq(0L));
@@ -486,16 +490,21 @@ public class MetadataPendingAckStoreTest {
         });
 
         CompletableFuture<Void> appendDone = CompletableFuture.runAsync(() -> append.complete(null));
+        CompletableFuture<Void> applied;
         try {
             assertThat(completing.await(5, TimeUnit.SECONDS)).isTrue();
             abortHeader(txnId);
-            ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+            applied = ackStore.applyIfTerminal(txnId);
+            // The read of the header before this one has postponed the outcome
+            txnStore.getHeader(TxnIds.toKey(txnId)).get(5, TimeUnit.SECONDS);
             verify(handle, never()).abortTxn(any(), any(), anyLong());
+            assertThat(applied).isNotDone();
         } finally {
             resume.complete(null);
         }
 
         appendDone.get(5, TimeUnit.SECONDS);
+        applied.get(5, TimeUnit.SECONDS);
         verify(handle).abortTxn(eq(txnId), any(), eq(0L));
     }
 

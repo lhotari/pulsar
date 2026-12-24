@@ -112,7 +112,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
      */
     private final Map<CompletableFuture<Void>, String> appendsInProgress = new HashMap<>();
     /** The outcomes that wait for the last append in progress of their txn. Guarded by {@link #lock}. */
-    private final Map<String, TxnState> postponedOutcomes = new HashMap<>();
+    private final Map<String, PostponedOutcome> postponedOutcomes = new HashMap<>();
     /** The txns with an ack that was confirmed to the client, or found by the recovery. Guarded by {@link #lock}. */
     private final Set<String> txnsWithConfirmedAcks = new HashSet<>();
 
@@ -120,6 +120,10 @@ public class MetadataPendingAckStore implements PendingAckStore {
     private volatile AutoCloseable eventSubscription;
     private volatile PendingAckHandleImpl handle;
     private volatile boolean closed;
+
+    /** The future completes once the outcome has been applied. */
+    private record PostponedOutcome(TxnState state, CompletableFuture<Void> applied) {
+    }
 
     public MetadataPendingAckStore(PersistentSubscription subscription, TxnMetadataStore txnStore, Timer timer) {
         this.subscription = subscription;
@@ -273,7 +277,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
             } else {
                 appended.complete(null);
             }
-            TxnState postponedOutcome;
+            PostponedOutcome postponedOutcome;
             synchronized (lock) {
                 appendsInProgress.remove(appended);
                 if (err == null) {
@@ -284,7 +288,8 @@ public class MetadataPendingAckStore implements PendingAckStore {
                         && !appendsInProgress.containsValue(txnIdKey) ? postponedOutcomes.remove(txnIdKey) : null;
             }
             if (postponedOutcome != null) {
-                applyTerminal(txnIdKey, postponedOutcome);
+                FutureUtil.completeAfter(postponedOutcome.applied(),
+                        applyTerminal(txnIdKey, postponedOutcome.state()));
             }
         });
         return appended;
@@ -408,8 +413,8 @@ public class MetadataPendingAckStore implements PendingAckStore {
      * abort that has already released the message would make it remove the entry of the redelivered message. For a
      * commit, it isn't known before whether an ack gets confirmed.
      *
-     * @return a future that completes once the handle has applied the state, the one of the apply in progress if
-     *         another caller is already applying it, or a completed one if the state is postponed
+     * @return a future that completes once the handle has applied the state, also if it is postponed, or the one of the
+     *         apply in progress if another caller is already applying it
      */
     private CompletableFuture<Void> applyTerminal(String txnIdKey, TxnState state) {
         CompletableFuture<Void> applied = new CompletableFuture<>();
@@ -425,8 +430,8 @@ public class MetadataPendingAckStore implements PendingAckStore {
                 return applying;
             }
             if (appendsInProgress.containsValue(txnIdKey)) {
-                postponedOutcomes.put(txnIdKey, state);
-                return CompletableFuture.completedFuture(null);
+                return postponedOutcomes.computeIfAbsent(txnIdKey,
+                        __ -> new PostponedOutcome(state, new CompletableFuture<>())).applied();
             }
             if (!openTxns.remove(txnIdKey)) {
                 return CompletableFuture.completedFuture(null);
