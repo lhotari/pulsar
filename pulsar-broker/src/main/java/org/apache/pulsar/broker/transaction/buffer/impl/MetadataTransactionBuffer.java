@@ -186,6 +186,17 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      */
     private boolean handingOver;
 
+    /**
+     * Failures of appends that the ledger reported while this thread held {@link #lock}. When the ledger's
+     * executor rejects an append, the ledger also fails the ones queued before it, in the thread that submits
+     * the rejected one. Their callbacks call the topic, so they run once the lock is released. Guarded by
+     * {@link #lock}.
+     */
+    private final ArrayDeque<Runnable> deferredFailures = new ArrayDeque<>();
+
+    /** The callback of the last non-transactional publish, which is the topic for all of them. */
+    private volatile PlainPublishCallback plainPublishCallback;
+
     /** A retryable pre-ledger failure retires this topic generation before a higher sequence can land. */
     private Throwable publishFailure;
 
@@ -692,6 +703,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      */
     private void appendToLedgerIfOpen(TxnAppend append) {
         Throwable failure = null;
+        List<Runnable> deferred;
         PublishTrace trace = append.trace;
         long start = PublishTrace.now(trace);
         synchronized (lock) {
@@ -718,7 +730,9 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     failure = e;
                 }
             }
+            deferred = takeDeferredFailuresLocked();
         }
+        runDeferredFailures(deferred);
         if (failure != null) {
             // Only this append fails: the ones behind it still go to the ledger.
             append.result.completeExceptionally(failure);
@@ -734,14 +748,74 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
             @Override
             public void addFailed(ManagedLedgerException exception, Object ctx) {
-                result.completeExceptionally(exception);
+                failOutsideLock(() -> result.completeExceptionally(exception));
             }
         }, context);
     }
 
+    private void failOutsideLock(Runnable failure) {
+        if (Thread.holdsLock(lock)) {
+            deferredFailures.add(failure);
+        } else {
+            failure.run();
+        }
+    }
+
+    /** The {@link #deferredFailures}, to run after releasing the lock. */
+    private List<Runnable> takeDeferredFailuresLocked() {
+        if (deferredFailures.isEmpty()) {
+            return List.of();
+        }
+        List<Runnable> failures = new ArrayList<>(deferredFailures);
+        deferredFailures.clear();
+        return failures;
+    }
+
+    private void runDeferredFailures(List<Runnable> failures) {
+        for (Runnable failure : failures) {
+            try {
+                failure.run();
+            } catch (Throwable t) {
+                log.warn().attr("segment", segmentName).exception(t).log("Failed to report a failed append");
+            }
+        }
+    }
+
+    /** Calls the publisher's callback, but not with {@link #lock} held when the append failed. */
+    private final class PlainPublishCallback implements AsyncCallbacks.AddEntryCallback {
+        private final AsyncCallbacks.AddEntryCallback publisher;
+
+        PlainPublishCallback(AsyncCallbacks.AddEntryCallback publisher) {
+            this.publisher = publisher;
+        }
+
+        @Override
+        public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+            publisher.addComplete(position, entryData, ctx);
+        }
+
+        @Override
+        public void addFailed(ManagedLedgerException exception, Object ctx) {
+            failOutsideLock(() -> publisher.addFailed(exception, ctx));
+        }
+    }
+
+    private PlainPublishCallback plainPublishCallback(AsyncCallbacks.AddEntryCallback publisher) {
+        PlainPublishCallback callback = plainPublishCallback;
+        if (callback == null || callback.publisher != publisher) {
+            callback = new PlainPublishCallback(publisher);
+            plainPublishCallback = callback;
+        }
+        return callback;
+    }
+
     @Override
     public void addEntryInPublishOrder(ManagedLedger ledger, ByteBuf headersAndPayload, int numberOfMessages,
-                                       AsyncCallbacks.AddEntryCallback callback, Object ctx) {
+                                       AsyncCallbacks.AddEntryCallback publisher, Object ctx) {
+        AsyncCallbacks.AddEntryCallback callback = plainPublishCallback(publisher);
+        List<Runnable> deferred = List.of();
+        RuntimeException rejection = null;
+        boolean submitted = false;
         PublishTrace trace = PublishTrace.from(ctx);
         long lockStart = PublishTrace.now(trace);
         synchronized (lock) {
@@ -750,13 +824,26 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             if (pendingPublishes.isEmpty() && !handingOver && publishFailure == null && !closed) {
                 // Keep the healthy path allocation-free. Hand it over under the same lock the
                 // publishes are queued under, so a newer publish cannot pass it.
-                ledger.asyncAddEntry(headersAndPayload, numberOfMessages, callback, ctx);
-                return;
+                submitted = true;
+                try {
+                    ledger.asyncAddEntry(headersAndPayload, numberOfMessages, callback, ctx);
+                } catch (RuntimeException e) {
+                    rejection = e;
+                }
+                deferred = takeDeferredFailuresLocked();
+            } else {
+                headersAndPayload.retain();
+                pendingPublishes.add(new PlainPublish(ledger, headersAndPayload, numberOfMessages, callback, ctx));
             }
-            headersAndPayload.retain();
-            pendingPublishes.add(new PlainPublish(ledger, headersAndPayload, numberOfMessages, callback, ctx));
         }
-        handOverPendingPublishes();
+        if (!submitted) {
+            handOverPendingPublishes();
+            return;
+        }
+        runDeferredFailures(deferred);
+        if (rejection != null) {
+            throw rejection;
+        }
     }
 
     /** Tracks the position of an append, or null when it failed. */

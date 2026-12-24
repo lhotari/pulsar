@@ -664,6 +664,70 @@ public class MetadataTransactionBufferTest {
         assertThat(blocked).as("calls of the topic with the buffer's lock held").isEmpty();
     }
 
+    @DataProvider
+    public Object[][] queuedAndRejectedAppends() {
+        return new Object[][] {{true, true}, {true, false}, {false, true}, {false, false}};
+    }
+
+    @Test(dataProvider = "queuedAndRejectedAppends", timeOut = 60_000)
+    public void appendFailedByTheRejectionOfAnother_isReportedWithoutTheLockHeld(boolean queuedIsTxn,
+                                                                                boolean rejectedIsTxn)
+            throws Exception {
+        // When the ledger's executor rejects an append, the ledger fails the ones queued before it in the thread that
+        // submits the rejected one, which holds the buffer's lock. The publisher's callback takes the topic's monitor.
+        TxnID txn = new TxnID(1, 1);
+        createOpenHeader(txn);
+        List<String> blocked = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<MetadataTransactionBuffer> buffer = new AtomicReference<>();
+        Consumer<String> readFromAnotherThread = call -> {
+            try {
+                CompletableFuture.supplyAsync(() -> buffer.get().getMaxReadPosition()).get(5, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                blocked.add(call);
+            }
+        };
+        when(topic.getMaxReadPositionCallBack()).thenReturn((from, to) -> {
+            if (buffer.get() != null) {
+                readFromAnotherThread.accept("topic");
+            }
+        });
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        buffer.set(tb);
+        AtomicReference<AsyncCallbacks.AddEntryCallback> queued = new AtomicReference<>();
+        doAnswer(inv -> queueFirstAndRejectSecond(queued, inv.getArgument(1)))
+                .when(ledger).asyncAddEntry(any(ByteBuf.class), any(), any());
+        doAnswer(inv -> queueFirstAndRejectSecond(queued, inv.getArgument(2)))
+                .when(ledger).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
+
+        CompletableFuture<Position> first = queuedIsTxn ? tb.appendBufferToTxn(txn, 0, payload("queued"))
+                : addPlainEntry(tb, payload("queued"));
+        CompletableFuture<Position> reported = first.whenComplete((__, ___) -> readFromAnotherThread.accept("queued"));
+        Awaitility.await().untilAsserted(() -> assertThat(queued.get()).isNotNull());
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 1));
+        if (rejectedIsTxn) {
+            assertThat(tb.appendBufferToTxn(txn, 1, payload("rejected"))
+                    .whenComplete((__, ___) -> readFromAnotherThread.accept("rejected")))
+                    .failsWithin(Duration.ofSeconds(20));
+        } else {
+            assertThatThrownBy(() -> addPlainEntry(tb, payload("rejected")))
+                    .isInstanceOf(RejectedExecutionException.class);
+        }
+
+        assertThat(reported).failsWithin(Duration.ofSeconds(20));
+        assertThat(blocked).as("calls with the buffer's lock held").isEmpty();
+    }
+
+    private static Void queueFirstAndRejectSecond(AtomicReference<AsyncCallbacks.AddEntryCallback> queued,
+                                                  AsyncCallbacks.AddEntryCallback callback) {
+        if (queued.compareAndSet(null, callback)) {
+            return null;
+        }
+        RejectedExecutionException rejection = new RejectedExecutionException("injected");
+        queued.get().addFailed(new ManagedLedgerException("rejected", rejection), null);
+        throw rejection;
+    }
+
     @Test(timeOut = 60_000)
     public void watermarkStaysBelowAnOpenTxnWhoseAppendIsStillReturning() throws Exception {
         // While the append of the open txn's first entry is still in the call, a later txn's entry and a plain one go
