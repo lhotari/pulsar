@@ -139,10 +139,10 @@ public class SubscriptionCoordinatorMetricsTest {
         coordinator.markSegmentsDrained(Set.of(0L));
         assertStats(coordinator, 2, 0, 0, 0);
         coordinator.markSegmentsDrained(Set.of(0L));
-        coordinator.unregisterConsumer("unknown", 99).join();
-        coordinator.unregisterConsumer("c1", 99).join();
-        coordinator.unregisterConsumer("c2", 2).join();
-        coordinator.unregisterConsumer("c1", 1).join();
+        coordinator.unregisterConsumer("unknown", 99, cnxOf(coordinator, "unknown")).join();
+        coordinator.unregisterConsumer("c1", 99, cnxOf(coordinator, "c1")).join();
+        coordinator.unregisterConsumer("c2", 2, cnxOf(coordinator, "c2")).join();
+        coordinator.unregisterConsumer("c1", 1, cnxOf(coordinator, "c1")).join();
         assertStats(coordinator, 0, 0, 0, 0);
         assertThat(rebalances).containsExactly(RebalanceReason.CONSUMER_JOIN,
                 RebalanceReason.CONSUMER_JOIN, RebalanceReason.LAYOUT_CHANGE,
@@ -219,7 +219,7 @@ public class SubscriptionCoordinatorMetricsTest {
         CompletableFuture<Void> deletion = new CompletableFuture<>();
         when(resources.unregisterConsumerAsync(any(), anyString(), anyString())).thenReturn(deletion);
         CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> leaving =
-                coordinator.unregisterConsumer("c1", 1);
+                coordinator.unregisterConsumer("c1", 1, cnxOf(coordinator, "c1"));
         assertThat(leaving).isNotDone();
         assertStats(coordinator, 1, 0, 0, 0);
         assertThat(rebalances).containsExactly(RebalanceReason.CONSUMER_JOIN);
@@ -237,7 +237,7 @@ public class SubscriptionCoordinatorMetricsTest {
         CompletableFuture<Void> deletion = new CompletableFuture<>();
         when(resources.unregisterConsumerAsync(any(), anyString(), anyString())).thenReturn(deletion);
         CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> leaving =
-                coordinator.unregisterConsumer("c1", 1);
+                coordinator.unregisterConsumer("c1", 1, cnxOf(coordinator, "c1"));
 
         coordinator.close();
         deletion.complete(null);
@@ -348,7 +348,7 @@ public class SubscriptionCoordinatorMetricsTest {
         register(coordinator, "c1", 1);
         when(resources.unregisterConsumerAsync(any(), anyString(), anyString()))
                 .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("unregister failed")));
-        assertThat(coordinator.unregisterConsumer("c1", 1)).isCompletedExceptionally();
+        assertThat(coordinator.unregisterConsumer("c1", 1, cnxOf(coordinator, "c1"))).isCompletedExceptionally();
         assertStats(coordinator, 1, 0, 0, 0);
         assertThat(rebalances).containsExactly(RebalanceReason.CONSUMER_JOIN);
     }
@@ -407,8 +407,8 @@ public class SubscriptionCoordinatorMetricsTest {
         CompletableFuture<Void> secondDelete = new CompletableFuture<>();
         when(resources.unregisterConsumerAsync(any(), anyString(), anyString()))
                 .thenReturn(firstDelete).thenReturn(secondDelete);
-        var firstLeave = coordinator.unregisterConsumer("c1", 1);
-        var secondLeave = coordinator.unregisterConsumer("c1", 1);
+        var firstLeave = coordinator.unregisterConsumer("c1", 1, cnxOf(coordinator, "c1"));
+        var secondLeave = coordinator.unregisterConsumer("c1", 1, cnxOf(coordinator, "c1"));
         firstDelete.complete(null);
         secondDelete.complete(null);
         assertThat(firstLeave).isCompleted();
@@ -452,5 +452,11 @@ public class SubscriptionCoordinatorMetricsTest {
                                     long disconnected, long blocked) {
         assertThat(coordinator.consumerStats()).as("coordinator consumer and ancestor-blocking snapshot")
                 .isEqualTo(new ConsumerStats(active, idle, disconnected, blocked));
+    }
+
+    /** The connection that the consumer is attached to. */
+    private static TransportCnx cnxOf(SubscriptionCoordinator coordinator, String consumerName) {
+        return coordinator.getConsumers().stream().filter(c -> c.getConsumerName().equals(consumerName))
+                .map(ConsumerSession::getCnx).findFirst().orElse(null);
     }
 }

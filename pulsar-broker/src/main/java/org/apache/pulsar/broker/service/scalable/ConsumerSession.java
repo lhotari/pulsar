@@ -67,6 +67,9 @@ public class ConsumerSession {
     @Getter
     private volatile boolean connected;
 
+    /** Whether the consumer asked to leave. The session stays if deleting its registration fails then. */
+    private volatile boolean leaving;
+
     /** Scheduled eviction task, non-null only while disconnected and within grace period. */
     @Getter
     private volatile ScheduledFuture<?> graceTimer;
@@ -123,7 +126,25 @@ public class ConsumerSession {
         this.consumerId = consumerId;
         this.cnx = cnx;
         this.connected = true;
+        this.leaving = false;
         cancelGraceTimer();
+    }
+
+    /** Whether this is the session of the consumer {@code consumerId} of {@code cnx}, which may have dropped since. */
+    synchronized boolean isAttachment(long consumerId, TransportCnx cnx) {
+        return this.consumerId == consumerId && (this.cnx == null || this.cnx == cnx);
+    }
+
+    synchronized void markLeaving() {
+        this.leaving = true;
+    }
+
+    /**
+     * Whether the consumer is still there: it hasn't asked to leave, and its connection is open. The session of a
+     * consumer that asked to leave stays connected if deleting its registration failed.
+     */
+    synchronized boolean isInUse() {
+        return connected && !leaving && cnx != null && cnx.isActive();
     }
 
     /**

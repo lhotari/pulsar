@@ -60,6 +60,7 @@ import org.apache.pulsar.broker.resources.ScalableTopicMetadata.PendingLayoutTra
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.AbstractReplicator;
 import org.apache.pulsar.broker.service.BrokerService;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -2005,6 +2006,12 @@ public class ScalableTopicController {
     private CompletableFuture<ConsumerAssignment> registerConsumerInOrder(
             String subscription, String consumerName, long consumerId, ScalableConsumerType consumerType,
             TransportCnx cnx) {
+        if (!cnx.isActive()) {
+            // It closed while the subscribe was authorized. Its close has been reported already, so nothing would end
+            // this registration, and the consumer may have registered again on another connection.
+            return CompletableFuture.failedFuture(new BrokerServiceException.ConnectionClosedException(
+                    "The connection of consumer " + consumerName + " closed before it was registered"));
+        }
         SubscriptionCoordinator coordinator;
         synchronized (this) {
             // Under the monitor: stopping to serve in between would miss the coordinator.
@@ -2039,14 +2046,14 @@ public class ScalableTopicController {
      * persisted session entry and rebalances remaining consumers.
      */
     public CompletableFuture<Void> unregisterConsumer(String subscription, String consumerName,
-                                                      long consumerId) {
+                                                      long consumerId, TransportCnx cnx) {
         checkLeader();
         return serializeSessionChange(() -> {
             SubscriptionCoordinator coordinator = subscriptions.get(subscription);
             if (coordinator == null) {
                 return CompletableFuture.completedFuture(null);
             }
-            return coordinator.unregisterConsumer(consumerName, consumerId)
+            return coordinator.unregisterConsumer(consumerName, consumerId, cnx)
                     .thenCompose(__ -> retireEmptyCoordinator(subscription, coordinator));
         });
     }
@@ -2123,13 +2130,13 @@ public class ScalableTopicController {
 
     /**
      * Delete a subscription from the scalable topic. Removes the subscription from every segment
-     * topic, unregisters any in-memory consumers on this leader, and deletes the persisted
+     * topic, unregisters its disconnected consumers on this leader, and deletes the persisted
      * {@code SubscriptionMetadata} (and all its consumer registration children).
      *
-     * <p>First, it checks the segments for consumers that are attached to the subscription. If it finds one, it fails
-     * with {@code 412 Precondition Failed}. If the check fails, so does the delete. This attempt hasn't started to
-     * delete then. The check doesn't find members of a CHECKPOINT group, nor STREAM members without a segment. They are
-     * unregistered without being told.
+     * <p>First, it checks for connected consumers: the registered ones, and those attached to a segment. If it finds
+     * one, it fails with {@code 412 Precondition Failed}. If the check fails, so does the delete. This attempt hasn't
+     * started to delete then. A registered consumer that has lost its connection or asked to leave doesn't count,
+     * nor does one restored after a change of the leader, until it registers again.
      *
      * <p>A segment topic or a segment's subscription that doesn't exist counts as deleted. Any other failure of a
      * segment fails the delete once the other segments are done. The subscription may then be partly deleted: on a
@@ -2144,6 +2151,8 @@ public class ScalableTopicController {
         return serializeSubscriptionMutation(operationTerm -> {
             SegmentLayout layout = currentLayout;
             SubscriptionCoordinator coordinator = subscriptions.get(subscription);
+            // Consumers can't register while this runs, so checking the sessions once is enough.
+            checkNoConnectedSessions(coordinator, subscription);
             return checkNoConsumersOnSegments(layout, subscription)
                     .thenCompose(__ -> {
                         // The next leader may have changed the layout, and registered consumers.
@@ -2182,8 +2191,24 @@ public class ScalableTopicController {
     }
 
     /**
+     * Fails if a registered consumer is connected. The segments can't tell: they have no consumer of a CHECKPOINT
+     * group, nor of a STREAM member without a segment.
+     */
+    private void checkNoConnectedSessions(SubscriptionCoordinator coordinator, String subscription) {
+        if (coordinator == null) {
+            return;
+        }
+        for (ConsumerSession session : coordinator.getConsumers()) {
+            if (session.isInUse()) {
+                throw new RestException(Response.Status.PRECONDITION_FAILED, "Subscription " + subscription + " of "
+                        + topicName + " has the connected consumer " + session.getConsumerName());
+            }
+        }
+    }
+
+    /**
      * Fails if a consumer is attached to the subscription on any segment. The sessions of this controller can't tell:
-     * QUEUE consumers don't register, and a disconnected STREAM consumer stays registered during its grace period.
+     * QUEUE consumers don't register.
      */
     private CompletableFuture<Void> checkNoConsumersOnSegments(SegmentLayout layout, String subscription) {
         CompletableFuture<?>[] futures = layout.getAllSegments().values().stream()

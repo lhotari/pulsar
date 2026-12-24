@@ -137,7 +137,7 @@ public class SubscriptionCoordinatorTest {
         coordinator.registerConsumer("consumer-2", 2L, mock(TransportCnx.class)).get();
 
         Map<ConsumerSession, ConsumerAssignment> result =
-                coordinator.unregisterConsumer("consumer-2", 2L).get();
+                coordinator.unregisterConsumer("consumer-2", 2L, cnxOf(coordinator, "consumer-2")).get();
 
         assertEquals(result.size(), 1);
         assertEquals(findByName(result, "consumer-1").assignedSegments().size(), 4);
@@ -471,7 +471,7 @@ public class SubscriptionCoordinatorTest {
     public void testEmptyAfterAllConsumersRemoved() throws Exception {
         coordinator.registerConsumer("consumer-1", 1L, mock(TransportCnx.class)).get();
         Map<ConsumerSession, ConsumerAssignment> result =
-                coordinator.unregisterConsumer("consumer-1", 1L).get();
+                coordinator.unregisterConsumer("consumer-1", 1L, cnxOf(coordinator, "consumer-1")).get();
 
         assertTrue(result.isEmpty());
         assertTrue(coordinator.getConsumers().isEmpty());
@@ -883,17 +883,18 @@ public class SubscriptionCoordinatorTest {
      */
     @Test
     public void testUnregisterWithStaleConsumerIdKeepsRejoinedSession() throws Exception {
-        coordinator.registerConsumer("c1", 1L, mock(TransportCnx.class)).get();
+        TransportCnx departed = mock(TransportCnx.class);
+        coordinator.registerConsumer("c1", 1L, departed).get();
         // Same-name rejoin: the reconnect branch attaches the new id to the existing session.
         coordinator.registerConsumer("c1", 2L, mock(TransportCnx.class)).get();
 
         // The departed consumer's leave (id 1) arrives after the rejoin: no-op.
-        coordinator.unregisterConsumer("c1", 1L).get();
+        coordinator.unregisterConsumer("c1", 1L, departed).get();
         assertEquals(coordinator.getConsumers().size(), 1,
                 "a stale-id leave must not remove the rejoined session");
 
         // A leave with the live id removes it.
-        coordinator.unregisterConsumer("c1", 2L).get();
+        coordinator.unregisterConsumer("c1", 2L, cnxOf(coordinator, "c1")).get();
         assertEquals(coordinator.getConsumers().size(), 0);
     }
 
@@ -920,5 +921,11 @@ public class SubscriptionCoordinatorTest {
         return assignment.assignedSegments().stream()
                 .map(ConsumerAssignment.AssignedSegment::segmentId)
                 .toList();
+    }
+
+    /** The connection that the consumer is attached to. */
+    private static TransportCnx cnxOf(SubscriptionCoordinator coordinator, String consumerName) {
+        return coordinator.getConsumers().stream().filter(c -> c.getConsumerName().equals(consumerName))
+                .map(ConsumerSession::getCnx).findFirst().orElse(null);
     }
 }
