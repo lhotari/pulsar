@@ -82,6 +82,7 @@ import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.broker.service.TransportCnx;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.ScalableTopics;
@@ -1035,6 +1036,91 @@ public class ScalableTopicControllerTest {
         controller.deleteSubscription("sub-a").get();
         // After delete, the persisted consumer entries should be gone.
         assertEquals(resources.listConsumersAsync(topicName, "sub-a").get().size(), 0);
+    }
+
+    /**
+     * One segment fails: the delete reports it, and keeps the subscription and its consumers registered, so that a
+     * repeated delete finds it, also on a new leader.
+     */
+    @Test
+    public void testDeleteSubscriptionReportsFailedSegmentAndCanBeRepeated() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+        String failing = backingTopicOf(1);
+        PulsarAdminException failure = new PulsarAdminException("cursor delete failed");
+        when(scalableTopics.deleteSegmentSubscriptionAsync(failing, "sub-a"))
+                .thenReturn(FutureUtil.failedFuture(failure));
+
+        assertThatThrownBy(() -> controller.deleteSubscription("sub-a").get())
+                .isInstanceOf(ExecutionException.class)
+                .hasMessageContaining("repeat the delete to complete it: cursor delete failed")
+                .hasRootCause(failure);
+        // The other segments aren't skipped.
+        verify(scalableTopics, times(INITIAL_SEGMENTS)).deleteSegmentSubscriptionAsync(anyString(), eq("sub-a"));
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).containsExactly("c1");
+
+        when(scalableTopics.deleteSegmentSubscriptionAsync(failing, "sub-a"))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        controller.close().get();
+        controller = newController(topicName);
+        controller.initialize().get();
+        controller.deleteSubscription("sub-a").get();
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isEmpty();
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).isEmpty();
+    }
+
+    /** Nothing may change if a consumer is attached to one segment: the other segments would lose their position. */
+    @Test
+    public void testDeleteSubscriptionRefusedWithConsumerOnSegment() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.QUEUE).get();
+        SegmentTopicStats.SubscriptionStats subscription = new SegmentTopicStats.SubscriptionStats();
+        subscription.getConsumers().add(new SegmentTopicStats.ConsumerStats());
+        SegmentTopicStats stats = segmentTopicStats();
+        stats.getSubscriptions().put("sub-a", subscription);
+        when(scalableTopics.getSegmentStatsAsync(topicName.toString(), 1L))
+                .thenReturn(CompletableFuture.completedFuture(stats));
+
+        assertThatThrownBy(() -> controller.deleteSubscription("sub-a").get())
+                .cause()
+                .isInstanceOfSatisfying(RestException.class,
+                        e -> assertThat(e.getResponse().getStatus()).isEqualTo(412));
+
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+    }
+
+    /** A segment that can't tell its consumers fails the delete before anything is deleted. */
+    @Test
+    public void testDeleteSubscriptionFailsWithoutChangeIfConsumersUnknown() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.QUEUE).get();
+        when(scalableTopics.getSegmentStatsAsync(topicName.toString(), 1L))
+                .thenReturn(FutureUtil.failedFuture(new PulsarAdminException("segment not available")));
+
+        assertThatThrownBy(() -> controller.deleteSubscription("sub-a").get())
+                .hasMessageContaining("segment not available");
+
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+    }
+
+    @Test
+    public void testDeleteSubscriptionMissingOnSegment() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        PulsarAdminException notFound = new PulsarAdminException.NotFoundException(
+                new RuntimeException("not found"), "not found", 404);
+        when(scalableTopics.getSegmentStatsAsync(topicName.toString(), 1L))
+                .thenReturn(FutureUtil.failedFuture(notFound));
+        when(scalableTopics.deleteSegmentSubscriptionAsync(backingTopicOf(1), "sub-a"))
+                .thenReturn(FutureUtil.failedFuture(notFound));
+
+        controller.deleteSubscription("sub-a").get();
+
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isEmpty();
     }
 
     // --- splitSegment / mergeSegments ---

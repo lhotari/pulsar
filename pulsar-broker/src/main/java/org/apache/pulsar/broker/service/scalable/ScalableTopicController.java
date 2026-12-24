@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service.scalable;
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
 import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
+import jakarta.ws.rs.core.Response;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -61,6 +62,7 @@ import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
@@ -2119,21 +2121,70 @@ public class ScalableTopicController {
     }
 
     /**
-     * Delete a subscription from the scalable topic. Unregisters any in-memory consumers on
-     * this leader, deletes the persisted {@code SubscriptionMetadata} (and all its consumer
-     * registration children), and removes the subscription from every segment topic.
+     * Delete a subscription from the scalable topic. Removes the subscription from every segment
+     * topic, unregisters any in-memory consumers on this leader, and deletes the persisted
+     * {@code SubscriptionMetadata} (and all its consumer registration children).
+     *
+     * <p>Fails with {@code 412 Precondition Failed}, without having changed anything, if a consumer is attached to
+     * the subscription on any segment. It also fails without a change if a segment can't tell its consumers. A
+     * consumer that attaches after this check makes its segment refuse the delete, which is a failure like any other.
+     *
+     * <p>A segment topic or a segment's subscription that doesn't exist counts as deleted. Any other failure of a
+     * segment fails the delete once the other segments are done. Their cursors are gone by then, and a consumer that
+     * attaches to them starts at its initial position, so the delete has to be repeated. The subscription and its
+     * consumers stay registered until all segments are done, so that the remaining cursors still belong to a known
+     * subscription.
      */
     public CompletableFuture<Void> deleteSubscription(String subscription) {
         checkLeader();
-        return serializeSubscriptionMutation(() -> {
-            // Remove in-memory coordinator first so no new consumers attach during teardown.
-            SubscriptionCoordinator coordinator = subscriptions.remove(subscription);
-            CompletableFuture<Void> coordinatorClosed = coordinator == null
-                    ? CompletableFuture.completedFuture(null) : dropAllConsumers(coordinator);
-            return coordinatorClosed
-                    .thenCompose(__ -> resources.deleteSubscriptionAsync(topicName, subscription))
-                    .thenCompose(__ -> deleteSubscriptionOnAllSegments(subscription));
-        });
+        // Consumers register in the same sequence of mutations, so none can do so during the teardown.
+        return serializeSubscriptionMutation(() -> checkNoConsumersOnSegments(subscription)
+                .thenCompose(__ -> deleteSubscriptionWithoutConsumers(subscription)));
+    }
+
+    private CompletableFuture<Void> deleteSubscriptionWithoutConsumers(String subscription) {
+        return deleteSubscriptionOnAllSegments(subscription)
+                .thenCompose(__ -> {
+                    SubscriptionCoordinator coordinator = subscriptions.remove(subscription);
+                    return coordinator == null
+                            ? CompletableFuture.completedFuture(null) : dropAllConsumers(coordinator);
+                })
+                .thenCompose(__ -> resources.deleteSubscriptionAsync(topicName, subscription))
+                .exceptionally(ex -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    String message = "Subscription " + subscription + " of " + topicName + " is only partly deleted,"
+                            + " repeat the delete to complete it: " + cause.getMessage();
+                    // Always a server error: 412 tells the caller that nothing has changed.
+                    throw FutureUtil.wrapToCompletionException(new PulsarAdminException(message, cause, message,
+                            Response.Status.INTERNAL_SERVER_ERROR.getStatusCode()));
+                });
+    }
+
+    /**
+     * Fails if a consumer is attached to the subscription on any segment. The sessions of this controller can't tell:
+     * QUEUE consumers don't register, and a disconnected STREAM consumer stays registered during its grace period.
+     */
+    private CompletableFuture<Void> checkNoConsumersOnSegments(String subscription) {
+        CompletableFuture<?>[] futures = currentLayout.getAllSegments().values().stream()
+                .map(segment -> fetchSegmentStats(segment)
+                        .exceptionally(ex -> {
+                            Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                            if (cause instanceof PulsarAdminException.NotFoundException) {
+                                return null;
+                            }
+                            throw FutureUtil.wrapToCompletionException(cause);
+                        })
+                        .thenAccept(stats -> {
+                            SegmentTopicStats.SubscriptionStats sub =
+                                    stats == null ? null : stats.getSubscriptions().get(subscription);
+                            if (sub != null && !sub.getConsumers().isEmpty()) {
+                                throw new RestException(Response.Status.PRECONDITION_FAILED,
+                                        "Subscription " + subscription + " has active consumers on segment "
+                                                + segment.segmentId() + " of " + topicName);
+                            }
+                        }))
+                .toArray(CompletableFuture[]::new);
+        return CompletableFuture.allOf(futures);
     }
 
     /** New subscriptions must see either all predecessors or all successors of a transition. */
@@ -2325,7 +2376,7 @@ public class ScalableTopicController {
                         log.warn().attr("subscription", subscription)
                                 .attr("segment", segmentTopicName).exceptionMessage(cause)
                                 .log("Failed to delete subscription from segment");
-                        return null;
+                        throw FutureUtil.wrapToCompletionException(cause);
                     });
         } catch (PulsarServerException e) {
             return CompletableFuture.failedFuture(e);
