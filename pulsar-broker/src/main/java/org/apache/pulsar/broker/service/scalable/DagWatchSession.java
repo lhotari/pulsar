@@ -159,6 +159,11 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
 
         return resources.getScalableTopicMetadataAsync(topicName, true)
                 .thenCompose(optMd -> {
+                    if (optMd.isPresent() && optMd.get().isDeleted()) {
+                        // Until its delete is finished, the name can't be used, not even for a regular topic
+                        return CompletableFuture.failedFuture(
+                                new IllegalStateException("Scalable topic not found: " + topicName));
+                    }
                     if (optMd.isPresent()) {
                         return buildResponse(optMd.get());
                     }
