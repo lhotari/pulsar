@@ -94,6 +94,13 @@ public class MLPendingAckStore implements PendingAckStore {
 
     private Position currentLoadPosition;
 
+    /**
+     * The property of the log's cursor with the last position of the log at the last reset of the subscription, as
+     * "ledgerId:entryId". Older versions keep the property, but don't use it.
+     */
+    private static final String CURSOR_RESET_PROPERTY =
+            ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX + "pending-ack.cursor-reset";
+
     private final AtomicLong currentIndexLag = new AtomicLong(0);
     private volatile long maxIndexLag;
 
@@ -325,6 +332,21 @@ public class MLPendingAckStore implements PendingAckStore {
         return appendCommon(pendingAckMetadataEntry, txnID);
     }
 
+    @Override
+    public CompletableFuture<Void> saveCursorReset() {
+        Position last = managedLedger.getLastConfirmedEntry();
+        return cursor.putCursorProperty(CURSOR_RESET_PROPERTY, last.getLedgerId() + ":" + last.getEntryId());
+    }
+
+    private Position getLastPositionBeforeCursorReset() {
+        String value = cursor.getCursorProperties().get(CURSOR_RESET_PROPERTY);
+        if (value == null) {
+            return PositionFactory.EARLIEST;
+        }
+        String[] ledgerAndEntryId = value.split(":");
+        return PositionFactory.create(Long.parseLong(ledgerAndEntryId[0]), Long.parseLong(ledgerAndEntryId[1]));
+    }
+
     private CompletableFuture<Void> appendCommon(PendingAckMetadataEntry pendingAckMetadataEntry, TxnID txnID) {
         CompletableFuture<Void> completableFuture = new CompletableFuture<>();
         pendingAckMetadataEntry.setTxnidLeastBits(txnID.getLeastSigBits());
@@ -472,6 +494,7 @@ public class MLPendingAckStore implements PendingAckStore {
         private final PendingAckReplyCallBack pendingAckReplyCallBack;
         private final Executor replayExecutor;
         private final Backoff readRetryBackoff = Backoff.builder().build();
+        private final Position lastPositionBeforeCursorReset = getLastPositionBeforeCursorReset();
         private boolean retryingRead;
 
         PendingAckReplay(PendingAckReplyCallBack pendingAckReplyCallBack, Executor replayExecutor) {
@@ -506,12 +529,12 @@ public class MLPendingAckStore implements PendingAckStore {
                                 PendingAckMetadataEntry log = logs.get(0);
                                 handleMetadataEntry(PositionFactory.create(entry.getLedgerId(), entry.getEntryId()),
                                         log);
-                                pendingAckReplyCallBack.handleMetadataEntry(log);
+                                replay(log);
                             } else {
                                 int batchSize = logs.size();
                                 for (int batchIndex = 0; batchIndex < batchSize; batchIndex++){
                                     PendingAckMetadataEntry log = logs.get(batchIndex);
-                                    pendingAckReplyCallBack.handleMetadataEntry(log);
+                                    replay(log);
                                 }
                                 currentIndexLag.addAndGet(batchSize);
                                 handleMetadataEntry(PositionFactory.create(entry.getLedgerId(), entry.getEntryId()),
@@ -573,6 +596,15 @@ public class MLPendingAckStore implements PendingAckStore {
             }
             stopReplay();
             pendingAckReplyCallBack.replayComplete();
+        }
+
+        private void replay(PendingAckMetadataEntry log) {
+            if (log.getPendingAckOp() == PendingAckOp.COMMIT
+                    && currentLoadPosition.compareTo(lastPositionBeforeCursorReset) <= 0) {
+                // The reset has replaced the result of this commit, so the acks are only released
+                log.setPendingAckOp(PendingAckOp.ABORT);
+            }
+            pendingAckReplyCallBack.handleMetadataEntry(log);
         }
 
         /**

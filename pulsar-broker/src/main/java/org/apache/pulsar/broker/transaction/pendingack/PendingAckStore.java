@@ -93,4 +93,12 @@ public interface PendingAckStore {
     default CompletableFuture<Void> applyIfTerminal(TxnID txnID) {
         return CompletableFuture.completedFuture(null);
     }
+
+    /**
+     * Saves that all commits up to now belong to the time before a reset of the subscription's cursor. The replay must
+     * not apply them again, since the reset has replaced their result.
+     */
+    default CompletableFuture<Void> saveCursorReset() {
+        return CompletableFuture.completedFuture(null);
+    }
 }

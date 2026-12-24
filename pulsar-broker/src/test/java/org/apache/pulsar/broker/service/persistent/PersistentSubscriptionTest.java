@@ -28,10 +28,13 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
@@ -48,6 +51,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -74,8 +78,10 @@ import org.apache.pulsar.broker.service.PendingAcksMap;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.transaction.buffer.impl.InMemTransactionBufferProvider;
-import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
+import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
+import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.impl.InMemoryPendingAckStoreProvider;
+import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
 import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -93,6 +99,7 @@ import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.transaction.common.exception.TransactionConflictException;
 import org.awaitility.Awaitility;
+import org.mockito.InOrder;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -858,21 +865,141 @@ public class PersistentSubscriptionTest {
         try (var handles = mockConstruction(PendingAckHandleImpl.class)) {
             var subscription = new PersistentSubscription(topic, subName, cursorMock, false);
             var handle = handles.constructed().get(0);
-            var replay = new CompletableFuture<PendingAckHandle>();
-            doReturn(replay).when(handle).pendingAckHandleFuture();
+            var saved = new CompletableFuture<Void>();
+            doReturn(saved).when(handle).saveCursorReset();
             var failure = new IllegalStateException("Failed to rebuild pending acks");
             doThrow(failure).doNothing().when(handle).rebuildIndividualAckPositionsAfterReset();
 
             Position target = PositionFactory.create(1, 20);
             CompletableFuture<Void> reset = subscription.resetCursor(target);
             verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
-            replay.complete(handle);
+            saved.complete(null);
             verify(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
             assertThat(reset).isNotDone();
             persisted.complete(null);
 
             assertThatThrownBy(() -> reset.get(5, TimeUnit.SECONDS)).hasRootCause(failure);
             assertThat(subscription.resetCursor(target)).succeedsWithin(5, TimeUnit.SECONDS);
+        }
+    }
+
+    /** The reset is saved for the pending acks before and after it. Only without the first one it can't be done. */
+    @Test
+    public void testResetCursorIsSavedForPendingAcks() {
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.ResetCursorCallback>getArgument(2).resetComplete(null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+        Position target = PositionFactory.create(1, 20);
+
+        try (var handles = mockConstruction(PendingAckHandleImpl.class)) {
+            var subscription = new PersistentSubscription(topic, subName, cursorMock, false);
+            PendingAckHandleImpl handle = handles.constructed().get(0);
+            var failure = new IllegalStateException("Failed to save the reset");
+            CompletableFuture<Void> saved = CompletableFuture.completedFuture(null);
+            CompletableFuture<Void> failed = CompletableFuture.failedFuture(failure);
+            doReturn(failed, saved, saved, saved, failed).when(handle).saveCursorReset();
+
+            subscription.dispatcher = mock(Dispatcher.class);
+            assertThatThrownBy(() -> subscription.resetCursor(target).get(5, TimeUnit.SECONDS)).hasRootCause(failure)
+                    .hasMessageContaining("The reset has changed nothing on subscription " + subName)
+                    .hasMessageContaining("pending ack log " + MLPendingAckStore.getTransactionPendingAckStoreSuffix(
+                            topic.getName(), subName));
+            verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+            verify(subscription.dispatcher, never()).clearDelayedMessagesAfterCursorReset();
+            subscription.dispatcher = null;
+
+            assertThat(subscription.resetCursor(target)).succeedsWithin(5, TimeUnit.SECONDS);
+            InOrder inOrder = inOrder(handle, cursorMock);
+            inOrder.verify(handle, times(2)).saveCursorReset();
+            inOrder.verify(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+            inOrder.verify(handle).saveCursorReset();
+
+            assertThat(subscription.resetCursor(target)).succeedsWithin(5, TimeUnit.SECONDS);
+        }
+    }
+
+    /** The replay would apply old commits after the reset otherwise. */
+    @Test
+    public void testResetCursorWaitsForLoadingPendingAckLog() {
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.ResetCursorCallback>getArgument(2).resetComplete(null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+        PendingAckStore store = mock(PendingAckStore.class);
+        doAnswer(invocation -> {
+            invocation.<PendingAckHandleImpl>getArgument(0).completeHandleFuture();
+            return null;
+        }).when(store).replayAsync(any(), any());
+        doReturn(CompletableFuture.completedFuture(null)).when(store).saveCursorReset();
+        CompletableFuture<PendingAckStore> loading = new CompletableFuture<>();
+        PersistentSubscription subscription = newSubscriptionWithPendingAckStore(loading);
+
+        CompletableFuture<Void> reset = subscription.resetCursor(PositionFactory.create(1, 20));
+        assertThat(reset).isNotDone();
+        verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+
+        loading.complete(store);
+        assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+        InOrder inOrder = inOrder(store, cursorMock);
+        inOrder.verify(store).replayAsync(any(), any());
+        inOrder.verify(store).saveCursorReset();
+        inOrder.verify(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+        inOrder.verify(store).saveCursorReset();
+    }
+
+    /** The next load of the topic could undo the reset without a word otherwise. */
+    @Test
+    public void testResetCursorFailsIfPendingAckLogFailedToLoad() {
+        PersistentSubscription subscription = newSubscriptionWithPendingAckStore(
+                CompletableFuture.failedFuture(new IllegalStateException("Failed to open the log")));
+
+        for (int i = 0; i < 2; i++) {
+            assertThatThrownBy(() -> subscription.resetCursor(PositionFactory.create(1, 20)).get(5, TimeUnit.SECONDS))
+                    .hasMessageContaining("The reset has changed nothing on subscription " + subName)
+                    .hasMessageContaining("The topic has to be unloaded before the reset can be tried again");
+        }
+        verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+    }
+
+    /** The replay of a segment applies no commits to the cursor, so its reset doesn't need the log. */
+    @Test
+    public void testResetCursorOfSegmentIfPendingAckLogFailedToLoad() {
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.ResetCursorCallback>getArgument(2).resetComplete(null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+        topic = spy(topic);
+        doReturn("segment://prop/ns-abc/topic/0000-ffff-0").when(topic).getName();
+        PersistentSubscription subscription = newSubscriptionWithPendingAckStore(
+                CompletableFuture.failedFuture(new IllegalStateException("Failed to open the log")));
+        assertThat(subscription.getPendingAckHandle().pendingAckHandleFuture()).failsWithin(5, TimeUnit.SECONDS);
+
+        assertThat(subscription.resetCursor(PositionFactory.create(1, 20))).succeedsWithin(5, TimeUnit.SECONDS);
+        verify(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+    }
+
+    private PersistentSubscription newSubscriptionWithPendingAckStore(CompletableFuture<PendingAckStore> store) {
+        TransactionPendingAckStoreProvider provider = mock(TransactionPendingAckStoreProvider.class);
+        doReturn(CompletableFuture.completedFuture(true)).when(provider).checkInitializedBefore(any());
+        doReturn(store).when(provider).newPendingAckStore(any());
+        doReturn(provider).when(pulsarTestContext.getPulsarService()).getTransactionPendingAckStoreProvider();
+        return new PersistentSubscription(topic, subName, cursorMock, false);
+    }
+
+    /** The handle tries again and again to open the log. */
+    @Test
+    public void testResetCursorFailsIfPendingAckLogStaysClosed() {
+        pulsarTestContext.getConfig().setMetadataStoreOperationTimeoutSeconds(1);
+        try (var handles = mockConstruction(PendingAckHandleImpl.class, (handle, context) ->
+                doReturn(new CompletableFuture<>()).when(handle).saveCursorReset())) {
+            var subscription = new PersistentSubscription(topic, subName, cursorMock, false);
+            for (int i = 0; i < 2; i++) {
+                assertThatThrownBy(() -> subscription.resetCursor(PositionFactory.create(1, 20))
+                        .get(5, TimeUnit.SECONDS)).hasRootCauseInstanceOf(TimeoutException.class)
+                        .hasMessageContaining("The reset has changed nothing");
+            }
+            verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
         }
     }
 
@@ -895,6 +1022,8 @@ public class PersistentSubscriptionTest {
         Position target = PositionFactory.create(1, 20);
         CompletableFuture<Void> reset = persistentSubscription.resetCursor(target);
         assertThat(reset).isNotDone();
+        // The reset runs on another thread, which uses the mocks up to this call
+        verify(cursorMock, timeout(5000)).asyncResetCursor(any(), anyBoolean(), any());
         // Reset clears the individual ACKs, allowing the paused dispatcher to resume reads.
         doReturn(true).when(cursorMock).isCursorDataFullyPersistable();
         rejectDispatcherReads();

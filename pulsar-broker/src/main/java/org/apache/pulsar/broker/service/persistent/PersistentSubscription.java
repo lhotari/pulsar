@@ -33,6 +33,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -80,6 +81,7 @@ import org.apache.pulsar.broker.service.plugin.FilterContext;
 import org.apache.pulsar.broker.stats.OpenTelemetryMessageFinderStats.FindReason;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
+import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleDisabled;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
 import org.apache.pulsar.client.api.Range;
@@ -1191,8 +1193,13 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
                     return null;
                 })
-                // Order cursor mutation after replay so historical COMMITs cannot undo a successful seek.
-                .thenCompose(__ -> pendingAckHandle.pendingAckHandleFuture())
+                .thenCompose(__ -> saveResetForPendingAcks().exceptionally(e -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(e);
+                    throw new CompletionException(new BrokerServiceException("The reset has changed nothing on "
+                            + "subscription " + subName + ", because it couldn't be saved in the transaction pending "
+                            + "ack log " + MLPendingAckStore.getTransactionPendingAckStoreSuffix(topicName, subName)
+                            + ": " + cause, cause));
+                }))
                 .thenCompose(__ -> clearDelayedStateForReset())
                 .thenCompose(__ -> {
                     CompletableFuture<Boolean> forceReset = new CompletableFuture<>();
@@ -1238,9 +1245,17 @@ public class PersistentSubscription extends AbstractSubscription {
                                 failCursorReset(future, e);
                                 return;
                             }
-                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                            inProgressResetCursorFuture = null;
-                            future.complete(null);
+                            saveResetForPendingAcks().whenComplete((__, e) -> {
+                                if (e != null) {
+                                    // The cursor is reset, and the commits from before the reset are saved already
+                                    log.warn()
+                                            .exception(e)
+                                            .log("Failed to save the reset for the replay of pending acks");
+                                }
+                                IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
+                                inProgressResetCursorFuture = null;
+                                future.complete(null);
+                            });
                         }
 
                         @Override
@@ -1268,6 +1283,12 @@ public class PersistentSubscription extends AbstractSubscription {
                     return null;
                 });
         return future;
+    }
+
+    /** The log is opened again and again if that fails, so without a timeout the subscription could stay fenced. */
+    private CompletableFuture<Void> saveResetForPendingAcks() {
+        return FutureUtil.supplySafely(pendingAckHandle::saveCursorReset)
+                .copy().orTimeout(config.getMetadataStoreOperationTimeoutSeconds(), TimeUnit.SECONDS);
     }
 
     private void failCursorReset(CompletableFuture<Void> future, Throwable error) {

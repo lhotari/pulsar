@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutorService;
@@ -1261,6 +1262,22 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                     .attr("restoredPositions", rebuilt.size() - retained)
                     .log("Rebuilt individual pending acks");
         });
+    }
+
+    @Override
+    public CompletableFuture<Void> saveCursorReset() {
+        if (TopicName.get(topicName).isSegment()) {
+            // The replay of a segment applies no commits to the cursor
+            return CompletableFuture.completedFuture(null);
+        }
+        // If the handle failed, it is unknown what the log contains, and only the next load of the topic tries again.
+        // Without a store, the subscription has no transactional acks yet, and there is no log.
+        return pendingAckHandleCompletableFuture.exceptionally(e -> {
+            throw new CompletionException(new BrokerServiceException("The log failed to load. The topic has to be "
+                    + "unloaded before the reset can be tried again", FutureUtil.unwrapCompletionException(e)));
+        }).thenComposeAsync(__ -> pendingAckStoreFuture == null
+                ? CompletableFuture.completedFuture(null)
+                : pendingAckStoreFuture.thenCompose(PendingAckStore::saveCursorReset), internalPinnedExecutor);
     }
 
     @Override

@@ -83,6 +83,11 @@ public class PendingAckHandleDisabled implements PendingAckHandle {
     }
 
     @Override
+    public CompletableFuture<Void> saveCursorReset() {
+        return CompletableFuture.completedFuture(null);
+    }
+
+    @Override
     public CompletableFuture<PendingAckHandle> pendingAckHandleFuture() {
         return pendingAckHandleCompletableFuture;
     }
