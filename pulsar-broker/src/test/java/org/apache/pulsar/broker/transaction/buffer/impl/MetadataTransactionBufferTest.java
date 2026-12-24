@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -709,6 +710,111 @@ public class MetadataTransactionBufferTest {
             default -> throw new IllegalArgumentException(heldRead.toString());
         }
         return held;
+    }
+
+    @DataProvider
+    public Object[][] endsBeforeFirstOpRecord() {
+        // The outcome, and whether the coordinator has deleted the header as well
+        return new Object[][]{{TxnState.COMMITTED, false}, {TxnState.ABORTED, false}, {TxnState.ABORTED, true}};
+    }
+
+    /** The coordinator finds no op record of the segment then, so it doesn't announce the outcome. */
+    @Test(dataProvider = "endsBeforeFirstOpRecord")
+    public void txnEndedBeforeItsFirstOpRecordIsResolved(TxnState outcome, boolean headerDeleted) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        TxnMetadataStore held = spy(txnStore);
+        doAnswer(inv -> release.thenCompose(__ -> txnStore.appendOp(key, inv.getArgument(1))))
+                .when(held).appendOp(any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, held);
+        tb.checkIfTBRecoverCompletely().get();
+        CompletableFuture<Position> appended = tb.appendBufferToTxn(txnId, 0, payload("a"));
+        verify(held, timeout(10_000)).appendOp(any(), any());
+        if (outcome == TxnState.COMMITTED) {
+            commitTxn(txnId);
+        } else {
+            abortTxn(txnId);
+        }
+        if (headerDeleted) {
+            txnStore.deleteHeader(key, txnStore.getHeader(key).get().orElseThrow().version()).get();
+        }
+
+        release.complete(null);
+        Position position = appended.get();
+        publish(tb, 20);
+
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(tb.getOngoingTxnCount()).isZero();
+            assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 20));
+            assertThat(opRecords(key)).isEmpty();
+        });
+        assertThat(tb.isTxnAborted(txnId, position)).isEqualTo(outcome == TxnState.ABORTED);
+    }
+
+    @Test
+    public void headerIsReadAgainOnlyAfterTheFirstOpRecord() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+
+        for (int i = 0; i < 3; i++) {
+            tb.appendBufferToTxn(txnId, i, payload("a")).get();
+        }
+
+        verify(spyStore, timeout(10_000).times(2)).getHeader(TxnIds.toKey(txnId));
+        assertThat(tb.getOngoingTxnCount()).isOne();
+    }
+
+    @Test
+    public void failedReadAfterTheFirstOpRecordIsRepeatedByTheNextAppend() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        TxnMetadataStore spyStore = spy(txnStore);
+        doCallRealMethod().doReturn(CompletableFuture.failedFuture(new MetadataStoreException("injected")))
+                .doCallRealMethod().when(spyStore).getHeader(key);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+        tb.appendBufferToTxn(txnId, 0, payload("a")).get();
+        verify(spyStore, timeout(10_000).times(2)).getHeader(key);
+        // Not announced: only the read after an append can find it
+        abortTxn(txnId);
+
+        Awaitility.await().untilAsserted(() -> {
+            tb.appendBufferToTxn(txnId, 1, payload("b")).exceptionally(ex -> null).get();
+            assertThat(tb.getOngoingTxnCount()).isZero();
+        });
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 1))).isTrue();
+    }
+
+    /** Nothing else would delete the record, and the coordinator keeps the header as long as there is one. */
+    @Test
+    public void opRecordWrittenAfterTheOutcomeWasAppliedIsDeleted() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, held);
+        tb.checkIfTBRecoverCompletely().get();
+        tb.appendBufferToTxn(txnId, 0, payload("a")).get();
+        CompletableFuture<Stat> written = new CompletableFuture<>();
+        doAnswer(inv -> release.thenCompose(__ -> txnStore.appendOp(key, inv.getArgument(1)))
+                .whenComplete((stat, ex) -> written.complete(stat))).when(held).appendOp(any(), any());
+        CompletableFuture<Position> late = tb.appendBufferToTxn(txnId, 1, payload("b"));
+        abortTxn(txnId);
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, TxnState.ABORTED)).get();
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+
+        release.complete(null);
+
+        assertThatThrownBy(late::get).hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        assertThat(written.get()).as("the late op record").isNotNull();
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
     }
 
     @Test
@@ -1859,6 +1965,12 @@ public class MetadataTransactionBufferTest {
         Position position = PositionFactory.create(10, entryId);
         when(ledger.getLastConfirmedEntry()).thenReturn(position);
         tb.syncMaxReadPositionForNormalPublish(position, false);
+    }
+
+    private List<GetResult> opRecords(String txnIdKey) throws Exception {
+        List<GetResult> records = new ArrayList<>();
+        txnStore.listOpsByTxn(txnIdKey, ScanConsumer.collectInto(records)).get();
+        return records;
     }
 
     private void createOpenHeader(TxnID txnId) throws Exception {
