@@ -79,12 +79,18 @@ public class TopicLoadingContext extends LatencyTracer {
         }
         if (throwable instanceof TimeoutException) {
             pulsarStats.recordTopicLoadFailed(getTopicLoadTimeoutReason());
-        } else if (throwable instanceof ServiceUnitNotReadyException) {
+        } else if (throwable instanceof ServiceUnitNotReadyException && !failedToRecoverTransactionBuffer()) {
             pulsarStats.recordTopicLoadFailed(TopicLoadFailureReason.BUNDLE_UNLOADING);
         } else {
             TopicLoadFailureReason reason = getTopicLoadFailureReason();
             pulsarStats.recordTopicLoadFailed(reason != null ? reason : TopicLoadFailureReason.OTHERS);
         }
+    }
+
+    // Reported as ServiceUnitNotReadyException too, for the clients to retry, but the bundle isn't being unloaded
+    private boolean failedToRecoverTransactionBuffer() {
+        return tracePoints.stream().anyMatch(point -> TopicLoadingTracePoints.TRANSACTION_BUFFER.equals(point.name())
+                && getTracePointFailure(point) != null);
     }
 
     @Override
