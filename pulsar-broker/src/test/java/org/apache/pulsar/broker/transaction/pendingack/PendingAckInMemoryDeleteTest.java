@@ -119,6 +119,8 @@ public class PendingAckInMemoryDeleteTest extends TransactionTestBase {
         } finally {
             FieldUtils.writeField(subscription, "pendingAckHandle", handle, true);
         }
+        assertEquals(AckSetStateUtil.getAckSetArrayOrNull(subscription.getPositionInPendingAck(ackOfSecondMessage)),
+                new long[]{0b100}, "Both acks must be pending before the abort");
         subscription.endTxn(txnID.getMostSigBits(), txnID.getLeastSigBits(), TxnAction.ABORT_VALUE, 0)
                 .get(10, TimeUnit.SECONDS);
         consumer.close();
