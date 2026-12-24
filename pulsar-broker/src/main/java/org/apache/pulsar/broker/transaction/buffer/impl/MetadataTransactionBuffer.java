@@ -319,7 +319,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         Map<String, TxnState> terminalTxns = new ConcurrentHashMap<>();
         CompletableFuture<Void> headersLoad = opsLoad.thenCompose(__ -> {
             List<CompletableFuture<Void>> reads = new ArrayList<>();
-            writeOpsByTxn.keySet().forEach(txnIdKey -> reads.add(readStateForRecovery(txnIdKey)
+            writeOpsByTxn.keySet().forEach(txnIdKey -> reads.add(readStateUnlessApplied(txnIdKey)
                     .thenAccept(state -> state.ifPresent(s ->
                             addRecoveredTxn(txnIdKey, s, terminalTxns)))));
             return FutureUtil.waitForAll(reads);
@@ -386,11 +386,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     }
 
     /**
-     * The state of a txn that has op records on this segment, or empty if the previous owner applied its outcome
-     * meanwhile. The coordinator deletes a header only when the txn has no op records left, so a missing header
-     * alone doesn't tell the outcome: if the op records are gone too, the aborted records do.
+     * The state of a txn that had op records on this segment, or empty if the previous owner applied its outcome
+     * and the header is deleted. The coordinator deletes a header only when the txn has no op records left, so a
+     * missing header alone doesn't tell the outcome: if the op records are gone too, the aborted records do.
      */
-    private CompletableFuture<Optional<TxnState>> readStateForRecovery(String txnIdKey) {
+    private CompletableFuture<Optional<TxnState>> readStateUnlessApplied(String txnIdKey) {
         return txnStore.getHeader(txnIdKey).thenCompose(header -> {
             if (header.isPresent()) {
                 return CompletableFuture.completedFuture(Optional.of(header.get().value().getState()));
@@ -399,6 +399,17 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             return hasWriteOps(txnIdKey).thenApply(exists ->
                     exists ? Optional.of(TxnState.ABORTED) : Optional.<TxnState>empty());
         });
+    }
+
+    /**
+     * The state of a txn that is open in this buffer. A previous owner that hasn't noticed the takeover can still
+     * apply the outcome, and without op records the coordinator then doesn't announce it here.
+     */
+    private CompletableFuture<TxnState> readStateOfOpenTxn(String txnIdKey) {
+        return readStateUnlessApplied(txnIdKey).thenCompose(state -> state.isPresent()
+                ? CompletableFuture.completedFuture(state.get())
+                : txnStore.getAbortedTxn(segmentName, txnIdKey).thenApply(aborted ->
+                        aborted.isPresent() ? TxnState.ABORTED : TxnState.COMMITTED));
     }
 
     private CompletableFuture<Boolean> hasWriteOps(String txnIdKey) {
@@ -415,7 +426,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             @Override
             public void onError(Throwable throwable) {
                 log.warn().attr("segment", segmentName).attr("txnId", txnIdKey).exception(throwable)
-                        .log("Op-scan of a txn errored during recovery");
+                        .log("Op-scan of a txn errored");
             }
 
             @Override
@@ -935,8 +946,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }
         List<CompletableFuture<Void>> reads = new ArrayList<>(snapshot.size());
         for (String txnIdKey : snapshot) {
-            reads.add(txnStore.getHeader(txnIdKey).thenAccept(opt -> {
-                TxnState newState = opt.map(v -> v.value().getState()).orElse(TxnState.ABORTED);
+            reads.add(readStateOfOpenTxn(txnIdKey).thenAccept(newState -> {
                 if (newState.isTerminal()) {
                     enqueueApplyTerminal(txnIdKey, newState);
                 }
