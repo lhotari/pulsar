@@ -165,7 +165,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         boolean succeeded = true;
         List<Application> receiving = new ArrayList<>(applications);
         IotScenario.AcknowledgmentBatch batch = scenario.applications().acknowledgmentBatch();
-        // With acknowledgmentBatch, the applications that have committed every message, whose pods are still open
+        // With acknowledgmentBatch, the applications seen to have committed every message, whose pods are still open
         List<Application> committed = new ArrayList<>();
         while (!receiving.isEmpty() && System.nanoTime() < deadline) {
             for (Iterator<Application> iterator = receiving.iterator(); iterator.hasNext(); ) {
@@ -190,8 +190,13 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
         }
         if (batch != null) {
+            // By the times of the commits: the last look above can be before a commit that was still in time
+            boolean committedInTime = true;
+            for (Application application : applications) {
+                committedInTime &= application.committedEveryMessageBy(deadline);
+            }
             // The launcher fails the run at its timeout, which says more than this one
-            succeeded &= BacklogCheckMarkers.check(receiving.isEmpty(), coordinationDirectory(), runId,
+            succeeded &= BacklogCheckMarkers.check(committedInTime, coordinationDirectory(), runId,
                     batch.timeoutSeconds() + BacklogCheckMarkers.MARGIN_SECONDS);
         }
         // The applications that timed out write what they received too, and those whose pods stayed open finish now
@@ -567,6 +572,11 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 return finalSequences != null;
             }
             return true;
+        }
+
+        /** With acknowledgmentBatch: whether every message was received, and committed by the deadline. */
+        boolean committedEveryMessageBy(long deadlineNanos) throws IOException {
+            return receivedEveryMessage() && batches.committedBy(expectedMessages, deadlineNanos);
         }
 
         /**

@@ -543,6 +543,10 @@ same acknowledgments, not what acknowledging usually costs such applications.
 
 `mode: plain` with `messages: 1` acknowledges after every message, with the checks below. To measure without a
 transaction coordinator, set `transactionClient: false` with `mode: plain`, and the broker setting to `"false"`.
+Compared with the `plain` control, that turns off all the transaction support, of the brokers and of the applications'
+clients. For the brokers' part alone, compare two `plain` runs with `transactionClient: false`, with the broker setting
+on and off. The launcher checks the setting by the name `transactionCoordinatorEnabled` only: it doesn't see
+`PULSAR_PREFIX_transactionCoordinatorEnabled`, which the broker applies after it.
 
 - A warmup round and the run are complete when every message is committed, not only received. The last messages before
   a pause are a batch of fewer messages, which `maxMillis` ends.
@@ -550,18 +554,23 @@ transaction coordinator, set `transactionClient: false` with `mode: plain`, and 
 - A commit completes before the broker has applied its acknowledgments. After the last commit, and before the pods
   close, the launcher asks for the stats of every segment until every subscription's backlog is 0. The run fails when
   one isn't within `timeoutSeconds`, or when a segment's stats or a subscription is missing. It also fails when the
-  applications haven't committed every message at the workload's timeout, since the backlog isn't checked then.
+  applications haven't committed every message by the workload's timeout, since the backlog isn't checked then.
+- The backlog is what the brokers report, from what they hold in memory. A backlog of 0 doesn't prove that the
+  acknowledgments are stored.
 - `timeoutSeconds` limits the closing of each application's pods, except for the pods' threads, which have 30 s to end.
-  It doesn't limit closing the clients at the end, or the consumers of a pod that couldn't open.
+  It doesn't limit closing the clients at the end, or the consumers of a pod that couldn't open. The launcher waits
+  longer for the containers by the check's `timeoutSeconds`, 30 s, and `timeoutSeconds` for each application, during
+  the whole run: a gateway or an application that hangs fails the run only then.
 - An acknowledgment that was lost isn't visible when a later one covers its messages, since they are cumulative.
 - The run report's Committed batches section has the batches' sizes, their rate, and the latencies of creating and
   committing the transactions and from publishing to the commit. Without transactions, a batch counts as committed when
   the client has taken its acknowledgment.
 - With `topicStats.source: metrics`, the section also has the brokers' gets, puts and deletes per second in the metadata
   store. The brokers' metric counts no other operations, such as the range scan of each commit, so these aren't all of
-  the reads. `metadata-operations.csv` has the samples. The puts aren't only those of the transactions: with
-  the transaction coordinator on, the broker also stores a segment's watermark after publishes, one write for each
-  published entry or for several at once, in the `plain` control too.
+  the reads. `metadata-operations.csv` has the samples. Each counts at the middle of its requests to the brokers, so
+  the rates are uncertain by the time that the requests of the first and the last one took. The puts aren't only those
+  of the transactions: with the transaction coordinator on, the broker also stores a segment's watermark after
+  publishes, one write for each published entry or for several at once, in the `plain` control too.
 - `behaviors.podRestarts` isn't supported: a restarted pod would receive its uncommitted messages again.
 
 ### Running with splits

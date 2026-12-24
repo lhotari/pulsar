@@ -37,6 +37,8 @@ final class AcknowledgmentBatches {
     private final AtomicLong failures = new AtomicLong();
     private final AtomicLong partialBatches = new AtomicLong();
     private final AtomicLong lastCommitEpochMs = new AtomicLong();
+    // System.nanoTime() of the latest commit, the warmup's included
+    private final AtomicLong lastCommitNanos = new AtomicLong(System.nanoTime());
     // The messages of each batch
     private final Histogram sizes;
     private final Histogram createMicros = latencies();
@@ -77,6 +79,7 @@ final class AcknowledgmentBatches {
             }
             lastCommitEpochMs.accumulateAndGet(committedEpochMs, Math::max);
         }
+        lastCommitNanos.accumulateAndGet(System.nanoTime(), (last, now) -> now - last > 0 ? now : last);
         // Last, since the application may finish and write the numbers then
         committedMessages.addAndGet(publishEpochMs.length);
     }
@@ -91,6 +94,11 @@ final class AcknowledgmentBatches {
 
     long committedMessages() {
         return committedMessages.get();
+    }
+
+    /** Whether at least {@code messages} are committed, and the latest commit was by the deadline. */
+    boolean committedBy(long messages, long deadlineNanos) {
+        return committedMessages() >= messages && lastCommitNanos.get() - deadlineNanos <= 0;
     }
 
     long failures() {

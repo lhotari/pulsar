@@ -147,8 +147,9 @@ public class ContainerStatsReportTest {
         StringBuilder report = new StringBuilder();
         ContainerStatsReport.append(report, run, 10_000, 12_000, 13_000, 14_000, 1_000_000);
 
-        assertThat(report.toString()).contains("until the last receipt | CPU s per million messages, until the last"
-                + " commit |").contains("| broker-0 | 3.00 | 6.0 | 12.0 | 20.0 | 2,000 | 200 |");
+        assertThat(report.toString()).contains("until the gateways' end or the last receipt | CPU s per million"
+                + " messages, until the gateways' end or the last commit |")
+                .contains("| broker-0 | 3.00 | 6.0 | 12.0 | 20.0 | 2,000 | 200 |");
         JsonNode broker = new ObjectMapper().readTree(run.resolve(RunReport.CONTAINER_SUMMARY_FILE).toFile())
                 .at("/containers/broker-0");
         assertThat(broker.path("cpuSecondsPerMillionMessagesUntilLastReceipt").asDouble()).isEqualTo(12.0);
@@ -157,7 +158,7 @@ public class ContainerStatsReportTest {
         // Without commits, neither has the number
         StringBuilder without = new StringBuilder();
         ContainerStatsReport.append(without, run, 10_000, 12_000, 13_000, 0, 1_000_000);
-        assertThat(without.toString()).doesNotContain("last commit")
+        assertThat(without.toString()).doesNotContain("last commit").contains("or the last receipt |")
                 .contains("| broker-0 | 3.00 | 6.0 | 12.0 | 2,000 | 200 |");
         assertThat(new ObjectMapper().readTree(run.resolve(RunReport.CONTAINER_SUMMARY_FILE).toFile())
                 .at("/containers/broker-0").has("cpuSecondsPerMillionMessagesUntilLastCommit")).isFalse();
