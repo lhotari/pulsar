@@ -161,6 +161,7 @@ import org.apache.pulsar.broker.stats.NamespaceStats;
 import org.apache.pulsar.broker.stats.OpenTelemetryMessageFinderStats.FindReason;
 import org.apache.pulsar.broker.stats.ReplicationMetrics;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBuffer;
+import org.apache.pulsar.broker.transaction.buffer.impl.MetadataTransactionBuffer;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBuffer;
 import org.apache.pulsar.broker.transaction.buffer.impl.TransactionBufferDisable;
 import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
@@ -1909,7 +1910,18 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             deletionFuture = result;
             this.closeFutures = new CloseFutures(result, result, result);
 
-            AtomicBoolean alreadyUnFenced = new AtomicBoolean();
+            AtomicBoolean transactionBufferClosing = new AtomicBoolean();
+            AtomicBoolean failureHandled = new AtomicBoolean();
+            Runnable resumeOrClose = () -> {
+                if (!failureHandled.compareAndSet(false, true)) {
+                    return;
+                }
+                if (transactionBufferClosing.get() && !canResumeWithClosedTransactionBuffer()) {
+                    closeAfterFailedDelete();
+                } else {
+                    unfenceTopicToResume();
+                }
+            };
             // The outer whenComplete below sees the same failure the inner handlers already reported, so it only
             // logs the ones they did not.
             AtomicBoolean deleteFailureLogged = new AtomicBoolean();
@@ -1936,8 +1948,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     }
                 }).exceptionally(ex -> {
                     log.error().exception(ex).log("Error closing clients");
-                    alreadyUnFenced.set(true);
-                    unfenceTopicToResume();
+                    resumeOrClose.run();
                     closeClientFuture.completeExceptionally(ex);
                     return null;
                 });
@@ -1957,13 +1968,15 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
                         deleteTopicAuthenticationFuture.thenCompose(ignore -> deleteSchema())
                                 .thenCompose(ignore -> deleteTopicPolicies())
-                                .thenCompose(ignore -> transactionBufferCleanupAndClose())
+                                .thenCompose(ignore -> {
+                                    transactionBufferClosing.set(true);
+                                    return transactionBufferCleanupAndClose();
+                                })
                                 .whenComplete((v, ex) -> {
                                     if (ex != null) {
                                         deleteFailureLogged.set(true);
                                         log.error().exception(ex).log("Error deleting topic");
-                                        alreadyUnFenced.set(true);
-                                        unfenceTopicToResume();
+                                        resumeOrClose.run();
                                         deleteFuture.completeExceptionally(ex);
                                     } else {
                                         List<CompletableFuture<Void>> subsDeleteFutures = new ArrayList<>();
@@ -1973,8 +1986,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                         if (e != null) {
                                             deleteFailureLogged.set(true);
                                             log.error().exception(e).log("Error deleting topic");
-                                            alreadyUnFenced.set(true);
-                                            unfenceTopicToResume();
+                                            resumeOrClose.run();
                                             deleteFuture.completeExceptionally(e);
                                         } else {
                                             ledger.asyncDelete(new AsyncCallbacks.DeleteLedgerCallback() {
@@ -2000,8 +2012,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                         log.error()
                                                                 .exception(exception)
                                                                 .log("Error deleting topic");
-                                                        alreadyUnFenced.set(true);
-                                                        unfenceTopicToResume();
+                                                        resumeOrClose.run();
                                                         deleteFuture.completeExceptionally(
                                                                 new PersistenceException(exception));
                                                     }
@@ -2013,8 +2024,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 }
                             });
                 }).exceptionally(ex->{
-                    alreadyUnFenced.set(true);
-                    unfenceTopicToResume();
+                    resumeOrClose.run();
                     deleteFuture.completeExceptionally(
                             new TopicBusyException("Failed to close clients before deleting topic.",
                                     FutureUtil.unwrapCompletionException(ex)));
@@ -2027,8 +2037,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         if (!deleteFailureLogged.get()) {
                             log.error().exception(ex).log("Error deleting topic");
                         }
-                        if (!alreadyUnFenced.get() && !managedLedgerDeleted) {
-                            unfenceTopicToResume();
+                        if (!managedLedgerDeleted) {
+                            resumeOrClose.run();
                         }
                     }
                 });
@@ -2151,7 +2161,38 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         } finally {
             lock.writeLock().unlock();
         }
+        return closeFencedTopic(closeType, inProgressTransferCloseTask);
+    }
 
+    /**
+     * After a deletion that failed once it had closed the transaction buffer: the topic can't serve again, so it goes
+     * on from the deletion to a close without being unfenced, and the next load opens a new buffer.
+     */
+    private void closeAfterFailedDelete() {
+        log.info("Closing the topic after its failed deletion, since its transaction buffer is closed");
+        lock.writeLock().lock();
+        try {
+            closeFutures = new CloseFutures(
+                    new CompletableFuture<>(), new CompletableFuture<>(), new CompletableFuture<>());
+        } finally {
+            lock.writeLock().unlock();
+        }
+        closeFencedTopic(CloseTypes.notWaitDisconnectClients, null).exceptionally(ex -> {
+            log.error().exception(ex).log("Error closing topic after its failed deletion");
+            return null;
+        });
+    }
+
+    /**
+     * Whether the topic can serve again after its transaction buffer was closed. A {@link MetadataTransactionBuffer}
+     * can't be opened again: it refuses publishes and doesn't learn the outcomes of its transactions.
+     */
+    private boolean canResumeWithClosedTransactionBuffer() {
+        return !(transactionBuffer instanceof MetadataTransactionBuffer);
+    }
+
+    private CompletableFuture<Void> closeFencedTopic(CloseTypes closeType,
+                                                     CompletableFuture<Void> inProgressTransferCloseTask) {
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         if (inProgressTransferCloseTask != null) {
             futures.add(inProgressTransferCloseTask);
@@ -2162,7 +2203,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         shadowReplicators.forEach((__, replicator) -> futures.add(replicator.terminate()));
         if (closeType != CloseTypes.transferring) {
             futures.add(ExtensibleLoadManagerImpl.getAssignedBrokerLookupData(
-                brokerService.getPulsar(), topic).thenAccept(lookupData -> {
+                brokerService.getPulsar(), topic).exceptionally(ex -> {
+                    // The clients have to be disconnected all the same, and then look the topic up
+                    log.warn().exception(ex).log("Failed to look up the broker that the topic is assigned to");
+                    return Optional.empty();
+                }).thenAccept(lookupData -> {
                     producers.values().forEach(producer -> futures.add(producer.disconnect(lookupData)));
                     // Topics unloaded due to the ExtensibleLoadManager undergo closing twice: first with
                     // disconnectClients = false, second with disconnectClients = true. The check below identifies the
@@ -2233,6 +2278,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             }
         }, null));
 
+        if (!canResumeWithClosedTransactionBuffer()) {
+            disconnectClientsInCurrentCall = disconnectClientsInCurrentCall.exceptionally(ex -> {
+                log.error().exception(ex).log("Error closing topic, closing its managed ledger anyway since its"
+                        + " transaction buffer is closed");
+                return null;
+            });
+        }
         disconnectClientsInCurrentCall.thenRun(closeLedgerAfterCloseClients).exceptionally(exception -> {
             log.error().exception(exception).log("Error closing topic");
             unfenceTopicToResume();
