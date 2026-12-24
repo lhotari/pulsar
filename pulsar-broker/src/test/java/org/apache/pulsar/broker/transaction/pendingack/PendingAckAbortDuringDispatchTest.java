@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.transaction.pendingack;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import com.google.common.util.concurrent.Uninterruptibles;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
@@ -29,6 +30,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.plugin.EntryFilter;
 import org.apache.pulsar.broker.service.plugin.FilterContext;
@@ -78,6 +80,11 @@ public class PendingAckAbortDuringDispatchTest extends TransactionTestBase {
     private static final class HoldingFilter implements EntryFilter {
         private final CountDownLatch dispatching = new CountDownLatch(1);
         private final CompletableFuture<Boolean> abortWaited = new CompletableFuture<>();
+        private final Dispatcher dispatcher;
+
+        private HoldingFilter(Dispatcher dispatcher) {
+            this.dispatcher = dispatcher;
+        }
 
         @Override
         public FilterResult filterEntry(Entry entry, FilterContext context) {
@@ -89,20 +96,23 @@ public class PendingAckAbortDuringDispatchTest extends TransactionTestBase {
             }
             dispatching.countDown();
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            boolean waiting = false;
+            boolean waiting = isRedeliveryWaitingForDispatcher();
             while (!waiting && System.nanoTime() < deadline) {
-                waiting = isAbortWaitingForThisThread();
-                Thread.onSpinWait();
+                Uninterruptibles.sleepUninterruptibly(10, TimeUnit.MILLISECONDS);
+                waiting = isRedeliveryWaitingForDispatcher();
             }
             abortWaited.complete(waiting);
             return FilterResult.REJECT;
         }
 
-        private static boolean isAbortWaitingForThisThread() {
+        private boolean isRedeliveryWaitingForDispatcher() {
             ThreadMXBean threads = ManagementFactory.getThreadMXBean();
-            for (ThreadInfo info : threads.getThreadInfo(threads.getAllThreadIds())) {
+            for (ThreadInfo info : threads.getThreadInfo(threads.getAllThreadIds(), 1)) {
                 if (info != null && info.getLockOwnerId() == Thread.currentThread().threadId()
-                        && info.getThreadName().startsWith("pulsar-transaction-executor")) {
+                        && info.getThreadName().startsWith("pulsar-transaction-executor")
+                        && info.getLockInfo().getIdentityHashCode() == System.identityHashCode(dispatcher)
+                        && info.getStackTrace().length > 0
+                        && info.getStackTrace()[0].getMethodName().equals("redeliverUnacknowledgedMessages")) {
                     return true;
                 }
             }
@@ -147,7 +157,7 @@ public class PendingAckAbortDuringDispatchTest extends TransactionTestBase {
 
         PersistentSubscription subscription = (PersistentSubscription) getPulsarServiceList().get(0).getBrokerService()
                 .getTopic(topic, false).get().orElseThrow().getSubscription("sub");
-        HoldingFilter filter = new HoldingFilter();
+        HoldingFilter filter = new HoldingFilter(subscription.getDispatcher());
         FieldUtils.writeField(subscription.getDispatcher(), "entryFilters", List.of(filter), true);
         FieldUtils.writeField(subscription.getDispatcher(), "hasFilter", true, true);
 

@@ -1081,7 +1081,9 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     @Override
     public synchronized void clearIndividualPosition(Position position) {
-        if (individualAckPositions == null) {
+        // The cursor is checked under the lock: a reset changes the cursor before it rebuilds the positions, and one
+        // that it has restored for another transaction must stay.
+        if (individualAckPositions == null || !persistentSubscription.getCursor().isMessageDeleted(position)) {
             return;
         }
 
