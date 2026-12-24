@@ -79,7 +79,7 @@ public class BrokerMetricsTest {
             metrics.add("pulsar_metadata_store_ops_latency_ms_bucket" + labels + ",le=\"1.0\"} 999");
         }
 
-        assertThat(metrics.metadataOperations()).isEqualTo("13,157,4");
+        assertThat(metrics.metadataOperations()).isEqualTo("13,150,7,3,1");
     }
 
     @Test(timeOut = 30_000)

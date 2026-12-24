@@ -166,6 +166,9 @@ public class ScenarioFilesTest {
         assertThat(cluster.brokers().env()).containsEntry("transactionCoordinatorEnabled", "true");
         JsonNode workload = loader.select(resolved, "workloads.iotTelemetry");
         assertThat(workload.at("/applications/acknowledgmentBatch/mode").asText()).isEqualTo("transaction");
+        // The client would otherwise group the control's acknowledgments, which it doesn't do in a transaction
+        assertThat(workload.at("/applications/client/acknowledgmentGroupMillis").asInt(-1)).isZero();
+        assertThat(workload.at("/applications/client/listenerThreads").isInt()).isTrue();
         assertThat(workload.at("/applications/podsPerApplication").asInt())
                 .isEqualTo(workload.at("/topics/scalable/initialSegments").asInt());
         // The other scenarios keep ZooKeeper

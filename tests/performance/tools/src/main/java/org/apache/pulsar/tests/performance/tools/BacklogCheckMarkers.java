@@ -21,6 +21,7 @@ package org.apache.pulsar.tests.performance.tools;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
@@ -30,9 +31,28 @@ import java.util.concurrent.TimeoutException;
  * directory.
  */
 public final class BacklogCheckMarkers {
+    /** How much longer than the launcher's check the applications wait for it. */
+    public static final long MARGIN_SECONDS = 30;
     private static final long POLL_INTERVAL_MILLIS = 20;
 
     private BacklogCheckMarkers() {
+    }
+
+    /**
+     * Has the launcher check the backlog, and waits for it. Returns false, without a check, when the applications
+     * haven't committed every message within the workload's timeout: the run then fails, also when their last commit
+     * completes before their pods close.
+     */
+    static boolean check(boolean everyMessageCommitted, Path directory, String runId, long timeoutSeconds)
+            throws IOException, InterruptedException, TimeoutException {
+        if (!everyMessageCommitted) {
+            System.out.println("The applications hadn't committed every message at the workload's timeout, so the"
+                    + " subscriptions' backlog isn't checked and the run fails");
+            return false;
+        }
+        markCommitted(directory, runId);
+        awaitDrained(directory, runId, System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds));
+        return true;
     }
 
     static void markCommitted(Path directory, String runId) throws IOException {

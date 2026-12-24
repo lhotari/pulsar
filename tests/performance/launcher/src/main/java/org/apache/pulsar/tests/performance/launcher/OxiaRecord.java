@@ -38,6 +38,8 @@ final class OxiaRecord {
     private static final String DATABASE_DIRECTORY = "/oxia/data/db";
     private static final String WAL_DIRECTORY = "/oxia/data/wal";
 
+    private static final int DISK_USE_ATTEMPTS = 3;
+
     private final OxiaContainer oxia;
     private final Path file;
     private final ObjectNode values = MAPPER.createObjectNode();
@@ -78,17 +80,21 @@ final class OxiaRecord {
     }
 
     private void putKilobytes(ObjectNode use, String name, String directory) throws InterruptedException {
-        // The output is the size, a tab and the directory. A file that Oxia removes meanwhile makes du fail, while it
-        // still prints the size of the others
-        Container.ExecResult result;
-        try {
-            result = oxia.execInContainer("du", "-sk", directory);
-        } catch (IOException | RuntimeException e) {
-            return;
-        }
-        String size = result.getStdout().strip().split("\\s", 2)[0];
-        if (size.matches("\\d+")) {
-            use.put(name, Long.parseLong(size));
+        // A file that Oxia removes meanwhile makes du fail, with the size of the others: the size stays unknown when
+        // it fails each time
+        for (int attempt = 0; attempt < DISK_USE_ATTEMPTS; attempt++) {
+            Container.ExecResult result;
+            try {
+                result = oxia.execInContainer("du", "-sk", directory);
+            } catch (IOException | RuntimeException e) {
+                return;
+            }
+            // The output is the size, a tab and the directory
+            String size = result.getStdout().strip().split("\\s", 2)[0];
+            if (result.getExitCode() == 0 && size.matches("\\d+")) {
+                use.put(name, Long.parseLong(size));
+                return;
+            }
         }
     }
 }

@@ -302,6 +302,8 @@ final class ScalablePod implements Pod {
         Message<byte[]> last = batch.get(batch.size() - 1);
         long createNanos = 0;
         long commitNanos = 0;
+        // When the commit or the plain acknowledgment returned, before the batch is walked below
+        long committedEpochMs;
         if (settings.transactional()) {
             try {
                 long started = System.nanoTime();
@@ -311,8 +313,9 @@ final class ScalablePod implements Pod {
                 receiver.acknowledge(last, transaction);
                 // The blocking commit() has no timeout
                 transaction.async().commit().get(settings.timeoutSeconds(), TimeUnit.SECONDS);
-                createNanos = created - started;
                 commitNanos = System.nanoTime() - created;
+                committedEpochMs = System.currentTimeMillis();
+                createNanos = created - started;
             } catch (Exception e) {
                 batches.failed();
                 throw new IllegalStateException("A transaction that acknowledges " + batch.size()
@@ -320,11 +323,12 @@ final class ScalablePod implements Pod {
             }
         } else {
             receiver.acknowledge(last);
+            committedEpochMs = System.currentTimeMillis();
         }
         // The gateways wait for the warmup's commits before they send the measured messages, so no batch has both
         batches.committed(batch.stream().mapToLong(message -> message.publishTime().toEpochMilli()).toArray(),
                 TelemetryMessage.decode(last.value()).measurement(), createNanos, commitNanos,
-                System.currentTimeMillis());
+                committedEpochMs);
     }
 
     /**

@@ -27,7 +27,7 @@ import org.testng.annotations.Test;
 
 public class AcknowledgmentBatchesTest {
     private static AcknowledgmentBatches batches(String mode, int messages) {
-        return new AcknowledgmentBatches(new IotScenario.AcknowledgmentBatch(mode, messages, null, null));
+        return new AcknowledgmentBatches(new IotScenario.AcknowledgmentBatch(mode, messages, null, null, null));
     }
 
     private static JsonNode json(AcknowledgmentBatches batches) throws Exception {

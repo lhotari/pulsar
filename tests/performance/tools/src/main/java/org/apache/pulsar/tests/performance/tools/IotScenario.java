@@ -425,8 +425,12 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * @param timeoutSeconds the longest that creating a transaction, committing it, closing the pods, and the
      *                       subscriptions' backlog reaching 0 after the last commit may each take, 60 by
      *                       default; the run fails after it
+     * @param transactionClient whether the applications' clients connect to the transaction coordinators, true by
+     *                          default in both modes, so that the clients are the same. Only {@code plain} works
+     *                          without it, as it has to when the brokers have no transaction coordinator
      */
-    public record AcknowledgmentBatch(String mode, int messages, Integer maxMillis, Integer timeoutSeconds) {
+    public record AcknowledgmentBatch(String mode, int messages, Integer maxMillis, Integer timeoutSeconds,
+                                      Boolean transactionClient) {
         /** The {@code mode} that acknowledges in a transaction. */
         public static final String TRANSACTION_MODE = "transaction";
         /** The {@code mode} that acknowledges without a transaction. */
@@ -439,6 +443,9 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
             }
             if (timeoutSeconds == null) {
                 timeoutSeconds = 60;
+            }
+            if (transactionClient == null) {
+                transactionClient = true;
             }
         }
 
@@ -753,6 +760,8 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         && batch.messages() >= 1 && batch.maxMillis() >= 1 && batch.timeoutSeconds() >= 1,
                 "applications.acknowledgmentBatch needs a mode, one of " + AcknowledgmentBatch.MODES
                         + ", and messages, maxMillis and timeoutSeconds of at least 1");
+        require(batch == null || !batch.transactional() || batch.transactionClient(),
+                "applications.acknowledgmentBatch.mode transaction needs transactionClient");
         // A pod that closes with an uncommitted batch gets its messages delivered again, which the run counts as a
         // failure
         require(batch == null || Applications.STREAM_CONSUMER.equals(applications.scalableConsumer())

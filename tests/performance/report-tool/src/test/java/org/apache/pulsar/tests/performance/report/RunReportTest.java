@@ -1102,12 +1102,16 @@ public class RunReportTest {
         RunReport.appendMetadataOperations(report, run, 1_000, 11_000);
         assertThat(report).isEmpty();
         Files.write(run.resolve(RunReport.METADATA_OPERATIONS_FILE), List.of(RunReport.METADATA_OPERATIONS_HEADER,
-                "500,0,0,0", "1000,100,1000,1", "6000,110,2000,1", "11000,120,4000,21", "16000,900,9000,99"));
+                "500,600,0,0,0,0,0",
+                // collected across the start, and across the last commit
+                "900,1100,50,500,5,0,0", "1000,1200,100,1000,10,1,0", "6000,6200,110,2000,20,1,0",
+                "10000,10200,118,3700,28,19,9", "10900,11100,900,9000,90,99,99"));
 
         RunReport.appendMetadataOperations(report, run, 1_000, 11_000);
 
-        assertThat(report.toString()).contains("2.0 reads, 300.0 successful writes and 2.0 failed writes per second")
-                .contains("over 10 s");
+        assertThat(report.toString()).contains("2.0 gets, 300.0 puts and 2.0 deletes per second")
+                .contains("2.0 puts and 1.0 deletes per second failed")
+                .contains("over 9 s");
     }
 
     @Test

@@ -53,7 +53,7 @@ final class PodClients implements AutoCloseable {
         } else if (scenario.scalable()) {
             IotScenario.AcknowledgmentBatch batch = scenario.applications().acknowledgmentBatch();
             opened.scalableClients = ScalableClients.open(scenario, clientCount, settings.ioThreads(),
-                    settings.listenerThreads(), settings.memoryLimitMb(), batch != null && batch.transactional()
+                    settings.listenerThreads(), settings.memoryLimitMb(), batch != null && batch.transactionClient()
                             ? Duration.ofSeconds(batch.timeoutSeconds()) : null);
         } else {
             try {
