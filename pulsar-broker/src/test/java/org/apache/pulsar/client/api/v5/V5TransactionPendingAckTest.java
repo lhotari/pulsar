@@ -112,6 +112,8 @@ public class V5TransactionPendingAckTest extends MockedPulsarServiceBaseTest {
     /**
      * A transaction acknowledges messages of a segment that two consumers share, so individually. One consumer leaves,
      * the other one gets the whole segment, and acknowledges the next messages cumulatively, in another transaction.
+     * They are sent only then: messages that the other consumer receives before the change are acknowledged
+     * individually, and hold up the change until they are.
      */
     @Test(dataProvider = "outcomes")
     public void testEndOfTransactionWhileOtherOneAcknowledgesCumulatively(boolean commit, boolean otherAcknowledges)
@@ -144,12 +146,23 @@ public class V5TransactionPendingAckTest extends MockedPulsarServiceBaseTest {
         awaitPendingAcks(segment, ofStaying.size());
         TxnID txnId = TxnIds.fromKey(pendingAcks(segment).get(0).txnId());
 
+        leaving.acknowledgeCumulative(ofLeaving.get(ofLeaving.size() - 1).id());
+        Awaitility.await().atMost(TIMEOUT).untilAsserted(() ->
+                assertThat(cursor(segment).getNumberOfEntriesInBacklog(false)).isEqualTo(ofStaying.size()));
         leaving.close();
-        List<Message<String>> takenOver = receive(staying, ofLeaving.size());
-        assertThat(values(takenOver)).containsExactlyInAnyOrderElementsOf(values(ofLeaving));
+        awaitSubscription(segment, SubType.Exclusive, 1);
+        int laterCount = 8;
+        try (var producer = v5Client.newProducer(Schema.string()).topic(topicName)
+                .batchingPolicy(BatchingPolicy.ofDisabled()).create()) {
+            for (int i = 0; i < laterCount; i++) {
+                producer.newMessage().key("key-" + i).value("later-" + i).send();
+            }
+        }
+        List<Message<String>> later = receive(staying, laterCount);
+        assertThat(values(later)).allMatch(value -> value.startsWith("later-"));
         Transaction other = v5Client.newTransaction();
         if (otherAcknowledges) {
-            staying.acknowledgeCumulative(takenOver.get(takenOver.size() - 1).id(), other);
+            staying.acknowledgeCumulative(later.get(later.size() - 1).id(), other);
             awaitPendingAcks(segment, ofStaying.size() + 1);
             TxnID otherId = pendingAcks(segment).stream().map(op -> TxnIds.fromKey(op.txnId()))
                     .filter(id -> !id.equals(txnId)).findFirst().orElseThrow();
@@ -168,7 +181,7 @@ public class V5TransactionPendingAckTest extends MockedPulsarServiceBaseTest {
         awaitPendingAcks(segment, 0);
         staying.close();
 
-        List<String> expected = new ArrayList<>(values(ofLeaving));
+        List<String> expected = new ArrayList<>(values(later));
         if (!commit) {
             expected.addAll(values(ofStaying));
         }
