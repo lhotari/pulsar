@@ -20,9 +20,11 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -388,6 +390,49 @@ public class DagWatchSessionTest {
         Awaitility.await().untilAsserted(() -> assertEquals(sentEpochs(), List.of(2L)));
         hanging.complete(Optional.of(metadata(1)));
         assertEquals(sentEpochs(), List.of(2L));
+        verify(resources, times(2)).getScalableTopicMetadataAsync(TOPIC, true);
+    }
+
+    /** The read that exceeded the timeout got a later state than the next one, and its layout is built first. */
+    @Test
+    public void testReadsThatOverlapDoNotSendTheLayoutsBackwards() {
+        when(resources.getOperationTimeoutSec()).thenReturn(1);
+        var hanging = new CompletableFuture<Optional<ScalableTopicMetadata>>();
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(hanging,
+                CompletableFuture.completedFuture(Optional.of(metadata(5))),
+                CompletableFuture.completedFuture(Optional.of(metadata(7))));
+        var heldBack = new CompletableFuture<Optional<GetResult>>();
+        when(resources.getStore().get(any())).thenReturn(heldBack,
+                CompletableFuture.completedFuture(Optional.empty()));
+        notifyChange(session, TOPIC_PATH);
+        notifyChange(session, TOPIC_PATH);
+        verify(resources, timeout(10_000).times(2)).getScalableTopicMetadataAsync(TOPIC, true);
+
+        hanging.complete(Optional.of(metadata(6)));
+        assertEquals(sentEpochs(), List.of(6L));
+        // It can't be told which one is newer, and there may be no other notification: another read decides.
+        heldBack.complete(Optional.empty());
+        assertEquals(sentEpochs(), List.of(6L, 7L));
+    }
+
+    /** The timeout of a read counts from its start, and no more than two reads for notifications are open. */
+    @Test
+    public void testReadsThatHangDoNotPileUp() {
+        when(resources.getOperationTimeoutSec()).thenReturn(1);
+        var second = new CompletableFuture<Optional<ScalableTopicMetadata>>();
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(new CompletableFuture<>(), second,
+                CompletableFuture.completedFuture(Optional.of(metadata(3))));
+        layoutsAreBuiltAtOnce();
+        notifyChange(session, TOPIC_PATH);
+        notifyChange(session, TOPIC_PATH);
+        verify(resources, timeout(10_000).times(2)).getScalableTopicMetadataAsync(TOPIC, true);
+        notifyChange(session, TOPIC_PATH);
+        verify(resources, after(1500).times(2)).getScalableTopicMetadataAsync(TOPIC, true);
+        assertEquals(sentEpochs(), List.of());
+
+        second.complete(Optional.of(metadata(2)));
+        assertEquals(sentEpochs().get(sentEpochs().size() - 1), 3L);
+        verify(resources, times(3)).getScalableTopicMetadataAsync(TOPIC, true);
     }
 
     /** The first read fails: the next one still follows. */

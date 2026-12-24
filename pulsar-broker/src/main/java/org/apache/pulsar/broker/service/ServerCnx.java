@@ -1026,8 +1026,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
                     session.start()
                             .thenAcceptAsync(session::pushInitialResponse, ctx.executor())
-                            .exceptionally(ex -> {
+                            // On the event loop, where the layouts are sent
+                            .exceptionallyAsync(ex -> {
                                 Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                                if (session.isLayoutSent()) {
+                                    // An update has overtaken this. The client watches the topic already, and would
+                                    // not notice that the session ends.
+                                    log.warn().attr("topic", topicName).exception(cause)
+                                            .log("Ignoring the failure of a ScalableTopicLookup that an update"
+                                                    + " has answered");
+                                    return null;
+                                }
                                 log.warn().attr("topic", topicName).exception(cause)
                                         .log("ScalableTopicLookup failed");
                                 var removed = dagWatchSessions.remove(sessionId);
@@ -1036,12 +1045,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 }
                                 session.close();
                                 request.failure();
-                                ctx.executor().execute(() ->
-                                    ctx.writeAndFlush(Commands.newScalableTopicError(sessionId,
-                                            ServerError.TopicNotFound, cause.getMessage()))
-                                );
+                                ctx.writeAndFlush(Commands.newScalableTopicError(sessionId,
+                                        ServerError.TopicNotFound, cause.getMessage()));
                                 return null;
-                            });
+                            }, ctx.executor());
                 })
                 .exceptionally(ex -> {
                     logAuthException(remoteAddress, "scalable-topic-lookup", getPrincipal(),

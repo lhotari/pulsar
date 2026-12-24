@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.broker.resources.PulsarResources;
+import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.scalable.ConsumerAssignment;
 import org.apache.pulsar.broker.service.scalable.ConsumerSession;
@@ -252,6 +253,30 @@ public class ScalableTopicRequestMetricsTest {
         assertSessions("topic", 1);
         channel.close();
         assertSessions("topic", 0);
+    }
+
+    /** The topic was migrated meanwhile. The client has its layout, and wouldn't notice the end of the session. */
+    @Test
+    public void aLateLookupFailureDoesNotEndASessionThatWorks() {
+        var resources = spyScalableResources();
+        var partitions = new CompletableFuture<PartitionedTopicMetadata>();
+        doReturn(partitions).when(brokerService).fetchPartitionedTopicMetadataAsync(any());
+        connect();
+        channel.writeInbound(Commands.newScalableTopicLookup(1, "persistent://public/default/t"));
+        await().until(() -> !dagSessions.isEmpty());
+        var session = dagSessions.get(0);
+        session.onMetadataChanged(ScalableTopicMetadata.builder().epoch(1).build());
+        assertThat(readResponse().getScalableTopicUpdate().getDag().getEpoch()).isEqualTo(1);
+
+        partitions.completeExceptionally(new IllegalStateException("lookup failed"));
+        channel.runPendingTasks();
+        assertThat(channel.<Object>readOutbound()).as("no error").isNull();
+        verify(resources, never()).deregisterPathListener(any());
+        assertSessions("topic", 1);
+        assertRequestCount("lookup", "success", 1);
+        assertRequestCount("lookup", "failure", 0);
+        session.onMetadataChanged(ScalableTopicMetadata.builder().epoch(2).build());
+        assertThat(readResponse().getScalableTopicUpdate().getDag().getEpoch()).isEqualTo(2);
     }
 
     @Test
