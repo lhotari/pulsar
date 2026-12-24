@@ -1198,14 +1198,11 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                         if (afterV4EnqueueHook != null) {
                             afterV4EnqueueHook.accept(ackFuture);
                         }
-                        if (!ackFuture.isDone()) {
+                        boolean pending = !ackFuture.isDone();
+                        if (pending) {
                             // Handed over: the v4 producer accounts for the payload from here on. A
                             // send whose result is already in keeps its share until finish().
                             releasePayloadShare(queuedSend);
-                            if (queuedSend.synchronousResult != null) {
-                                // Match blocking send's immediate flush even when batching is on.
-                                producer.flushAsync();
-                            }
                         }
                         ackFuture.whenComplete((v4MsgId, ex) -> {
                             if (ex == null) {
@@ -1220,6 +1217,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                                 }
                             }
                         });
+                        if (pending && queuedSend.synchronousResult != null) {
+                            flushSynchronousSend(producer, routedSegmentId);
+                        }
                     } finally {
                         queuedSend.dispatching = false;
                     }
@@ -1242,6 +1242,17 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             failIfUpToFailed(send);
         }
         return true;
+    }
+
+    /** Match blocking send's immediate flush even when batching is on. If it fails, the send still gets its result. */
+    private void flushSynchronousSend(org.apache.pulsar.client.api.Producer<T> producer, long segmentId) {
+        try {
+            producer.flushAsync();
+        } catch (Throwable e) {
+            log.warn().attr("segmentId", segmentId).exception(e)
+                    .log("Failed to flush after a synchronous send. The producer continues waiting for its result, and"
+                            + " the normal batching mechanism can still send the message");
+        }
     }
 
     /**

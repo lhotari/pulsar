@@ -56,6 +56,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -298,6 +299,22 @@ public class ScalableTopicProducerRetryContractTest {
             assertThat(harness.flushed.await(10, TimeUnit.SECONDS)).isTrue();
             assertThat(send).succeedsWithin(10, TimeUnit.SECONDS);
             assertThat(dispatched.result()).isCompleted();
+            assertThat(harness.memory.currentUsage()).isZero();
+        }
+    }
+
+    @Test
+    public void aSynchronousSendGetsItsResultWhenTheFlushFails() throws Exception {
+        try (var harness = new Harness(0)) {
+            harness.flushFailure = new IllegalStateException("injected");
+            for (int i = 0; i < 2; i++) {
+                var send = harness.send(true);
+                Attempt dispatched = harness.nextAttempt();
+                // The producer doesn't flush for a send that already has its result.
+                assertThat(harness.failedFlushes.tryAcquire(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(dispatched.result().complete(MessageId.earliest)).isTrue();
+                assertThat(send).succeedsWithin(10, TimeUnit.SECONDS);
+            }
             assertThat(harness.memory.currentUsage()).isZero();
         }
     }
@@ -907,6 +924,8 @@ public class ScalableTopicProducerRetryContractTest {
         final AtomicReference<DagWatchClient.LayoutChangeListener> listener = new AtomicReference<>();
         final ScalableTopicProducer<String> producer;
         volatile boolean acknowledgeOnFlush;
+        volatile RuntimeException flushFailure;
+        final Semaphore failedFlushes = new Semaphore(0);
         ClientSegmentLayout current = layout(0);
 
         Harness(long timeoutMs) {
@@ -1017,6 +1036,10 @@ public class ScalableTopicProducerRetryContractTest {
                 return builder;
             });
             when(segment.flushAsync()).thenAnswer(__ -> {
+                if (flushFailure != null) {
+                    failedFlushes.release();
+                    throw flushFailure;
+                }
                 if (acknowledgeOnFlush) {
                     attempts.stream().filter(a -> a.segmentId() == segmentId)
                             .forEach(a -> a.result().complete(MessageId.earliest));
