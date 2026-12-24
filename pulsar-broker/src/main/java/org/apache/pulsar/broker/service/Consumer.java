@@ -546,10 +546,6 @@ public class Consumer {
     }
 
     /**
-     * Close the consumer if: a. the connection is dropped b. connection is open (graceful close) and there are no
-     * pending message acks
-     */
-    /**
      * Whether the caller is to take this consumer off its topic's usage count: true for the first caller only, as
      * the consumer's removal from its subscription and a failed subscribe can both happen.
      */
@@ -557,6 +553,10 @@ public class Consumer {
         return usageCountReleased.compareAndSet(false, true);
     }
 
+    /**
+     * Close the consumer if: a. the connection is dropped b. connection is open (graceful close) and there are no
+     * pending message acks
+     */
     public void close() throws BrokerServiceException {
         close(false);
     }
