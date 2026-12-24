@@ -254,18 +254,14 @@ public class DualMetadataStore implements MetadataStoreExtended {
                     .initialDelay(Duration.ofMillis(100))
                     .mandatoryStop(Duration.ofSeconds(60))
                     .maxBackoff(Duration.ofSeconds(60)).build();
-            while (System.currentTimeMillis() - startTime < 60_000) {
-                int pending = pendingSourceWrites.get();
-                if (pending == 0) {
-                    break;
-                } else {
-                    log.info().attr("pending", pendingSourceWrites.get())
-                            .log("Waiting for pending source writes to complete");
-                    Thread.sleep(backoff.next().toMillis());
-                }
+            int pending;
+            // Only the value read by the loop counts: a write that is refused is also counted for a moment
+            while ((pending = pendingSourceWrites.get()) != 0 && System.currentTimeMillis() - startTime < 60_000) {
+                log.info().attr("pending", pending).log("Waiting for pending source writes to complete");
+                Thread.sleep(backoff.next().toMillis());
             }
 
-            if (pendingSourceWrites.get() != 0) {
+            if (pending != 0) {
                 log.error("Failed to wait for pending writes to complete");
                 return;
             }
@@ -467,48 +463,50 @@ public class DualMetadataStore implements MetadataStoreExtended {
 
     @Override
     public CompletableFuture<Stat> put(String path, byte[] value, Optional<Long> expectedVersion, Set<Option> opts) {
-        switch (migrationState.getPhase()) {
-            case NOT_STARTED, FAILED -> {
-                if (OptionsHelper.isEphemeral(opts)) {
-                    localEphemeralPaths.add(path);
-                }
-                pendingSourceWrites.incrementAndGet();
-                var future = sourceStore.put(path, value, expectedVersion, opts);
-                future.whenComplete((result, e) -> pendingSourceWrites.decrementAndGet());
-                return future;
+        return write(() -> {
+            if (OptionsHelper.isEphemeral(opts)) {
+                localEphemeralPaths.add(path);
             }
-            case PREPARATION, COPYING -> {
-                return CompletableFuture.failedFuture(READ_ONLY_STATE_EXCEPTION);
-            }
-            case COMPLETED -> {
-                return targetStore.put(path, value, expectedVersion, opts);
-            }
-            default -> throw new IllegalStateException("Invalid phase " + migrationState.getPhase());
-        }
+        }, () -> sourceStore.put(path, value, expectedVersion, opts),
+                () -> targetStore.put(path, value, expectedVersion, opts));
     }
 
     @Override
     public CompletableFuture<Void> delete(String path, Optional<Long> expectedVersion, Set<Option> opts) {
-        switch (migrationState.getPhase()) {
-            case NOT_STARTED, FAILED -> {
-                localEphemeralPaths.remove(path);
+        return write(() -> localEphemeralPaths.remove(path),
+                () -> sourceStore.delete(path, expectedVersion, opts),
+                () -> targetStore.delete(path, expectedVersion, opts));
+    }
 
-                pendingSourceWrites.incrementAndGet();
-                var future = sourceStore.delete(path, expectedVersion, opts);
-                future.whenComplete((result, e) -> pendingSourceWrites.decrementAndGet());
-                return future;
-            }
-
-            case PREPARATION, COPYING -> {
-                return CompletableFuture.failedFuture(READ_ONLY_STATE_EXCEPTION);
-            }
-
-            case COMPLETED -> {
-                return targetStore.delete(path, expectedVersion, opts);
-            }
-
-            default -> throw new IllegalStateException("Invalid phase " + migrationState.getPhase());
+    /**
+     * Makes a write to the store of the current migration phase. It fails during PREPARATION and COPYING. In
+     * NOT_STARTED and FAILED, it's counted as a pending source write, which the preparation waits for.
+     *
+     * @param trackEphemeral updates {@link #localEphemeralPaths} for a write to the source store
+     */
+    private <T> CompletableFuture<T> write(Runnable trackEphemeral, Supplier<CompletableFuture<T>> sourceWrite,
+                                           Supplier<CompletableFuture<T>> targetWrite) {
+        // Count the write before checking the phase: a preparation changes the phase before it reads the count, so it
+        // waits for every write that found the earlier phase
+        pendingSourceWrites.incrementAndGet();
+        MigrationPhase phase = migrationState.getPhase();
+        if (phase != MigrationPhase.NOT_STARTED && phase != MigrationPhase.FAILED) {
+            pendingSourceWrites.decrementAndGet();
         }
+        return switch (phase) {
+            case NOT_STARTED, FAILED -> {
+                trackEphemeral.run();
+                CompletableFuture<T> future = FutureUtil.supplySafely(sourceWrite);
+                future.whenComplete((result, e) -> pendingSourceWrites.decrementAndGet());
+                // Return a copy: a caller completing it, e.g. with orTimeout(), must not end the count before the
+                // write completes
+                CompletableFuture<T> copy = new CompletableFuture<>();
+                FutureUtil.completeAfter(copy, future);
+                yield copy;
+            }
+            case PREPARATION, COPYING -> CompletableFuture.failedFuture(READ_ONLY_STATE_EXCEPTION);
+            case COMPLETED -> FutureUtil.supplySafely(targetWrite);
+        };
     }
 
     /**
@@ -520,34 +518,15 @@ public class DualMetadataStore implements MetadataStoreExtended {
      */
     <T> CompletableFuture<T> cacheWrite(DualMetadataCache<?> cache, String path, Set<Option> opts,
                                         Supplier<CompletableFuture<T>> write) {
-        MigrationPhase phase;
-        // Check the phase and count the write under the lock that the phase changes take, so that a preparation
-        // started after the check waits for the write
-        synchronized (migrationLock) {
-            phase = migrationState.getPhase();
-            if (phase == MigrationPhase.NOT_STARTED || phase == MigrationPhase.FAILED) {
-                if (OptionsHelper.isEphemeral(opts)) {
-                    localEphemeralPaths.add(path);
-                }
-                pendingSourceWrites.incrementAndGet();
+        return write(() -> {
+            if (OptionsHelper.isEphemeral(opts)) {
+                localEphemeralPaths.add(path);
             }
-        }
-        return switch (phase) {
-            case NOT_STARTED, FAILED -> {
-                CompletableFuture<T> future = FutureUtil.supplySafely(write);
-                future.whenComplete((result, e) -> pendingSourceWrites.decrementAndGet());
-                // Return a copy: a caller completing it, e.g. with orTimeout(), must not end the count before the
-                // write completes
-                CompletableFuture<T> copy = new CompletableFuture<>();
-                FutureUtil.completeAfter(copy, future);
-                yield copy;
-            }
-            case PREPARATION, COPYING -> CompletableFuture.failedFuture(READ_ONLY_STATE_EXCEPTION);
-            // The completion switches the caches after changing the phase. Until then, the cache would write to the
-            // source store, which has already been copied.
-            case COMPLETED -> cache.isOnTargetStore() ? FutureUtil.supplySafely(write)
-                    : CompletableFuture.failedFuture(READ_ONLY_STATE_EXCEPTION);
-        };
+        }, write,
+                // The completion switches the caches after changing the phase. Until then, the cache would write to
+                // the source store, which has already been copied.
+                () -> cache.isOnTargetStore() ? write.get()
+                        : CompletableFuture.failedFuture(READ_ONLY_STATE_EXCEPTION));
     }
 
     /**
@@ -624,22 +603,8 @@ public class DualMetadataStore implements MetadataStoreExtended {
 
     @Override
     public CompletableFuture<Void> deleteRecursive(String path, Set<Option> opts) {
-        switch (migrationState.getPhase()) {
-            case NOT_STARTED, FAILED -> {
-                pendingSourceWrites.incrementAndGet();
-                var future = sourceStore.deleteRecursive(path, opts);
-                future.whenComplete((result, e) -> pendingSourceWrites.decrementAndGet());
-                return future;
-            }
-            case PREPARATION, COPYING -> {
-                return CompletableFuture.failedFuture(READ_ONLY_STATE_EXCEPTION);
-            }
-            case COMPLETED -> {
-                return targetStore.deleteRecursive(path, opts);
-            }
-
-            default -> throw new IllegalStateException("Invalid phase " + migrationState.getPhase());
-        }
+        return write(() -> { }, () -> sourceStore.deleteRecursive(path, opts),
+                () -> targetStore.deleteRecursive(path, opts));
     }
 
     @Override
