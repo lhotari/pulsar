@@ -91,6 +91,7 @@ import org.apache.pulsar.tests.performance.report.ProfileReport;
 import org.apache.pulsar.tests.performance.report.ReportsUrl;
 import org.apache.pulsar.tests.performance.report.RunInfo;
 import org.apache.pulsar.tests.performance.report.RunReport;
+import org.apache.pulsar.tests.performance.tools.BacklogCheckMarkers;
 import org.apache.pulsar.tests.performance.tools.IotScenario;
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.BindMode;
@@ -475,10 +476,11 @@ public class PerformanceLauncher implements Callable<Integer> {
                     + " behaviors.processingFailures don't support cluster.remote");
         }
         IotScenario.AcknowledgmentBatch acknowledgmentBatch = iotScenario.applications().acknowledgmentBatch();
-        if (acknowledgmentBatch != null && acknowledgmentBatch.transactional()
+        if (acknowledgmentBatch != null && acknowledgmentBatch.transactionClient()
                 && !"true".equals(clusterSettings.brokers().env().get("transactionCoordinatorEnabled"))) {
-            throw new IllegalArgumentException("applications.acknowledgmentBatch.mode transaction needs"
-                    + " cluster.brokers.env.transactionCoordinatorEnabled \"true\"");
+            throw new IllegalArgumentException("applications.acknowledgmentBatch needs"
+                    + " cluster.brokers.env.transactionCoordinatorEnabled \"true\", except in mode plain with"
+                    + " transactionClient false");
         }
         // The launcher's topic admin requests go through a proxy, which forwards each to the broker that owns the
         // topic: a broker redirects them to the owner's name in the cluster's network, which the launcher's host
@@ -811,7 +813,11 @@ public class PerformanceLauncher implements Callable<Integer> {
                         PerformanceLauncher::status);
                 runFailure = CompletableFuture.anyOf(runFailure, backlogCheck.failure());
             }
-            awaitWorkloads(workloads, workload.path("timeoutSeconds").intValue() + 60, runFailure);
+            awaitWorkloads(workloads, workloadLimitSeconds(workload.path("timeoutSeconds").intValue(),
+                    acknowledgmentBatch, iotScenario.applicationCount()), runFailure);
+            if (backlogCheck != null) {
+                backlogCheck.requirePassed();
+            }
             if (seekSettings != null) {
                 // While the network impairments still apply, such as the latency to the offload storage
                 JsonNode gatewaysSummary = loader.mapper().readTree(
@@ -2195,6 +2201,16 @@ public class PerformanceLauncher implements Callable<Integer> {
      * Waits until every workload has exited, and fails as soon as one exits with an error, or when they haven't
      * finished within {@code timeoutSeconds}, with the cause from the failed workload's log.
      */
+    /**
+     * How long the launcher waits for the workloads. With acknowledgmentBatch, the backlog check, the time that the
+     * applications wait longer for it, and closing the applications' pods, one application after another, come after
+     * the workload's own timeout.
+     */
+    static int workloadLimitSeconds(int timeoutSeconds, IotScenario.AcknowledgmentBatch batch, int applications) {
+        return timeoutSeconds + 60 + (batch == null ? 0
+                : (int) BacklogCheckMarkers.MARGIN_SECONDS + batch.timeoutSeconds() * (1 + applications));
+    }
+
     private static void awaitWorkloads(List<Workload> workloads, int timeoutSeconds, CompletableFuture<?> failure)
             throws Exception {
         Map<Workload, CompletableFuture<Integer>> running = new LinkedHashMap<>();

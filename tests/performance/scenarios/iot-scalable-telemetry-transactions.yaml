@@ -21,7 +21,8 @@
 # receives more. The metadata store is Oxia, which transactions of scalable topics are designed for.
 # Larger transactions: --set workloads.iotTelemetry.applications.acknowledgmentBatch.messages=100. The control, which
 # makes the same acknowledgments without transactions: --set
-# workloads.iotTelemetry.applications.acknowledgmentBatch.mode=plain. The transaction coordinator is on in each of them.
+# workloads.iotTelemetry.applications.acknowledgmentBatch.mode=plain. The transaction coordinator is on in each of them,
+# and the clients connect to it.
 extends: iot-scalable-telemetry.yaml
 cluster:
   metadataStore: oxia
@@ -36,6 +37,10 @@ workloads:
       count: 2
       podsPerApplication: 16
       scalableConsumer: stream
+      client:
+        # Each acknowledgment is sent at once, as in a transaction. By default the client groups those without one for
+        # 100 ms, and the control would send fewer
+        acknowledgmentGroupMillis: 0
       acknowledgmentBatch:
         mode: transaction
         messages: 10

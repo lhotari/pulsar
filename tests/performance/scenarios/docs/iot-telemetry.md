@@ -521,12 +521,15 @@ applications:
     messages: 10               # the most messages of a batch
     maxMillis: 1000            # after the first message, a batch is acknowledged with fewer; 1000 by default
     timeoutSeconds: 60         # the longest that creating, committing, closing and the backlog check may each take
+    transactionClient: true    # the clients connect to the transaction coordinators, in both modes; true by default
 ```
 
 The pod's thread receives and processes the messages, acknowledges the last one cumulatively, commits, and waits for the
 commit before it receives more. It creates the transaction when the batch is complete, so that none is open while it
-waits for messages. `mode: transaction` needs the broker setting `transactionCoordinatorEnabled: "true"`.
-Leave it on for the `plain` control too, so that only the acknowledgment differs:
+waits for messages. The clients connect to the transaction coordinators in both modes, which needs the broker setting
+`transactionCoordinatorEnabled: "true"`. The scenario also sets `client.acknowledgmentGroupMillis: 0`: the client
+never groups acknowledgments in a transaction, but by default it groups the others for 100 ms, and would send fewer of
+them. So only the transaction differs from the `plain` control:
 
 ```bash
 S=tests/performance/scenarios/iot-scalable-telemetry-transactions.yaml
@@ -535,20 +538,28 @@ B=workloads.iotTelemetry.applications.acknowledgmentBatch
 ./gradlew :tests:performance:launcher:run --args="--scenario $S --set $B.messages=100 --set $B.mode=plain"
 ```
 
-`mode: plain` with `messages: 1` acknowledges after every message, as the other scenarios do, with the checks below.
+Applications without transactions usually leave the grouping on, so the control shows what the transactions add to the
+same acknowledgments, not what acknowledging usually costs such applications.
+
+`mode: plain` with `messages: 1` acknowledges after every message, with the checks below. To measure without a
+transaction coordinator, set `transactionClient: false` with `mode: plain`, and the broker setting to `"false"`.
 
 - A warmup round and the run are complete when every message is committed, not only received. The last messages before
   a pause are a batch of fewer messages, which `maxMillis` ends.
 - A failed commit fails the run, and so does a duplicate, since its message would be committed twice.
 - A commit completes before the broker has applied its acknowledgments. After the last commit, and before the pods
   close, the launcher asks for the stats of every segment until every subscription's backlog is 0. The run fails when
-  one isn't within `timeoutSeconds`, or when a segment's stats or a subscription is missing.
+  one isn't within `timeoutSeconds`, or when a segment's stats or a subscription is missing. It also fails when the
+  applications haven't committed every message at the workload's timeout, since the backlog isn't checked then.
+- `timeoutSeconds` limits the closing of each application's pods, except for the pods' threads, which have 30 s to end.
+  It doesn't limit closing the clients at the end, or the consumers of a pod that couldn't open.
 - An acknowledgment that was lost isn't visible when a later one covers its messages, since they are cumulative.
 - The run report's Committed batches section has the batches' sizes, their rate, and the latencies of creating and
   committing the transactions and from publishing to the commit. Without transactions, a batch counts as committed when
   the client has taken its acknowledgment.
-- With `topicStats.source: metrics`, the section also has the brokers' reads, writes and failed writes per second in the
-  metadata store. `metadata-operations.csv` has the samples. The writes aren't only those of the transactions: with
+- With `topicStats.source: metrics`, the section also has the brokers' gets, puts and deletes per second in the metadata
+  store. The brokers' metric counts no other operations, such as the range scan of each commit, so these aren't all of
+  the reads. `metadata-operations.csv` has the samples. The puts aren't only those of the transactions: with
   the transaction coordinator on, the broker also stores a segment's watermark after publishes, one write for each
   published entry or for several at once, in the `plain` control too.
 - `behaviors.podRestarts` isn't supported: a restarted pod would receive its uncommitted messages again.

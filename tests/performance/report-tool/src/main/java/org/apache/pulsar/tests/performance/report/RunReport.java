@@ -84,7 +84,8 @@ public final class RunReport {
     public static final String MESSAGES_PER_PARTITION_HEADER = "topic,partition,messages";
     /** With {@code topicStats.source: metrics}, the operations of all the brokers on the metadata store so far. */
     public static final String METADATA_OPERATIONS_FILE = "metadata-operations.csv";
-    public static final String METADATA_OPERATIONS_HEADER = "epochMillis,reads,writes,failedWrites";
+    public static final String METADATA_OPERATIONS_HEADER = "startEpochMillis,endEpochMillis,gets,puts,deletes,"
+            + "failedPuts,failedDeletes";
     /** With the topic stats sampled from the brokers' metrics, how often and what the requests took. */
     public static final String TOPIC_STATS_SAMPLING_FILE = "topic-stats-sampling.json";
     /**
@@ -475,7 +476,7 @@ public final class RunReport {
                     chartFooter(run.info(), run.finished()));
         }
         ContainerStatsReport.append(report, runDirectory, measurementStart, measurementEnd,
-                Math.max(lastMeasuredReceipt(consumers), lastMeasuredCommit(consumers)),
+                lastMeasuredReceipt(consumers), lastMeasuredCommit(consumers),
                 producer.path("measurementMessages").asLong());
         appendMetrics(report, runDirectory, mapper);
         appendHeapDumps(report, runDirectory);
@@ -1019,8 +1020,7 @@ public final class RunReport {
                         + " after those that it had %,d ms after the first, %s. The run fails"
                         + " unless the backlog of every subscription on every segment reaches 0 before the pods close."
                         + " An acknowledgment that was lost isn't visible when a later one covers its messages. The"
-                        + " numbers are the measured messages', and the rates are until the last commit, as is the"
-                        + " containers' CPU time that is shown until the last receipt.%n%n"
+                        + " numbers are the measured messages', and the rates are until the last commit.%n%n"
                         + "| Application | Batches | Partial | Failed | Messages per batch, min / p10 / p50 / max |"
                         + " Batches/s | Messages/s | Create p50 / p99 | Commit p50 / p99 |"
                         + " Publish to commit p50 / p99 |%n"
@@ -1044,8 +1044,8 @@ public final class RunReport {
     }
 
     /**
-     * The brokers' metadata operations per second between the first and the last sample within the time. Nothing
-     * without two samples.
+     * The brokers' metadata operations per second between the first and the last sample that were collected within the
+     * time, so that neither has operations from outside it. Nothing without two samples.
      */
     static void appendMetadataOperations(StringBuilder report, Path runDirectory, long from, long to)
             throws IOException {
@@ -1055,17 +1055,19 @@ public final class RunReport {
         }
         List<long[]> samples = Files.readAllLines(file).stream().skip(1)
                 .map(line -> Stream.of(line.split(",")).mapToLong(Long::parseLong).toArray())
-                .filter(sample -> sample.length == 4 && sample[0] >= from && sample[0] <= to).toList();
+                .filter(sample -> sample.length == 7 && sample[0] >= from && sample[1] <= to).toList();
         if (samples.size() < 2) {
             return;
         }
         long[] first = samples.get(0);
         long[] last = samples.get(samples.size() - 1);
         double seconds = (last[0] - first[0]) / 1000.0;
-        report.append(String.format(Locale.ROOT, "%nThe brokers made %s reads, %s successful writes and %s failed"
-                        + " writes per second in the metadata store, over %.0f s of the measured time until the last"
-                        + " commit. [The samples](%s)%n", rate(last[1] - first[1], seconds),
-                rate(last[2] - first[2], seconds), rate(last[3] - first[3], seconds), seconds,
+        report.append(String.format(Locale.ROOT, "%nThe brokers made %s gets, %s puts and %s deletes per second in the"
+                        + " metadata store, and %s puts and %s deletes per second failed, over %.0f s of the measured"
+                        + " time until the last commit. The brokers' metric doesn't count other operations, such as the"
+                        + " range scan of each commit. [The samples](%s)%n", rate(last[2] - first[2], seconds),
+                rate(last[3] - first[3], seconds), rate(last[4] - first[4], seconds),
+                rate(last[5] - first[5], seconds), rate(last[6] - first[6], seconds), seconds,
                 METADATA_OPERATIONS_FILE));
     }
 

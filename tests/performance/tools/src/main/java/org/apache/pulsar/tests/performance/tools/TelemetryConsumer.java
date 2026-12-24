@@ -94,7 +94,6 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
     private static final long STARTUP_PROGRESS_INTERVAL_SECONDS = 5;
     private static final long ACKNOWLEDGE_TIMEOUT_MILLIS = 1000;
     private static final long LISTENER_TIMEOUT_MILLIS = 30_000;
-    private static final long BACKLOG_CHECK_MARGIN_SECONDS = 30;
 
     @Override
     public Integer call() throws Exception {
@@ -190,11 +189,10 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 Thread.sleep(100);
             }
         }
-        if (batch != null && receiving.isEmpty()) {
-            BacklogCheckMarkers.markCommitted(coordinationDirectory(), runId);
+        if (batch != null) {
             // The launcher fails the run at its timeout, which says more than this one
-            BacklogCheckMarkers.awaitDrained(coordinationDirectory(), runId, System.nanoTime()
-                    + TimeUnit.SECONDS.toNanos(batch.timeoutSeconds() + BACKLOG_CHECK_MARGIN_SECONDS));
+            succeeded &= BacklogCheckMarkers.check(receiving.isEmpty(), coordinationDirectory(), runId,
+                    batch.timeoutSeconds() + BacklogCheckMarkers.MARGIN_SECONDS);
         }
         // The applications that timed out write what they received too, and those whose pods stayed open finish now
         receiving.addAll(committed);

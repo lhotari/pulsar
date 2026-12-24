@@ -116,6 +116,7 @@ final class MetricsStatsSampler implements AutoCloseable {
     private void sample() {
         try {
             BrokerMetrics metrics = new BrokerMetrics();
+            long startedEpochMs = System.currentTimeMillis();
             long started = System.nanoTime();
             boolean everyBroker = true;
             for (String url : brokerHttpUrls) {
@@ -127,6 +128,7 @@ final class MetricsStatsSampler implements AutoCloseable {
                 }
             }
             long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            long endedEpochMs = System.currentTimeMillis();
             // After the metrics, so that a change before or while they were read shows
             Set<String> changed = currentNames != null ? readNames() : Set.of();
             // Closing the sampler interrupts a request, whose missing stats say nothing about the topics
@@ -138,7 +140,7 @@ final class MetricsStatsSampler implements AutoCloseable {
                 write(metrics, changed);
                 // Without a broker, the sum of the counters would fall
                 if (everyBroker) {
-                    writeMetadataOperations(metrics);
+                    writeMetadataOperations(metrics, startedEpochMs, endedEpochMs);
                 }
             }
         } catch (InterruptedException e) {
@@ -201,10 +203,11 @@ final class MetricsStatsSampler implements AutoCloseable {
         }
     }
 
-    void writeMetadataOperations(BrokerMetrics metrics) throws IOException {
+    /** Writes a sample with the times when its first request started and its last one ended. */
+    void writeMetadataOperations(BrokerMetrics metrics, long startedEpochMs, long endedEpochMs) throws IOException {
         String operations = metrics.metadataOperations();
         if (operations != null) {
-            metadataWriter.write(System.currentTimeMillis() + "," + operations);
+            metadataWriter.write(startedEpochMs + "," + endedEpochMs + "," + operations);
             metadataWriter.newLine();
             metadataWriter.flush();
         }

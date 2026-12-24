@@ -96,12 +96,12 @@ public class MetricsStatsSamplerTest {
                 + "status=\"success\"} 5");
         try (MetricsStatsSampler sampler = new MetricsStatsSampler(List.of(), 5, PARTITIONS, null, List.of("app-0"),
                 run)) {
-            sampler.writeMetadataOperations(metrics(0));
-            sampler.writeMetadataOperations(operations);
+            sampler.writeMetadataOperations(metrics(0), 1_000, 1_200);
+            sampler.writeMetadataOperations(operations, 6_000, 6_300);
         }
-        assertThat(Files.readAllLines(run.resolve(RunReport.METADATA_OPERATIONS_FILE)).stream()
-                .map(line -> line.substring(line.indexOf(',') + 1)))
-                .containsExactly("reads,writes,failedWrites", "0,5,0");
+        assertThat(Files.readAllLines(run.resolve(RunReport.METADATA_OPERATIONS_FILE)))
+                .containsExactly("startEpochMillis,endEpochMillis,gets,puts,deletes,failedPuts,failedDeletes",
+                        "6000,6300,0,5,0,0,0");
     }
 
     @Test

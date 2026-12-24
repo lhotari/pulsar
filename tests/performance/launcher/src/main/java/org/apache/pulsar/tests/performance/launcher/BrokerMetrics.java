@@ -120,14 +120,15 @@ final class BrokerMetrics {
     }
 
     /**
-     * The columns of the brokers' metadata operations since they started, without the time: the reads, the writes,
-     * which include the deletes, and the writes that failed, such as by a version conflict. Null when there are none.
+     * The columns of the brokers' metadata operations since they started, without the times: the gets, the puts and
+     * the deletes, and the puts and the deletes that failed, such as by a version conflict. The metric has no other
+     * operations, such as range scans, listing children and checking for existence. Null when there are none.
      */
     String metadataOperations() {
         return metadataOperations.isEmpty() ? null
                 : (operations("get success") + operations("get fail")) + ","
-                + (operations("put success") + operations("del success")) + ","
-                + (operations("put fail") + operations("del fail"));
+                + operations("put success") + "," + operations("del success") + ","
+                + operations("put fail") + "," + operations("del fail");
     }
 
     private long operations(String typeAndStatus) {

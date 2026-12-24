@@ -21,13 +21,16 @@ package org.apache.pulsar.tests.performance.launcher;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -57,6 +60,7 @@ final class BacklogCheck implements AutoCloseable {
     private final CompletableFuture<Void> failure = new CompletableFuture<>();
     // Set by close(), whose interrupt ends a check in progress without it having failed
     private volatile boolean closing;
+    private volatile boolean passed;
     private Thread thread;
 
     BacklogCheck(PulsarAdmin admin, IotScenario scenario, Consumer<String> status) {
@@ -76,7 +80,7 @@ final class BacklogCheck implements AutoCloseable {
         return check;
     }
 
-    private void run(Path coordinationDirectory, String runId, long timeoutSeconds) {
+    void run(Path coordinationDirectory, String runId, long timeoutSeconds) {
         try {
             try {
                 BacklogCheckMarkers.awaitCommitted(coordinationDirectory, runId,
@@ -86,6 +90,7 @@ final class BacklogCheck implements AutoCloseable {
                 return;
             }
             awaitDrained(TimeUnit.SECONDS.toMillis(scenario.applications().acknowledgmentBatch().timeoutSeconds()));
+            passed = true;
             BacklogCheckMarkers.markDrained(coordinationDirectory, runId);
         } catch (Exception e) {
             if (!closing) {
@@ -94,15 +99,27 @@ final class BacklogCheck implements AutoCloseable {
         }
     }
 
-    /** Waits until no segment has a backlog, and fails after the timeout with the segments that have one. */
+    /** Fails unless the check has passed: applications that ended without it don't make a run valid. */
+    void requirePassed() {
+        if (!passed) {
+            throw new IllegalStateException("The applications finished, but their subscriptions weren't checked for a"
+                    + " backlog");
+        }
+    }
+
+    /**
+     * Waits until no segment has a backlog, and fails after the timeout with the segments that have one. An answer
+     * after the timeout doesn't count, so only the request that is in progress then can delay the failure.
+     */
     void awaitDrained(long timeoutMillis) throws Exception {
         long started = System.nanoTime();
         List<String> subscriptions = IntStream.range(0, scenario.applicationCount())
                 .mapToObj(scenario::subscriptionName).toList();
-        List<Segment> remaining = new ArrayList<>();
+        // With the latest answer
+        Map<Segment, String> remaining = new LinkedHashMap<>();
         for (String topic : scenario.topicNames()) {
             admin.scalableTopics().getMetadata(topic).getSegments().keySet()
-                    .forEach(segmentId -> remaining.add(new Segment(topic, segmentId)));
+                    .forEach(segmentId -> remaining.put(new Segment(topic, segmentId), "not asked"));
         }
         if (remaining.isEmpty()) {
             throw new IllegalStateException("The topics have no segments to check for a backlog");
@@ -111,29 +128,36 @@ final class BacklogCheck implements AutoCloseable {
         // The subscriptions' types on the segments, which tell whether consumers share a segment
         TreeSet<String> types = new TreeSet<>();
         while (true) {
-            List<String> backlogs = new ArrayList<>();
-            for (Segment segment : List.copyOf(remaining)) {
+            for (Segment segment : List.copyOf(remaining.keySet())) {
                 String backlog = backlog(segment, subscriptions, types);
+                if (elapsedMillis(started) >= timeoutMillis) {
+                    if (backlog != null) {
+                        remaining.put(segment, backlog);
+                    }
+                    throw new IllegalStateException(String.format(Locale.ROOT, "The applications have committed every"
+                            + " message, but after %d s, %d of %d segment(s) aren't known to have no backlog: %s",
+                            timeoutMillis / 1000, remaining.size(), segments, remaining.entrySet().stream()
+                                    .map(left -> left.getKey().topic() + " segment " + left.getKey().segmentId()
+                                            + ": " + left.getValue()).collect(Collectors.joining("; "))));
+                }
                 if (backlog == null) {
                     remaining.remove(segment);
                 } else {
-                    backlogs.add(segment.topic() + " segment " + segment.segmentId() + ": " + backlog);
+                    remaining.put(segment, backlog);
                 }
             }
-            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
             if (remaining.isEmpty()) {
                 status.accept(String.format(Locale.ROOT, "The applications' subscriptions have no backlog left on any"
                         + " of the %d segment(s), %.1f s after the last commit; subscription types: %s", segments,
-                        elapsedMillis / 1000.0, types));
+                        elapsedMillis(started) / 1000.0, types));
                 return;
-            }
-            if (elapsedMillis >= timeoutMillis) {
-                throw new IllegalStateException(String.format(Locale.ROOT, "The applications have committed every"
-                        + " message, but after %d s, %d of %d segment(s) aren't known to have no backlog: %s",
-                        timeoutMillis / 1000, remaining.size(), segments, String.join("; ", backlogs)));
             }
             Thread.sleep(POLL_INTERVAL_MILLIS);
         }
+    }
+
+    private static long elapsedMillis(long started) {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
     }
 
     // What is left on the segment, or null when it has every subscription and none of them has a backlog

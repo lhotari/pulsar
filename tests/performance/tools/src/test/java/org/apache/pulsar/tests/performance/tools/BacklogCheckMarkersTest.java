@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.tests.performance.tools;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.file.Files;
@@ -29,6 +30,22 @@ import org.testng.annotations.Test;
 public class BacklogCheckMarkersTest {
     private static long deadline(long millis) {
         return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+    }
+
+    @Test
+    public void failsWithoutACheckWhenTheLastCommitWasLate() throws Exception {
+        Path directory = Files.createTempDirectory("coordination");
+        // The launcher would find no backlog, but the applications don't ask for it after the workload's timeout
+        BacklogCheckMarkers.markDrained(directory, "run-1");
+
+        assertThat(BacklogCheckMarkers.check(false, directory, "run-1", 10)).isFalse();
+        assertThatThrownBy(() -> BacklogCheckMarkers.awaitCommitted(directory, "run-1", deadline(50)))
+                .isInstanceOf(TimeoutException.class);
+
+        assertThat(BacklogCheckMarkers.check(true, directory, "run-1", 10)).isTrue();
+        BacklogCheckMarkers.awaitCommitted(directory, "run-1", deadline(10_000));
+        assertThatThrownBy(() -> BacklogCheckMarkers.check(true, directory, "run-2", 0))
+                .isInstanceOf(TimeoutException.class);
     }
 
     @Test

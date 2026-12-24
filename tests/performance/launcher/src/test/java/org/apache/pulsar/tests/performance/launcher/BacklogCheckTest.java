@@ -27,6 +27,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -61,6 +63,10 @@ public class BacklogCheckTest {
                 .thenReturn(ScalableTopicMetadata.builder().epoch(0).segments(segments).build());
         IotScenario scenario = mock(IotScenario.class);
         when(scenario.applicationCount()).thenReturn(2);
+        IotScenario.Applications applications = mock(IotScenario.Applications.class);
+        when(applications.acknowledgmentBatch())
+                .thenReturn(new IotScenario.AcknowledgmentBatch("plain", 10, null, 10, null));
+        when(scenario.applications()).thenReturn(applications);
         when(scenario.subscriptionName(0)).thenReturn("app-0");
         when(scenario.subscriptionName(1)).thenReturn("app-1");
         when(scenario.topicNames()).thenReturn(List.of(TOPIC));
@@ -116,6 +122,45 @@ public class BacklogCheckTest {
         assertThatThrownBy(() -> check.awaitDrained(300))
                 .hasMessageContaining("1 of 2 segment(s)")
                 .hasMessageContaining(TOPIC + " segment 1: app-0 has 7");
+    }
+
+    @Test
+    public void doesNotAcceptAnAnswerAfterTheTimeout() throws Exception {
+        when(scalableTopics.getSegmentStats(anyString(), anyLong())).thenAnswer(invocation -> {
+            Thread.sleep(300);
+            return stats(DRAINED);
+        });
+
+        assertThatThrownBy(() -> check.awaitDrained(200)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("2 of 2 segment(s)");
+        // the second segment isn't asked once the time is over
+        verify(scalableTopics, times(1)).getSegmentStats(anyString(), anyLong());
+        assertThat(statuses).isEmpty();
+    }
+
+    @Test
+    public void aRunWithoutAPassedCheckIsNotValid() throws Exception {
+        when(scalableTopics.getSegmentStats(anyString(), anyLong())).thenReturn(stats(DRAINED));
+        Path directory = Files.createTempDirectory("coordination");
+
+        // The applications never told that they had committed every message
+        check.run(directory, "run-1", 0);
+        assertThatThrownBy(() -> check.requirePassed()).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("weren't checked for a backlog");
+        assertThat(check.failure()).isNotDone();
+
+        Files.writeString(directory.resolve("committed-run-1"), "complete\n");
+        check.run(directory, "run-1", 10);
+        check.requirePassed();
+        assertThat(directory.resolve("drained-run-1")).exists();
+    }
+
+    @Test
+    public void theLauncherWaitsForTheCheckAndTheClosing() {
+        assertThat(PerformanceLauncher.workloadLimitSeconds(240, null, 2)).isEqualTo(300);
+        // 30 s that the applications wait longer than the check, and 120 s for the check and each application's pods
+        assertThat(PerformanceLauncher.workloadLimitSeconds(240,
+                new IotScenario.AcknowledgmentBatch("plain", 10, null, 120, null), 2)).isEqualTo(690);
     }
 
     @Test
