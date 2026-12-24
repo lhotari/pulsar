@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -66,6 +67,7 @@ public class TxnMetadataStore {
             new Option.SequenceKeysDeltas(List.of(1L));
 
     private final MetadataStore store;
+    private final BooleanSupplier publishToOutcomes;
 
     /**
      * A {@code /txn/op} record collected to be deleted: its path, the txn it belongs to, and the version it was read
@@ -74,8 +76,18 @@ public class TxnMetadataStore {
      */
     public record OpRecord(String path, String txnId, long version) {}
 
+    /** For a user that doesn't publish events, or only to the paths that older brokers subscribe to. */
     public TxnMetadataStore(MetadataStore store) {
+        this(store, () -> false);
+    }
+
+    /**
+     * @param publishToOutcomes whether to publish events to the paths that can't overlap, see {@link TxnPaths}, which
+     *                          older brokers don't subscribe to. Read for each event.
+     */
+    public TxnMetadataStore(MetadataStore store, BooleanSupplier publishToOutcomes) {
         this.store = store;
+        this.publishToOutcomes = publishToOutcomes;
     }
 
     // ---- Header CRUD -------------------------------------------------------
@@ -408,37 +420,68 @@ public class TxnMetadataStore {
 
     /** Append a per-segment notification event. */
     public CompletableFuture<Stat> publishSegmentEvent(String segment, TxnEvent event) {
-        Set<Option> opts = Set.of(new Option.PartitionKey(TxnPaths.segmentKey(segment)), APPEND_DELTAS);
-        return store.put(TxnPaths.segmentEventsParent(segment), toJson(event), Optional.empty(), opts);
+        return publishEvent(TxnPaths.segmentEventsParent(segment), TxnPaths.segmentOutcomesParent(segment),
+                TxnPaths.segmentKey(segment), event);
     }
 
     /** Append a per-(segment, subscription) notification event. */
     public CompletableFuture<Stat> publishSubscriptionEvent(String segment, String subscription,
                                                             TxnEvent event) {
-        String pk = TxnPaths.ackIndexKey(segment, subscription);
-        Set<Option> opts = Set.of(new Option.PartitionKey(pk), APPEND_DELTAS);
-        return store.put(TxnPaths.subscriptionEventsParent(segment, subscription), toJson(event),
-                Optional.empty(), opts);
+        return publishEvent(TxnPaths.subscriptionEventsParent(segment, subscription),
+                TxnPaths.subscriptionOutcomesParent(segment, subscription),
+                TxnPaths.ackIndexKey(segment, subscription), event);
+    }
+
+    /** Append an event to one of the two paths, both of which the participant subscribes to. */
+    private CompletableFuture<Stat> publishEvent(String eventsParent, String outcomesParent, String partitionKey,
+                                                 TxnEvent event) {
+        String parent = publishToOutcomes.getAsBoolean() ? outcomesParent : eventsParent;
+        return store.put(parent, toJson(event), Optional.empty(),
+                Set.of(new Option.PartitionKey(partitionKey), APPEND_DELTAS));
     }
 
     /**
-     * Subscribe to new {@link TxnEvent} entries for {@code segment}. The {@code listener} receives
-     * the full generated path of the latest sequence key — fetch the value with {@link #fromJson} on
-     * the {@code GetResult} from {@link MetadataStore#get(String, Set)}.
+     * Subscribe to new {@link TxnEvent} entries for {@code segment}, on both paths that they can be published to. The
+     * {@code listener} receives the full generated path of the latest sequence key of one of them — fetch the value
+     * with {@link #fromJson} on the {@code GetResult} from {@link MetadataStore#get(String, Set)}.
      */
     public AutoCloseable subscribeSegmentEvents(String segment, Consumer<String> listener)
             throws MetadataStoreException {
-        return store.subscribeSequence(TxnPaths.segmentEventsParent(segment), listener,
-                Set.of(new Option.PartitionKey(TxnPaths.segmentKey(segment))));
+        return subscribeEvents(TxnPaths.segmentEventsParent(segment), TxnPaths.segmentOutcomesParent(segment),
+                TxnPaths.segmentKey(segment), listener);
     }
 
-    /** Subscribe to new {@link TxnEvent} entries for {@code (segment, subscription)}. */
+    /** Subscribe to new {@link TxnEvent} entries for {@code (segment, subscription)}, on both paths. */
     public AutoCloseable subscribeSubscriptionEvents(String segment, String subscription,
                                                      Consumer<String> listener)
             throws MetadataStoreException {
-        String pk = TxnPaths.ackIndexKey(segment, subscription);
-        return store.subscribeSequence(TxnPaths.subscriptionEventsParent(segment, subscription),
-                listener, Set.of(new Option.PartitionKey(pk)));
+        return subscribeEvents(TxnPaths.subscriptionEventsParent(segment, subscription),
+                TxnPaths.subscriptionOutcomesParent(segment, subscription),
+                TxnPaths.ackIndexKey(segment, subscription), listener);
+    }
+
+    /** Subscribes to both paths or to none: with only one of them, the participant would miss events unnoticed. */
+    private AutoCloseable subscribeEvents(String eventsParent, String outcomesParent, String partitionKey,
+                                          Consumer<String> listener) throws MetadataStoreException {
+        Set<Option> opts = Set.of(new Option.PartitionKey(partitionKey));
+        AutoCloseable events = store.subscribeSequence(eventsParent, listener, opts);
+        AutoCloseable outcomes;
+        try {
+            outcomes = store.subscribeSequence(outcomesParent, listener, opts);
+        } catch (Throwable t) {
+            try {
+                events.close();
+            } catch (Exception e) {
+                t.addSuppressed(e);
+            }
+            throw t;
+        }
+        return () -> {
+            // Closes both, also if closing one fails
+            try (events; outcomes) {
+                log.debug().attr("path", eventsParent).log("Closing the subscriptions to transaction events");
+            }
+        };
     }
 
     // ---- Per-segment durable visibility state -----------------------------

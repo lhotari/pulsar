@@ -4417,6 +4417,20 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             category = CATEGORY_TRANSACTION,
+            dynamic = true,
+            doc = "Whether the scalable-topics transaction coordinator announces the outcome of a transaction to"
+                    + " its segments and subscriptions on metadata paths that are separate for each of them also"
+                    + " when one name starts with another, such as 'sub' and 'sub-1'. Brokers of older versions"
+                    + " don't listen on these paths. Enable it when all brokers of the cluster are upgraded to a"
+                    + " version that has this setting, and disable it before a broker is downgraded to an older"
+                    + " version. If the metadata store is Oxia, upgrade it to 0.18.0 or newer before changing this"
+                    + " setting. Until all brokers have applied a change, an outcome can arrive late."
+                    + " Only relevant when transactionCoordinatorScalableTopicsEnabled = true."
+    )
+    private boolean transactionCoordinatorScalableTopicsOutcomePathsEnabled = false;
+
+    @FieldContext(
+            category = CATEGORY_TRANSACTION,
             minValue = 1,
             doc = "Degree of parallelism for the scalable-topics transaction coordinator: how many"
                     + " independent coordinator instances run across the cluster. Each is"

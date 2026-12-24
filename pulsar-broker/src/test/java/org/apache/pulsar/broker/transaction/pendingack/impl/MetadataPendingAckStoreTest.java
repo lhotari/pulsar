@@ -48,6 +48,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.transaction.metadata.TxnEvent;
 import org.apache.pulsar.broker.transaction.metadata.TxnHeader;
 import org.apache.pulsar.broker.transaction.metadata.TxnIds;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
@@ -64,6 +65,7 @@ import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -267,6 +269,40 @@ public class MetadataPendingAckStoreTest {
             txnStore.listAcksBySegmentSubscription(SEGMENT, SUB, collectOps(remaining)).get();
             assertThat(remaining).isEmpty();
         });
+    }
+
+    /** An outcome can be signalled by both paths, by coordinators with different settings or a repeated end. */
+    @DataProvider
+    public Object[][] signals() {
+        return new Object[][] {{List.of(false, true)}, {List.of(true, false)}, {List.of(true, false, false, true)}};
+    }
+
+    @Test(dataProvider = "signals")
+    public void outcomeSignalledOnBothPaths_isAppliedOnce(List<Boolean> toOutcomes) throws Exception {
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, null);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+
+        // The second transaction shows that all the signals of the first one are handled
+        for (int i = 1; i <= 2; i++) {
+            TxnID txnId = new TxnID(1, i);
+            createOpenHeader(txnId);
+            ackStore.appendIndividualAck(txnId, Collections.singletonList(
+                    MutablePair.of(PositionFactory.create(3, i), 1))).get();
+            commitHeader(txnId);
+            for (boolean outcomes : toOutcomes) {
+                new TxnMetadataStore(store, () -> outcomes).publishSubscriptionEvent(SEGMENT, SUB,
+                        new TxnEvent(TxnIds.toKey(txnId), TxnState.COMMITTED)).get();
+            }
+            Awaitility.await().untilAsserted(() -> {
+                verify(handle).commitTxn(eq(txnId), any(), eq(0L));
+                List<TxnOp> remaining = new ArrayList<>();
+                txnStore.listAcksBySegmentSubscription(SEGMENT, SUB, collectOps(remaining)).get();
+                assertThat(remaining).isEmpty();
+            });
+        }
+        verify(handle, times(2)).commitTxn(any(), any(), eq(0L));
+        verify(handle, never()).abortTxn(any(), any(), eq(0L));
     }
 
     @Test
