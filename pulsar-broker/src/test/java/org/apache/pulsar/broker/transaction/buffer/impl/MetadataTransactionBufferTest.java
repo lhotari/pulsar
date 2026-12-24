@@ -745,8 +745,9 @@ public class MetadataTransactionBufferTest {
                 .isEqualTo(new AbortedTxnRecord(11, 0));
 
         release.complete(null);
-        // Its last step, after the record
-        verify(previousStore, timeout(10_000)).deleteWriteOpsForSegmentAndTxn(SEGMENT, key);
+        // Its last step, after the record: the new owner has stored the watermark, so its own write fails, and it
+        // reads the watermark again
+        verify(previousStore, timeout(10_000).times(2)).getSegmentWatermark(SEGMENT);
 
         assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
                 .isEqualTo(new AbortedTxnRecord(11, 0));
@@ -811,7 +812,8 @@ public class MetadataTransactionBufferTest {
         tb.checkIfTBRecoverCompletely().get();
         when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
         doAnswer(inv -> txnStore.scanAbortedTxns(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2),
-                inv.getArgument(3)).thenCompose(__ -> txnStore.putAbortedTxn(SEGMENT, key, 11, 0)))
+                inv.getArgument(3)).thenCompose(__ -> txnStore.putAbortedTxn(SEGMENT, key, 11, 0))
+                .thenApply(__ -> null))
                 .when(spyStore).scanAbortedTxns(any(), any(), any(), any());
 
         tb.pruneTrimmedAbortedTxns().get();
