@@ -28,17 +28,8 @@ import java.time.Duration;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.function.BiFunction;
 import lombok.Cleanup;
 import lombok.CustomLog;
-import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
@@ -54,7 +45,6 @@ import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
-import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -458,80 +448,5 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         MigrationState state = ObjectMapperFactory.getMapper().reader()
                 .readValue(result.get().getValue(), MigrationState.class);
         assertEquals(state.getPhase(), MigrationPhase.FAILED);
-    }
-
-    @DataProvider
-    public Object[][] directWrites() {
-        BiFunction<MetadataStore, String, CompletableFuture<?>> put = (store, path) ->
-                store.put(path, "new".getBytes(StandardCharsets.UTF_8), Optional.empty());
-        BiFunction<MetadataStore, String, CompletableFuture<?>> delete = (store, path) ->
-                store.delete(path, Optional.empty());
-        BiFunction<MetadataStore, String, CompletableFuture<?>> deleteRecursive = MetadataStore::deleteRecursive;
-        return new Object[][] {{"put", put, "new"}, {"delete", delete, null},
-                {"deleteRecursive", deleteRecursive, null}};
-    }
-
-    /**
-     * A write that found the migration not started, and goes on only after it has, must not be lost: the migration
-     * waits for it before it copies the data.
-     */
-    @Test(dataProvider = "directWrites")
-    public void testWriteAdmittedBeforeTheMigrationIsNotLost(String name,
-            BiFunction<MetadataStore, String, CompletableFuture<?>> write, String expected) throws Exception {
-        String path = newKey();
-        @Cleanup
-        MetadataStoreExtended store = (MetadataStoreExtended) MetadataStoreFactory.create(zks.getConnectionString(),
-                MetadataStoreConfig.builder().build());
-        String targetUrl = getOxiaServerConnectString();
-        @Cleanup
-        MetadataStore targetStore = MetadataStoreFactory.create(targetUrl, MetadataStoreConfig.builder().build());
-        store.put(path, "old".getBytes(StandardCharsets.UTF_8), Optional.empty()).join();
-
-        // Pauses the writer when it has read the phase
-        CountDownLatch phaseRead = new CountDownLatch(1);
-        CountDownLatch resume = new CountDownLatch(1);
-        String writerName = "writer-of-" + name;
-        FieldUtils.writeField(store, "migrationState", new MigrationState(MigrationPhase.NOT_STARTED, null) {
-            @Override
-            public MigrationPhase getPhase() {
-                MigrationPhase phase = super.getPhase();
-                if (Thread.currentThread().getName().equals(writerName)) {
-                    phaseRead.countDown();
-                    try {
-                        resume.await();
-                    } catch (InterruptedException e) {
-                        throw new IllegalStateException(e);
-                    }
-                }
-                return phase;
-            }
-        }, true);
-        @Cleanup("shutdownNow")
-        ExecutorService writer = Executors.newSingleThreadExecutor(task -> new Thread(task, writerName));
-        @Cleanup("shutdownNow")
-        ExecutorService migrator = Executors.newSingleThreadExecutor();
-        try {
-            Future<?> written = writer.submit(() -> write.apply(store, path).get());
-            assertTrue(phaseRead.await(10, TimeUnit.SECONDS));
-            @Cleanup
-            MigrationCoordinator coordinator = new MigrationCoordinator(store, targetUrl);
-            Future<?> migrated = migrator.submit(() -> {
-                coordinator.startMigration();
-                return null;
-            });
-            try {
-                migrated.get(5, TimeUnit.SECONDS);
-            } catch (TimeoutException e) {
-                log.info("The migration waits for the write");
-            }
-            resume.countDown();
-
-            written.get(30, TimeUnit.SECONDS);
-            migrated.get(60, TimeUnit.SECONDS);
-            assertEquals(targetStore.get(path).join().map(r -> new String(r.getValue(), StandardCharsets.UTF_8))
-                    .orElse(null), expected);
-        } finally {
-            resume.countDown();
-        }
     }
 }

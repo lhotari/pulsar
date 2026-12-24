@@ -255,9 +255,11 @@ public class DualMetadataStore implements MetadataStoreExtended {
                     .mandatoryStop(Duration.ofSeconds(60))
                     .maxBackoff(Duration.ofSeconds(60)).build();
             int pending;
-            // Only the value read by the loop counts: a write that is refused is also counted for a moment
+            // Only the value read by the loop counts: a write that is refused because of this preparation can also be
+            // counted for a moment
             while ((pending = pendingSourceWrites.get()) != 0 && System.currentTimeMillis() - startTime < 60_000) {
                 log.info().attr("pending", pending).log("Waiting for pending source writes to complete");
+                onWaitingForSourceWrites();
                 Thread.sleep(backoff.next().toMillis());
             }
 
@@ -486,17 +488,25 @@ public class DualMetadataStore implements MetadataStoreExtended {
      */
     private <T> CompletableFuture<T> write(Runnable trackEphemeral, Supplier<CompletableFuture<T>> sourceWrite,
                                            Supplier<CompletableFuture<T>> targetWrite) {
-        // Count the write before checking the phase: a preparation changes the phase before it reads the count, so it
-        // waits for every write that found the earlier phase
-        pendingSourceWrites.incrementAndGet();
         MigrationPhase phase = migrationState.getPhase();
-        if (phase != MigrationPhase.NOT_STARTED && phase != MigrationPhase.FAILED) {
-            pendingSourceWrites.decrementAndGet();
+        if (writesToSource(phase)) {
+            // Check the phase again after counting the write: a preparation changes the phase before it reads the
+            // count, so it waits for every write that still finds the earlier phase here. The first check keeps the
+            // writes that are refused later out of the count.
+            pendingSourceWrites.incrementAndGet();
+            phase = migrationState.getPhase();
+            if (!writesToSource(phase)) {
+                pendingSourceWrites.decrementAndGet();
+            }
         }
         return switch (phase) {
             case NOT_STARTED, FAILED -> {
-                trackEphemeral.run();
-                CompletableFuture<T> future = FutureUtil.supplySafely(sourceWrite);
+                // Everything after the count is in here, so that any failure ends the count
+                CompletableFuture<T> future = FutureUtil.supplySafely(() -> {
+                    onSourceWriteAdmitted();
+                    trackEphemeral.run();
+                    return sourceWrite.get();
+                });
                 future.whenComplete((result, e) -> pendingSourceWrites.decrementAndGet());
                 // Return a copy: a caller completing it, e.g. with orTimeout(), must not end the count before the
                 // write completes
@@ -507,6 +517,25 @@ public class DualMetadataStore implements MetadataStoreExtended {
             case PREPARATION, COPYING -> CompletableFuture.failedFuture(READ_ONLY_STATE_EXCEPTION);
             case COMPLETED -> FutureUtil.supplySafely(targetWrite);
         };
+    }
+
+    private static boolean writesToSource(MigrationPhase phase) {
+        return phase == MigrationPhase.NOT_STARTED || phase == MigrationPhase.FAILED;
+    }
+
+    /** Called between the admission of a write to the source store and the write. */
+    @VisibleForTesting
+    void onSourceWriteAdmitted() {
+    }
+
+    /** Called when a preparation finds pending source writes and waits for them. */
+    @VisibleForTesting
+    void onWaitingForSourceWrites() {
+    }
+
+    @VisibleForTesting
+    int getPendingSourceWriteCount() {
+        return pendingSourceWrites.get();
     }
 
     /**
