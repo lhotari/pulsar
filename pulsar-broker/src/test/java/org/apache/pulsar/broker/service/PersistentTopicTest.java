@@ -804,6 +804,36 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testFailedCursorOpenLeavesUsageCount() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        topic.initialize().join();
+        ManagedLedgerException failure = new ManagedLedgerException("cursor open failed");
+        doAnswer(invocation -> {
+            OpenCursorCallback callback = invocation.getArgument(4);
+            callback.openCursorFailed(failure, invocation.getArgument(5));
+            return null;
+        }).when(ledgerMock).asyncOpenCursor(eq(successSubName), any(InitialPosition.class), any(), any(), any(), any());
+
+        // Creating a subscription doesn't count as a use of the topic
+        assertThatThrownBy(() -> topic.createSubscription(successSubName, InitialPosition.Latest, false,
+                Collections.emptyMap()).get(30, TimeUnit.SECONDS))
+                .hasRootCause(failure);
+        assertThat(topic.currentUsageCount()).isZero();
+
+        // A consumer that fails to subscribe is counted and then uncounted once
+        CommandSubscribe cmd = new CommandSubscribe()
+                .setConsumerId(1)
+                .setTopic(successTopicName)
+                .setSubscription(successSubName)
+                .setConsumerName("consumer-name")
+                .setRequestId(1)
+                .setSubType(SubType.Exclusive);
+        assertThatThrownBy(() -> topic.subscribe(getSubscriptionOption(cmd)).get(30, TimeUnit.SECONDS))
+                .hasRootCause(failure);
+        assertThat(topic.currentUsageCount()).isZero();
+    }
+
+    @Test
     public void testDurableCursorFencingRequiresFreshOwnershipBeforeClose() throws Exception {
         PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
                 .get(30, TimeUnit.SECONDS);

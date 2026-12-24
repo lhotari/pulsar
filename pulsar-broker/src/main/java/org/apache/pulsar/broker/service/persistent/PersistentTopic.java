@@ -1354,7 +1354,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .attr("subscription", subscriptionName)
                         .exceptionMessage(exception)
                         .log("Failed to create subscription for");
-                decrementUsageCount();
+                // The usage count isn't decremented here: only a subscribe counts a consumer, and it uncounts it
+                // itself when this fails.
                 if (exception instanceof ManagedLedgerFencedException) {
                     brokerService.requireFreshOwnershipBeforeTopicReadmission(PersistentTopic.this);
                 }
