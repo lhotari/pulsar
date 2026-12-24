@@ -20,8 +20,10 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -212,6 +214,39 @@ public class SegmentTransactionBufferRecoveryTest extends V5ClientBaseTest {
         }
         consume();
         Awaitility.await().untilAsserted(() -> assertThat(received).containsExactly("open"));
+    }
+
+    @Test(timeOut = 90_000)
+    public void plainMessagesBeforeAnOpenTransactionStayReadableAfterALoad() throws Exception {
+        int messages = 200;
+        String[] all = new String[messages + 1];
+        TxnMetadataStore counted = spy(txnStore());
+        getPulsar().setTransactionBufferProvider(origin -> origin.getName().equals(segment)
+                ? new MetadataTransactionBuffer((PersistentTopic) origin, counted)
+                : originalProvider.newTransactionBuffer(origin));
+        long started = System.nanoTime();
+        try (Producer<String> producer = client.newProducer(Schema.string()).topic(topic).create()) {
+            for (int i = 0; i < messages; i++) {
+                all[i] = "plain-" + i;
+                producer.newMessage().key("k").value(all[i]).send();
+            }
+        }
+        PersistentTopic loaded = (PersistentTopic) getTopicIfExists(segment).get().orElseThrow();
+        var last = loaded.getManagedLedger().getLastConfirmedEntry();
+        // Without another publish
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore().getSegmentWatermark(segment).get())
+                .hasValueSatisfying(stored -> assertThat(PositionFactory.create(stored.value().ledgerId(),
+                        stored.value().entryId())).isEqualTo(last)));
+        long seconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started);
+        verify(counted, atMost((int) seconds + 2)).casSegmentWatermark(any(), any(), any());
+
+        Transaction open = client.newTransaction();
+        all[messages] = "open";
+        publish("open", open);
+        admin.namespaces().unload(getNamespace());
+
+        consume();
+        assertOnlyUntilTheCommit(open, List.of(all).subList(0, messages), all);
     }
 
     private static CompletableFuture<Void> done() {
