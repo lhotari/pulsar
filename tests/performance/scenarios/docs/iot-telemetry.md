@@ -548,7 +548,9 @@ B=workloads.iotTelemetry.applications.acknowledgmentBatch
   committing the transactions and from publishing to the commit. Without transactions, a batch counts as committed when
   the client has taken its acknowledgment.
 - With `topicStats.source: metrics`, the section also has the brokers' reads, writes and failed writes per second in the
-  metadata store. `metadata-operations.csv` has the samples.
+  metadata store. `metadata-operations.csv` has the samples. The writes aren't only those of the transactions: with
+  the transaction coordinator on, the broker also stores a segment's watermark after publishes, one write for each
+  published entry or for several at once, in the `plain` control too.
 - `behaviors.podRestarts` isn't supported: a restarted pod would receive its uncommitted messages again.
 
 ### Running with splits

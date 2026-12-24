@@ -584,8 +584,8 @@ public final class RunReport {
             String type = applications.path("scalableConsumer").asText();
             JsonNode batch = applications.path("acknowledgmentBatch");
             return type + " consumers, " + ("stream".equals(type) ? "cumulative" : "individual") + " acknowledgment"
-                    + (batch.isObject() ? String.format(Locale.ROOT, " after up to %,d messages%s",
-                    batch.path("messages").asInt(), "transaction".equals(batch.path("mode").asText())
+                    + (batch.isObject() ? String.format(Locale.ROOT, " after %s%s",
+                    batchSize(batch), "transaction".equals(batch.path("mode").asText())
                             ? ", in a transaction" : "") : "");
         }
         String mode = applications.path("mode").asText();
@@ -1015,8 +1015,8 @@ public final class RunReport {
             return;
         }
         boolean transactions = "transaction".equals(settings.path("mode").asText());
-        report.append(String.format(Locale.ROOT, "%n## Committed batches%n%nEach pod acknowledged once for up to %,d"
-                        + " messages, or for those that it had %,d ms after the first, %s. The run fails"
+        report.append(String.format(Locale.ROOT, "%n## Committed batches%n%nEach pod acknowledged once after %s, or"
+                        + " after those that it had %,d ms after the first, %s. The run fails"
                         + " unless the backlog of every subscription on every segment reaches 0 before the pods close."
                         + " An acknowledgment that was lost isn't visible when a later one covers its messages. The"
                         + " numbers are the measured messages', and the rates are until the last commit, as is the"
@@ -1025,7 +1025,7 @@ public final class RunReport {
                         + " Batches/s | Messages/s | Create p50 / p99 | Commit p50 / p99 |"
                         + " Publish to commit p50 / p99 |%n"
                         + "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|%n",
-                settings.path("messages").asInt(), settings.path("maxMillis").asInt(1000), transactions
+                batchSize(settings), settings.path("maxMillis").asInt(1000), transactions
                         ? "in a transaction, and waited for its commit" : "without a transaction, which counts as"
                         + " committed when the client has taken the acknowledgment"));
         for (JsonNode consumer : consumers) {
@@ -1067,6 +1067,11 @@ public final class RunReport {
                         + " commit. [The samples](%s)%n", rate(last[1] - first[1], seconds),
                 rate(last[2] - first[2], seconds), rate(last[3] - first[3], seconds), seconds,
                 METADATA_OPERATIONS_FILE));
+    }
+
+    private static String batchSize(JsonNode settings) {
+        int messages = settings.path("messages").asInt();
+        return messages == 1 ? "every message" : String.format(Locale.ROOT, "up to %,d messages", messages);
     }
 
     private static String rate(long count, double seconds) {
