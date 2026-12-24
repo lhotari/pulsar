@@ -88,13 +88,16 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
     private final ScalableTopicMetrics metrics;
     private final ScalableTopicMetrics.Request request;
 
-    /** Counts the starts and ends of metadata reads. Guarded by this, as the three fields below. */
+    private static final long MAX_RELOAD_DELAY_SECONDS = 60;
+
+    /** Counts the starts and ends of metadata reads. Guarded by this, as the four fields below. */
     private long clock;
     /** Whether the metadata has changed since the last read for a notification started. */
     private boolean reloadWanted;
     private int unfinishedReads;
     /** How many of the unfinished reads have exceeded the operation timeout. */
     private int overdueReads;
+    private int failedReloads;
 
     /** What {@link #start} builds its response from. */
     private volatile Snapshot initialSnapshot;
@@ -265,13 +268,13 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
     }
 
     /**
-     * Read the changed metadata once the reads before have ended. One that has exceeded the operation timeout isn't
-     * waited for, but only one: more reads that aren't answered would pile up.
+     * Read the changed metadata once the reads before have ended or exceeded the operation timeout. So at most one more
+     * unanswered read is added in that time, and only if the metadata has changed.
      */
     private void reloadIfWanted() {
         MetadataRead read;
         synchronized (this) {
-            if (!reloadWanted || closed || unfinishedReads > overdueReads || overdueReads > 1) {
+            if (!reloadWanted || closed || unfinishedReads > overdueReads) {
                 return;
             }
             reloadWanted = false;
@@ -281,6 +284,11 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
         snapshot.whenComplete((ignored, error) -> {
             if (error != null) {
                 recordWatchUpdate(false);
+                reloadLater();
+            } else {
+                synchronized (this) {
+                    failedReloads = 0;
+                }
             }
         });
         snapshot.thenAccept(result -> {
@@ -288,6 +296,20 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
                 onMetadataChanged(result);
             }
         });
+    }
+
+    /** Nothing else might cause another read after one that failed: the notification has been used up. */
+    private void reloadLater() {
+        long delaySeconds;
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            delaySeconds = Math.min(1L << Math.min(failedReloads++, 6), MAX_RELOAD_DELAY_SECONDS);
+        }
+        log.warn().attr("delaySeconds", delaySeconds)
+                .log("Failed to read the topic's metadata after a change, trying again after a delay");
+        CompletableFuture.delayedExecutor(delaySeconds, TimeUnit.SECONDS).execute(this::reload);
     }
 
     private void reload() {
@@ -523,7 +545,14 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
             ChannelFuture write = cnx.ctx().writeAndFlush(Commands.newScalableTopicUpdate(
                     sessionId, resolvedTopicName, dag));
             layoutSent = true;
-            write.addListener(future -> responseWritten(initial, future.isSuccess()));
+            write.addListener(future -> {
+                responseWritten(initial, future.isSuccess());
+                if (!future.isSuccess()) {
+                    // The client doesn't have the layout, but this session counts it as sent. With a new connection,
+                    // the client starts a new session.
+                    cnx.ctx().close();
+                }
+            });
         } catch (RuntimeException e) {
             responseWritten(initial, false);
             throw e;

@@ -20,7 +20,6 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -38,11 +37,13 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.DefaultChannelPromise;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutionException;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
@@ -406,7 +407,8 @@ public class DagWatchSessionTest {
                 CompletableFuture.completedFuture(Optional.empty()));
         notifyChange(session, TOPIC_PATH);
         notifyChange(session, TOPIC_PATH);
-        verify(resources, timeout(10_000).times(2)).getScalableTopicMetadataAsync(TOPIC, true);
+        // The layout of the second read is being built.
+        verify(resources.getStore(), timeout(10_000)).get(any());
 
         hanging.complete(Optional.of(metadata(6)));
         assertEquals(sentEpochs(), List.of(6L));
@@ -415,24 +417,51 @@ public class DagWatchSessionTest {
         assertEquals(sentEpochs(), List.of(6L, 7L));
     }
 
-    /** The timeout of a read counts from its start, and no more than two reads for notifications are open. */
+    /** Each read gets the whole timeout, and unanswered ones don't keep the client from the later layouts. */
     @Test
-    public void testReadsThatHangDoNotPileUp() {
+    public void testReadsThatHangDoNotEndTheWatch() {
         when(resources.getOperationTimeoutSec()).thenReturn(1);
-        var second = new CompletableFuture<Optional<ScalableTopicMetadata>>();
-        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(new CompletableFuture<>(), second,
-                CompletableFuture.completedFuture(Optional.of(metadata(3))));
+        List<Long> starts = Collections.synchronizedList(new ArrayList<>());
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenAnswer(__ -> {
+            starts.add(System.nanoTime());
+            return starts.size() <= 3 ? new CompletableFuture<>()
+                    : CompletableFuture.completedFuture(Optional.of(metadata(4)));
+        });
+        layoutsAreBuiltAtOnce();
+        for (int reads = 1; reads <= 3; reads++) {
+            notifyChange(session, TOPIC_PATH);
+            verify(resources, timeout(10_000).times(reads)).getScalableTopicMetadataAsync(TOPIC, true);
+        }
+        // These share one read.
+        notifyChange(session, TOPIC_PATH);
+        notifyChange(session, TOPIC_PATH);
+        Awaitility.await().untilAsserted(() -> assertEquals(sentEpochs(), List.of(4L)));
+        assertEquals(starts.size(), 4);
+        for (int i = 1; i < 4; i++) {
+            assertTrue(starts.get(i) - starts.get(i - 1) >= TimeUnit.MILLISECONDS.toNanos(950), starts.toString());
+        }
+    }
+
+    /** No other change of the topic follows. */
+    @Test
+    public void testAFailedReadIsRepeatedWithoutAnotherNotification() {
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(
+                CompletableFuture.failedFuture(new IllegalStateException("Read failed")),
+                CompletableFuture.completedFuture(Optional.of(metadata(2))));
         layoutsAreBuiltAtOnce();
         notifyChange(session, TOPIC_PATH);
-        notifyChange(session, TOPIC_PATH);
-        verify(resources, timeout(10_000).times(2)).getScalableTopicMetadataAsync(TOPIC, true);
-        notifyChange(session, TOPIC_PATH);
-        verify(resources, after(1500).times(2)).getScalableTopicMetadataAsync(TOPIC, true);
         assertEquals(sentEpochs(), List.of());
+        Awaitility.await().untilAsserted(() -> assertEquals(sentEpochs(), List.of(2L)));
+    }
 
-        second.complete(Optional.of(metadata(2)));
-        assertEquals(sentEpochs().get(sentEpochs().size() - 1), 3L);
-        verify(resources, times(3)).getScalableTopicMetadataAsync(TOPIC, true);
+    /** The client doesn't have the layout, and wouldn't get it again on this connection. */
+    @Test
+    public void testAFailedWriteClosesTheConnection() {
+        when(ctx.writeAndFlush(any())).thenReturn(new DefaultChannelPromise(mock(Channel.class),
+                ImmediateEventExecutor.INSTANCE).setFailure(new IllegalStateException("Write failed")));
+        layoutsAreBuiltAtOnce();
+        session.onMetadataChanged(metadata(1));
+        verify(ctx).close();
     }
 
     /** The first read fails: the next one still follows. */

@@ -1039,14 +1039,15 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 }
                                 log.warn().attr("topic", topicName).exception(cause)
                                         .log("ScalableTopicLookup failed");
-                                var removed = dagWatchSessions.remove(sessionId);
-                                if (removed != null) {
-                                    removed.stopMetricsTracking();
-                                }
+                                boolean current = dagWatchSessions.remove(sessionId, session);
                                 session.close();
                                 request.failure();
-                                ctx.writeAndFlush(Commands.newScalableTopicError(sessionId,
-                                        ServerError.TopicNotFound, cause.getMessage()));
+                                if (current) {
+                                    // Otherwise the client has closed or replaced the session. The error would end the
+                                    // new one, which has the same ID.
+                                    ctx.writeAndFlush(Commands.newScalableTopicError(sessionId,
+                                            ServerError.TopicNotFound, cause.getMessage()));
+                                }
                                 return null;
                             }, ctx.executor());
                 })
