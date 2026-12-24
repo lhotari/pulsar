@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 import lombok.Cleanup;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -142,6 +143,7 @@ public class V5TransactionMixedVersionsTest extends PulsarClusterTestBase {
         @Cleanup
         QueueConsumer<String> consumer = subscribe(topic);
         moveSegment(topic, oldBrokerId);
+        assertNewBrokerCoordinates();
 
         for (int round = 0; round < 5; round++) {
             Transaction aborted = client.newTransaction();
@@ -183,8 +185,9 @@ public class V5TransactionMixedVersionsTest extends PulsarClusterTestBase {
             send(producer, open, "open");
             moveSegment(topic, oldBrokerId);
             assertNewBrokerCoordinates();
+            String openId = onlyTransactionWithRecords();
             open.commit();
-            awaitRepeatedOutcome("/txn/segment-outcomes/", topic, 1);
+            awaitRepeatedOutcome("/txn/segment-outcomes/", openId);
             assertThat(consumer.receive(Duration.ofSeconds(5))).isNull();
 
             changeSetting(false);
@@ -216,16 +219,17 @@ public class V5TransactionMixedVersionsTest extends PulsarClusterTestBase {
             Transaction open = client.newTransaction();
             receive(consumer, "acknowledged").forEach(m -> consumer.acknowledge(m.id(), open));
             // Acknowledging is asynchronous
-            Awaitility.await().untilAsserted(() -> assertThat(oxiaKeys("/txn/op/", "")).hasSize(MESSAGES));
+            Awaitility.await().untilAsserted(() -> assertThat(oxiaKeys("/txn/op/")).hasSize(MESSAGES));
             moveSegment(topic, oldBrokerId);
             assertNewBrokerCoordinates();
+            String openId = onlyTransactionWithRecords();
             open.commit();
-            awaitRepeatedOutcome("/txn/subscription-outcomes/", topic, 0);
-            assertThat(oxiaKeys("/txn/op/", "")).as("records of the acknowledgments").hasSize(MESSAGES);
+            awaitRepeatedOutcome("/txn/subscription-outcomes/", openId);
+            assertThat(oxiaKeys("/txn/op/")).as("records of the acknowledgments").hasSize(MESSAGES);
 
             changeSetting(false);
             Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() ->
-                    assertThat(oxiaKeys("/txn/op/", "")).isEmpty());
+                    assertThat(oxiaKeys("/txn/op/")).isEmpty());
             receive(consumer, "acknowledged");
         } finally {
             changeSetting(false);
@@ -234,25 +238,40 @@ public class V5TransactionMixedVersionsTest extends PulsarClusterTestBase {
 
     /** Only a broker of this version writes the paths that the setting enables. */
     private void assertNewBrokerCoordinates() throws Exception {
-        List<String> leaders = oxiaKeys("/txn/tc/leader/", "");
+        List<String> leaders = oxiaKeys("/txn/tc/leader/");
         assertThat(leaders).isNotEmpty();
         for (String leader : leaders) {
             assertThat(oxia("get", leader)).as(leader).contains(newBrokerId).doesNotContain(OLD_BROKER);
         }
     }
 
-    /**
-     * Waits until the coordinator has published the outcome three times: at the commit and at two repeats,
-     * after the given number of earlier outcomes.
-     */
-    private void awaitRepeatedOutcome(String prefix, String topic, int before) {
-        String namespace = topic.substring("topic://public/".length(), topic.lastIndexOf('/'));
-        Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() ->
-                assertThat(oxiaKeys(prefix, namespace)).hasSizeGreaterThanOrEqualTo(before + 3));
+    /** The id of the only transaction whose outcome isn't applied yet: its records are deleted after that. */
+    private String onlyTransactionWithRecords() {
+        AtomicReference<String> txnId = new AtomicReference<>();
+        Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+            Set<String> txnIds = oxiaKeys("/txn/op/").stream()
+                    .map(key -> key.substring("/txn/op/".length(), key.lastIndexOf('-'))).collect(Collectors.toSet());
+            assertThat(txnIds).hasSize(1);
+            txnId.set(txnIds.iterator().next());
+        });
+        return txnId.get();
     }
 
-    private List<String> oxiaKeys(String prefix, String content) throws Exception {
-        return oxia("list").lines().filter(key -> key.startsWith(prefix) && key.contains(content)).toList();
+    /** Waits until the coordinator has published the outcome three times: at the commit and at two repeats. */
+    private void awaitRepeatedOutcome(String prefix, String txnId) {
+        Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+            int events = 0;
+            for (String key : oxiaKeys(prefix)) {
+                if (oxia("get", key).contains('"' + txnId + '"')) {
+                    events++;
+                }
+            }
+            assertThat(events).isGreaterThanOrEqualTo(3);
+        });
+    }
+
+    private List<String> oxiaKeys(String prefix) throws Exception {
+        return oxia("list").lines().filter(key -> key.startsWith(prefix)).toList();
     }
 
     private String oxia(String... arguments) throws Exception {

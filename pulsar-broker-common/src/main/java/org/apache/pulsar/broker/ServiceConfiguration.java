@@ -4423,10 +4423,12 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + " when one name starts with another, such as 'sub' and 'sub-1'. Brokers of older versions"
                     + " don't listen on these paths: enable it only when all brokers of the cluster are upgraded to a"
                     + " version that has this setting. Before a broker is downgraded to a version without it, stop"
-                    + " new transactions, wait until the open ones have ended and their outcomes are applied, disable"
-                    + " the setting, and check that every broker has applied that. If the metadata store is Oxia,"
-                    + " upgrade it to 0.18.0 or newer before changing this setting. While it is disabled, also after"
-                    + " it was enabled, Oxia can reject the outcome for a name that another one starts with."
+                    + " new transactions, wait until the open ones have ended and the outcomes of all ended ones are"
+                    + " applied, disable the setting in the dynamic configuration and in the configuration file of"
+                    + " every broker, and start transactions again only when every broker reports the setting as"
+                    + " disabled. If the metadata store is Oxia, upgrade it to 0.18.0 or newer before changing this"
+                    + " setting. While it is disabled, also after it was enabled, Oxia can reject the outcome for a"
+                    + " name that another one starts with."
                     + " Only relevant when transactionCoordinatorScalableTopicsEnabled = true."
     )
     private volatile boolean transactionCoordinatorScalableTopicsOutcomePathsEnabled = false;
