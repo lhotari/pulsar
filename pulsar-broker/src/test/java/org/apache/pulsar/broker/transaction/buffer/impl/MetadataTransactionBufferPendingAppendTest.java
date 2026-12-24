@@ -20,7 +20,12 @@ package org.apache.pulsar.broker.transaction.buffer.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.buffer.Unpooled;
 import java.time.Duration;
@@ -393,7 +398,45 @@ public class MetadataTransactionBufferPendingAppendTest extends MockedBookKeeper
         assertThat(abortedRecords()).isEmpty();
     }
 
+    /**
+     * The coordinator doesn't announce an abort that comes before the first operation record. The buffer finds it when
+     * the entry is on its way already.
+     */
+    @Test
+    public void abortFoundAfterTheFirstOperationRecordWaitsForThePendingEntry() throws Exception {
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        TxnMetadataStore held = spy(txnStore);
+        doAnswer(inv -> release.thenCompose(__ -> txnStore.appendOp(inv.getArgument(0), inv.getArgument(1))))
+                .when(held).appendOp(any(), any());
+        buffer.closeAsync().get();
+        buffer = recoveredBuffer(held);
+        Position plain = ledger.addEntry("plain".getBytes());
+        CompletableFuture<Void> bookieWrite = bkc.promiseAfter(0);
+        CompletableFuture<Position> pending = append(TXN);
+        verify(held, timeout(10_000)).appendOp(any(), any());
+        changeHeader(TXN, TxnState.ABORTED);
+
+        release.complete(null);
+        awaitAborted(1);
+        assertThat(ledger.getPendingAddEntriesCount()).isOne();
+        assertThat(buffer.isTxnOngoing(TXN)).isFalse();
+        assertThat(buffer.getMaxReadPosition()).isEqualTo(plain);
+        assertThat(operations(TXN)).as("operation records while an entry is pending").hasSize(1);
+        assertThat(abortedRecords()).isEmpty();
+
+        bookieWrite.complete(null);
+        Position late = pending.get();
+        awaitStored(TXN);
+        assertThat(buffer.isTxnAborted(TXN, late)).isTrue();
+        assertThat(buffer.getMaxReadPosition()).isEqualTo(late);
+        assertThat(abortedRecords()).containsExactly(TxnIds.toKey(TXN));
+    }
+
     private MetadataTransactionBuffer recoveredBuffer() throws Exception {
+        return recoveredBuffer(txnStore);
+    }
+
+    private MetadataTransactionBuffer recoveredBuffer(TxnMetadataStore txnStore) throws Exception {
         PersistentTopic topic = mock(PersistentTopic.class);
         when(topic.getName()).thenReturn(SEGMENT);
         when(topic.getManagedLedger()).thenReturn(ledger);
@@ -414,11 +457,15 @@ public class MetadataTransactionBufferPendingAppendTest extends MockedBookKeeper
 
     /** As the coordinator does it: change the header, then announce it to the segment. */
     private void end(TxnID txn, TxnState state) throws Exception {
+        changeHeader(txn, state);
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TxnIds.toKey(txn), state)).get();
+    }
+
+    private void changeHeader(TxnID txn, TxnState state) throws Exception {
         String key = TxnIds.toKey(txn);
         var header = txnStore.getHeader(key).get().orElseThrow();
         txnStore.updateHeader(key, new TxnHeader(state, header.value().getTimeout(), header.value().getCreatedAt(),
                 Instant.now(), null), header.version()).get();
-        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, state)).get();
     }
 
     private void awaitAborted(int count) {
