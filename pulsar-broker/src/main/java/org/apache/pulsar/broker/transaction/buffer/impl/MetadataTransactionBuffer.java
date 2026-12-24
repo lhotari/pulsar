@@ -148,11 +148,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     private final Set<String> abortedTxns = new HashSet<>();
 
     /**
-     * Aborted txns whose aborted record this buffer still has to store. The record of a previous owner, with a lower
-     * position, must not be pruned meanwhile. If storing it fails, the txn stays here until the segment is loaded
-     * again, which at worst keeps a record longer than needed.
+     * Aborted txns whose aborted record this buffer still has to store, with the number of applies that will store it:
+     * 0 between the recovery and its apply. A record with a lower position, of a previous owner or of another apply,
+     * must not be pruned meanwhile. If storing it fails, the txn stays here until the segment is loaded again, which
+     * at worst keeps a record longer than needed.
      */
-    private final Set<String> abortsToStore = new HashSet<>();
+    private final Map<String, Integer> abortsToStore = new HashMap<>();
 
     /** Txns whose aborted record is being pruned. An abort that is added meanwhile removes the txn from here. */
     private final Set<String> abortsBeingPruned = new HashSet<>();
@@ -464,7 +465,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 // in which the txn's data — which isn't watermark-pinned, since ABORTED entries
                 // don't set recoveryDiscovered — would read as visible. add() is idempotent with
                 // applyTerminalNow's aborted-set update.
-                addAbortToStoreLocked(txnIdKey);
+                addAbortToStoreLocked(txnIdKey, 0);
             }
             txns.put(txnIdKey, entry);
         }
@@ -1111,13 +1112,13 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     committedCount.increment();
                 } else if (newState == TxnState.ABORTED) {
                     abortedCount.increment();
-                    addAbortToStoreLocked(txnIdKey);
+                    addAbortToStoreLocked(txnIdKey, 1);
                 }
                 advancedTo = recomputeMaxReadPositionLocked();
             } else if (newState == TxnState.ABORTED) {
                 // Idempotent path — header re-confirms ABORTED. Make sure the in-memory set holds
                 // it (e.g. after an in-memory rebuild that lost the set).
-                addAbortToStoreLocked(txnIdKey);
+                addAbortToStoreLocked(txnIdKey, 1);
             }
             // Drop the now-terminal entry so the cache stays bounded by the open-txn count rather
             // than growing for the segment's lifetime. This is safe: recomputeMaxReadPositionLocked
@@ -1142,9 +1143,9 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         return storeOutcome(txnIdKey, newState, entry);
     }
 
-    private void addAbortToStoreLocked(String txnIdKey) {
+    private void addAbortToStoreLocked(String txnIdKey, int applies) {
         abortedTxns.add(txnIdKey);
-        abortsToStore.add(txnIdKey);
+        abortsToStore.merge(txnIdKey, applies, Integer::sum);
         abortsBeingPruned.remove(txnIdKey);
     }
 
@@ -1170,7 +1171,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         CompletableFuture<Void> persistAborted = (newState == TxnState.ABORTED)
                 ? persistAbortedRecord(txnIdKey, lastPos).thenRun(() -> {
                     synchronized (lock) {
-                        abortsToStore.remove(txnIdKey);
+                        abortsToStore.computeIfPresent(txnIdKey, (__, applies) -> applies > 1 ? applies - 1 : null);
                     }
                 })
                 : CompletableFuture.completedFuture(null);
@@ -1447,7 +1448,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                         toPrune.removeIf(txn -> {
                             TxnEntry entry = txns.get(txn.value());
                             return entry != null && entry.state == TxnState.OPEN
-                                    || abortsToStore.contains(txn.value());
+                                    || abortsToStore.containsKey(txn.value());
                         });
                         toPrune.forEach(txn -> abortsBeingPruned.add(txn.value()));
                     }
