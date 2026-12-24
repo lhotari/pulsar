@@ -606,6 +606,20 @@ public class BrokerServiceTest extends BrokerTestBase {
         assertFalse(context.isTracePending(TopicLoadingTracePoints.OWNERSHIP));
     }
 
+    @Test
+    public void testTopicLoadFailureReasonOfServiceUnitNotReady() {
+        var notReady = new BrokerServiceException.ServiceUnitNotReadyException("not ready");
+        for (var expected : Map.of(TopicLoadingTracePoints.OWNERSHIP, TopicLoadFailureReason.BUNDLE_UNLOADING,
+                TopicLoadingTracePoints.TRANSACTION_BUFFER, TopicLoadFailureReason.FAILED_INIT).entrySet()) {
+            PulsarStats stats = mock(PulsarStats.class);
+            TopicLoadingContext context = new TopicLoadingContext(TopicName.get("persistent://public/default/test"),
+                    true, new CompletableFuture<>(), stats);
+            context.trace(expected.getKey(), CompletableFuture.failedFuture(notReady));
+            context.recordTopicLoadFailureMetric(notReady);
+            Mockito.verify(stats).recordTopicLoadFailed(expected.getValue());
+        }
+    }
+
     private void assertTimeoutReason(TopicLoadingContext context, String stage,
                                      TopicLoadFailureReason expected) {
         CompletableFuture<Void> future = new CompletableFuture<>();
