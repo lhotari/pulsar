@@ -30,7 +30,10 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import com.google.common.util.concurrent.MoreExecutors;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoopGroup;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
@@ -79,6 +82,8 @@ import org.apache.pulsar.client.api.v5.PulsarClientException.MemoryBufferIsFullE
 import org.apache.pulsar.client.api.v5.PulsarClientException.TimeoutException;
 import org.apache.pulsar.client.api.v5.PulsarClientException.TransactionConflictException;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.ClientCnx;
+import org.apache.pulsar.client.impl.DagWatchSession;
 import org.apache.pulsar.client.impl.MemoryLimitController;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
@@ -2105,6 +2110,41 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(before).succeedsWithin(10, TimeUnit.SECONDS).isEqualTo("before");
         assertThat(client.deliverToApplication(CompletableFuture.completedFuture("after")))
                 .succeedsWithin(10, TimeUnit.SECONDS).isEqualTo("after");
+    }
+
+    /** The application goes on with the builder, for another producer, before the layout arrives. */
+    @Test
+    public void aCreationDoesNotSeeLaterChangesOfItsBuilder() {
+        var watch = new CompletableFuture<DagWatchSession>();
+        ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+        when(ctx.writeAndFlush(any())).thenAnswer(invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            return mock(ChannelFuture.class);
+        });
+        ClientCnx cnx = mock(ClientCnx.class);
+        when(cnx.isSupportsScalableTopics()).thenReturn(true);
+        when(cnx.ctx()).thenReturn(ctx);
+        doAnswer(invocation -> watch.complete(invocation.getArgument(1)))
+                .when(cnx).registerDagWatchSession(anyLong(), any());
+        when(v4.getConnection(anyString())).thenReturn(CompletableFuture.completedFuture(cnx));
+
+        var builder = client.newProducer(Schema.string())
+                .topic(TOPIC.toString()).producerName("first");
+        var created = builder.createAsync();
+        assertThat(created).isNotDone();
+        builder.accessMode(org.apache.pulsar.client.api.v5.config.ProducerAccessMode.EXCLUSIVE)
+                .producerName("second");
+        ScalableTopicDAG dag = new ScalableTopicDAG().setEpoch(0);
+        dag.addSegment().setSegmentId(0).setHashStart(0).setHashEnd(0xffff)
+                .setState(SegmentState.ACTIVE).setCreatedAtEpoch(0);
+        watch.join().onUpdate(dag, TOPIC.toString());
+        dispatchExecutor.runAll();
+
+        assertThat(created).isCompleted();
+        assertThat(created.join().producerName()).isEqualTo("first");
+        // Only an exclusive producer attaches to the segments without a message.
+        verify(v4, never()).createSegmentProducerAsync(any(), any());
+        client.closeAsync();
     }
 
     /** The lookup of the layout ends after the client has closed the producers that it knew. */
