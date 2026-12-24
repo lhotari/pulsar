@@ -1157,6 +1157,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
                     startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
 
+            // Whether the consumer's removal from its subscription has already uncounted it.
+            AtomicBoolean uncounted = new AtomicBoolean();
             CompletableFuture<Consumer> future = subscriptionFuture.thenCompose(subscription -> {
                 Consumer consumer = new Consumer(subscription, subType, topic, consumerId, priorityLevel,
                         consumerName, isDurable, cnx, cnx.getAuthRole(), metadata,
@@ -1170,6 +1172,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     if (!cnx.isActive()) {
                         try {
                             consumer.close();
+                            uncounted.set(true);
                         } catch (BrokerServiceException e) {
                             if (e instanceof ConsumerBusyException) {
                                 log.warn()
@@ -1185,7 +1188,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                         .log("");
                             }
 
-                            decrementUsageCount();
                             return FutureUtil.failedFuture(e);
                         }
                         log.debug()
@@ -1194,7 +1196,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 .attr("arg3", currentUsageCount())
                                 .log("Subscribe failed -- count");
 
-                        decrementUsageCount();
                         return FutureUtil.failedFuture(
                                 new BrokerServiceException.ConnectionClosedException(
                                         "Connection was closed while the opening the cursor "));
@@ -1210,7 +1211,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             });
 
             future.exceptionally(ex -> {
-                decrementUsageCount();
+                if (!uncounted.get()) {
+                    decrementUsageCount();
+                }
 
                 if (ex.getCause() instanceof ConsumerBusyException) {
                     log.warn()
