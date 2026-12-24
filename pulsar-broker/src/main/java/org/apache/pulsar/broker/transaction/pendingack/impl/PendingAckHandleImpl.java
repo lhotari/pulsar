@@ -43,6 +43,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 import lombok.Getter;
 import org.apache.bookkeeper.client.api.BKException;
@@ -327,8 +328,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
         // The other transactions may already be committed or aborted, with the outcome not applied here yet: apply it
         // first, then check again.
-        return FutureUtil.waitForAll(otherTxns.stream().map(pendingAckStore::applyIfTerminal).toList())
-                .handleAsync((__, e) -> {
+        return checkAgainAfter(
+                FutureUtil.waitForAll(otherTxns.stream().map(pendingAckStore::applyIfTerminal).toList()), (__, e) -> {
                     if (e != null) {
                         log.warn()
                                 .attr("txnId", txnID)
@@ -336,7 +337,18 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                 .log("Failed to apply the outcome of the transactions holding the messages");
                     }
                     return reserveIndividualAcks(pendingAckStore, txnID, positions, false);
-                }, internalPinnedExecutor).thenCompose(reserved -> reserved);
+                });
+    }
+
+    /**
+     * Runs the second check of an ack that was in conflict, on the pinned executor like the first one. If there is
+     * nothing to wait for, as with the store of regular topics, it runs at once: an abort of the ack's own transaction
+     * that is queued already would otherwise write its mark first, and nothing would release the ack after a reload.
+     */
+    private CompletableFuture<Void> checkAgainAfter(CompletableFuture<Void> applied,
+            BiFunction<Void, Throwable, CompletableFuture<Void>> secondCheck) {
+        return (applied.isDone() ? applied.handle(secondCheck)
+                : applied.handleAsync(secondCheck, internalPinnedExecutor)).thenCompose(reserved -> reserved);
     }
 
     /**
@@ -503,7 +515,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             if (applyOtherTxnIfTerminal && !otherTxnID.equals(txnID)) {
                 // The other transaction may already be committed or aborted, with the outcome not applied here
                 // yet: apply it first, then check again.
-                return pendingAckStore.applyIfTerminal(otherTxnID).handleAsync((__, e) -> {
+                return checkAgainAfter(pendingAckStore.applyIfTerminal(otherTxnID), (__, e) -> {
                     if (e != null) {
                         log.warn()
                                 .attr("txnId", otherTxnID)
@@ -511,7 +523,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                 .log("Failed to apply the outcome of the transaction holding the cumulative ack");
                     }
                     return reserveCumulativeAck(pendingAckStore, txnID, position, false);
-                }, internalPinnedExecutor).thenCompose(reserved -> reserved);
+                });
             }
             String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
                     + " try to cumulative batch ack position: " + position + " within range of current "

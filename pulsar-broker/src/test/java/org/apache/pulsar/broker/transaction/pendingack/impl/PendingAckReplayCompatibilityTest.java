@@ -27,12 +27,14 @@ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import com.google.common.util.concurrent.Uninterruptibles;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -48,6 +50,7 @@ import org.apache.pulsar.transaction.common.exception.TransactionConflictExcepti
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -185,6 +188,48 @@ public class PendingAckReplayCompatibilityTest {
         load();
 
         assertThat(commit(TXN2)).containsEntry(BATCH, "[1]").containsOnlyKeys(BATCH, Y.left);
+    }
+
+    @DataProvider
+    public Object[][] conflictingAcks() {
+        var part = part(2, 0b10);
+        return new Object[][] {
+                {AckType.Individual, List.of(Y), List.of(Y)},
+                {AckType.Individual, List.of(part), List.of(Y, part)},
+                {AckType.Cumulative, List.of(Y), List.of(Y)}};
+    }
+
+    /**
+     * The abort of transaction 2 is requested right after its ack, which conflicts with transaction 1. The record of
+     * the ack must not come after the mark of the abort.
+     */
+    @Test(dataProvider = "conflictingAcks")
+    public void testConflictingAckIsNotRecordedAfterAbort(AckType ackType, List<MutablePair<Position, Integer>> acks,
+            List<MutablePair<Position, Integer>> conflictingAcks) throws Exception {
+        acknowledge(ackType, TXN1, acks).get(10, TimeUnit.SECONDS);
+        log.hold = true;
+        CompletableFuture<Void> abort1 = handle.abortTxn(TXN1, null, 0);
+        log.awaitHeld(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        pinnedExecutor.execute(() -> Uninterruptibles.awaitUninterruptibly(resume));
+
+        CompletableFuture<Void> ack2 = acknowledge(ackType, TXN2, conflictingAcks);
+        log.release();
+        CompletableFuture<Void> abort2 = handle.abortTxn(TXN2, null, 0);
+        resume.countDown();
+        abort1.get(10, TimeUnit.SECONDS);
+        abort2.get(10, TimeUnit.SECONDS);
+        assertThatThrownBy(() -> ack2.get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TransactionConflictException.class);
+
+        load();
+        acknowledge(ackType, TXN3, conflictingAcks).get(10, TimeUnit.SECONDS);
+    }
+
+    private CompletableFuture<Void> acknowledge(AckType ackType, TxnID txn,
+                                                List<MutablePair<Position, Integer>> acks) {
+        return ackType == AckType.Cumulative ? handle.cumulativeAcknowledgeMessage(txn, List.of(acks.get(0).left))
+                : handle.individualAcknowledgeMessage(txn, acks);
     }
 
     /** An ack in {@link #BATCH}. The bits of the acknowledged messages are 0. */
