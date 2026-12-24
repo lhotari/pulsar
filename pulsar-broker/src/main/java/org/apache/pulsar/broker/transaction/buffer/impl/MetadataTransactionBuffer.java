@@ -315,12 +315,13 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     }
                 }));
 
-        // 3. Fetch the header of each discovered txn.
-        Map<String, TxnState> txnStates = new ConcurrentHashMap<>();
+        // 3. For each discovered txn, fetch its header and seed the in-memory state.
+        Map<String, TxnState> terminalTxns = new ConcurrentHashMap<>();
         CompletableFuture<Void> headersLoad = opsLoad.thenCompose(__ -> {
             List<CompletableFuture<Void>> reads = new ArrayList<>();
             writeOpsByTxn.keySet().forEach(txnIdKey -> reads.add(readStateForRecovery(txnIdKey)
-                    .thenAccept(state -> state.ifPresent(s -> txnStates.put(txnIdKey, s)))));
+                    .thenAccept(state -> state.ifPresent(s ->
+                            addRecoveredTxn(txnIdKey, s, terminalTxns)))));
             return FutureUtil.waitForAll(reads);
         });
 
@@ -351,12 +352,9 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                             }
                         }));
 
-        // 5. Seed the in-memory state.
-        abortedLoad
-        .thenAccept(__ -> {
+        abortedLoad.thenAccept(__ -> {
             Position readable;
             synchronized (lock) {
-                txnStates.forEach(this::addRecoveredTxnLocked);
                 recovered = true;
                 if (watermark != null) {
                     maxReadPosition = PositionFactory.create(watermark.ledgerId(), watermark.entryId());
@@ -371,11 +369,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             // Terminal txns with leftover /txn/op records still need their outcome materialised and the
             // records cleaned up. That stores the watermark, so it can only start now that all open txns
             // are known.
-            txnStates.forEach((txnIdKey, state) -> {
-                if (state.isTerminal()) {
-                    enqueueApplyTerminal(txnIdKey, state);
-                }
-            });
+            terminalTxns.forEach(this::enqueueApplyTerminal);
         })
         .whenComplete((__, err) -> {
             if (err != null) {
@@ -430,21 +424,26 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }).thenApply(__ -> found.get());
     }
 
-    private void addRecoveredTxnLocked(String txnIdKey, TxnState state) {
-        TxnEntry entry = new TxnEntry(state);
-        if (state == TxnState.OPEN) {
-            entry.recoveryDiscovered = true;
-            recoveryDiscoveredOpen++;
-        } else if (state == TxnState.ABORTED) {
-            // Hydrate the aborted set now, under the lock, so isTxnAborted is correct the
-            // instant recoveryFuture completes. The terminal apply that would otherwise add
-            // this txn runs later on stateTail (after recovery completes), leaving a window
-            // in which the txn's data — which isn't watermark-pinned, since ABORTED entries
-            // don't set recoveryDiscovered — would read as visible. add() is idempotent with
-            // applyTerminalNow's aborted-set update.
-            abortedTxns.add(txnIdKey);
+    private void addRecoveredTxn(String txnIdKey, TxnState state, Map<String, TxnState> terminalTxns) {
+        synchronized (lock) {
+            TxnEntry entry = new TxnEntry(state);
+            if (state == TxnState.OPEN) {
+                entry.recoveryDiscovered = true;
+                recoveryDiscoveredOpen++;
+            } else if (state == TxnState.ABORTED) {
+                // Hydrate the aborted set now, under the lock, so isTxnAborted is correct the
+                // instant recoveryFuture completes. The terminal apply that would otherwise add
+                // this txn runs later on stateTail (after recovery completes), leaving a window
+                // in which the txn's data — which isn't watermark-pinned, since ABORTED entries
+                // don't set recoveryDiscovered — would read as visible. add() is idempotent with
+                // applyTerminalNow's aborted-set update.
+                abortedTxns.add(txnIdKey);
+            }
+            txns.put(txnIdKey, entry);
         }
-        txns.put(txnIdKey, entry);
+        if (state.isTerminal()) {
+            terminalTxns.put(txnIdKey, state);
+        }
     }
 
     // ---- Publish path ------------------------------------------------------
