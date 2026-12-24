@@ -89,6 +89,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -136,8 +137,10 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.ConnectionPool;
 import org.apache.pulsar.client.impl.LookupService;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.ProducerBuilderImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.impl.TopicMessageIdImpl;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
@@ -175,6 +178,7 @@ import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -849,6 +853,56 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         assertThatThrownBy(() -> topic.subscribe(getSubscriptionOption(cmd)).get(30, TimeUnit.SECONDS))
                 .hasRootCauseInstanceOf(BrokerServiceException.ConnectionClosedException.class);
         // The consumer was counted, and is uncounted once.
+        Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
+    }
+
+    @DataProvider
+    public Object[][] dispatcherFamilies() {
+        return new Object[][]{{SubType.Exclusive}, {SubType.Shared}};
+    }
+
+    /** As when a cursor reset or a topic close removes the consumer before the subscribe sees the closed connection. */
+    @Test(dataProvider = "dispatcherFamilies")
+    public void testSubscribeOfRemovedConsumerLeavesUsageCount(SubType subType) throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        topic.initialize().join();
+        AtomicInteger removed = new AtomicInteger();
+        doAnswer(invocation -> {
+            for (Consumer consumer : List.copyOf(topic.getSubscription(successSubName).getConsumers())) {
+                consumer.close();
+                removed.incrementAndGet();
+            }
+            return false;
+        }).when(serverCnx).isActive();
+        CommandSubscribe cmd = new CommandSubscribe()
+                .setConsumerId(1)
+                .setTopic(successTopicName)
+                .setSubscription(successSubName)
+                .setConsumerName("consumer-name")
+                .setRequestId(1)
+                .setSubType(subType);
+
+        assertThatThrownBy(() -> topic.subscribe(getSubscriptionOption(cmd)).get(30, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class);
+        assertThat(removed.get()).isEqualTo(1);
+        Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
+    }
+
+    /** A start message ID of a type that the non-durable subscribe doesn't take makes it throw. */
+    @Test
+    public void testSubscribeThatThrowsLeavesUsageCount() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        topic.initialize().join();
+        SubscriptionOption option = SubscriptionOption.builder().cnx(serverCnx)
+                .subscriptionName(successSubName).consumerId(1).subType(SubType.Exclusive)
+                .consumerName("consumer-name").isDurable(false)
+                .startMessageId(new TopicMessageIdImpl(successTopicName, new MessageIdImpl(1, 1, -1)))
+                .metadata(Collections.emptyMap()).initialPosition(InitialPosition.Latest)
+                .subscriptionProperties(Optional.empty())
+                .build();
+
+        assertThatThrownBy(() -> topic.subscribe(option).get(30, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(ClassCastException.class);
         Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
     }
 

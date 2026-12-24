@@ -365,7 +365,9 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                                         .log("Failed to subscribe");
                             }
 
-                            decrementUsageCount();
+                            if (consumer.releaseUsageCount()) {
+                                decrementUsageCount();
+                            }
                             future.completeExceptionally(e);
                             return;
                         }

@@ -1151,19 +1151,26 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 lock.readLock().unlock();
             }
 
-            CompletableFuture<? extends Subscription> subscriptionFuture = isDurable
-                    ? getDurableSubscription(subscriptionName, initialPosition, startMessageRollbackDurationSec,
-                    replicatedSubscriptionState, subscriptionProperties, false)
-                    : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
-                    startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
+            CompletableFuture<? extends Subscription> opening;
+            try {
+                opening = isDurable
+                        ? getDurableSubscription(subscriptionName, initialPosition, startMessageRollbackDurationSec,
+                        replicatedSubscriptionState, subscriptionProperties, false)
+                        : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
+                        startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
+            } catch (RuntimeException e) {
+                // The failure handler below is what uncounts the consumer.
+                opening = FutureUtil.failedFuture(e);
+            }
+            CompletableFuture<? extends Subscription> subscriptionFuture = opening;
 
-            // Whether the consumer's removal from its subscription has already uncounted it.
-            AtomicBoolean uncounted = new AtomicBoolean();
+            AtomicReference<Consumer> created = new AtomicReference<>();
             CompletableFuture<Consumer> future = subscriptionFuture.thenCompose(subscription -> {
                 Consumer consumer = new Consumer(subscription, subType, topic, consumerId, priorityLevel,
                         consumerName, isDurable, cnx, cnx.getAuthRole(), metadata,
                         readCompacted, keySharedMeta, startMessageId, consumerEpoch, schemaType,
                         consumerInstanceId);
+                created.set(consumer);
 
                 return addConsumerToSubscription(subscription, consumer).thenCompose(v -> {
                     if (subscription instanceof PersistentSubscription persistentSubscription) {
@@ -1172,7 +1179,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     if (!cnx.isActive()) {
                         try {
                             consumer.close();
-                            uncounted.set(true);
                         } catch (BrokerServiceException e) {
                             if (e instanceof ConsumerBusyException) {
                                 log.warn()
@@ -1211,7 +1217,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             });
 
             future.exceptionally(ex -> {
-                if (!uncounted.get()) {
+                // Its removal from the subscription may have uncounted the consumer already.
+                if (created.get() == null || created.get().releaseUsageCount()) {
                     decrementUsageCount();
                 }
 
