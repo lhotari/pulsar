@@ -800,6 +800,56 @@ public class MetadataTransactionBufferTest {
         assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 21))).isFalse();
     }
 
+    /** The other apply doesn't know the entry, so it stores a lower position. */
+    @Test
+    public void abortedRecordOfAnotherApplyIsNotPrunedWhileTheAbortWaitsForAnEntry() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(5, 0));
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        appendAndAwaitSubmission(tb, txnId, new ArrayList<>(), submitted);
+        verify(spyStore, timeout(10_000).times(2)).getHeader(key);
+        // Two reconciles read the header while the txn is open here
+        List<CompletableFuture<Void>> reads = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            CompletableFuture<Void> release = new CompletableFuture<>();
+            reads.add(release);
+            return release.thenCompose(__ -> txnStore.getHeader(key));
+        }).when(spyStore).getHeader(key);
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(reads).hasSize(1));
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, TxnState.ABORTED)).get();
+        Awaitility.await().untilAsserted(() -> assertThat(reads).hasSize(2));
+        doAnswer(inv -> txnStore.getHeader(key)).when(spyStore).getHeader(key);
+        // The first apply waits for the entry. A refused append lets the second one find the txn again.
+        reads.get(0).complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnAborted(txnId, null)).isTrue());
+        assertThat(tb.appendBufferToTxn(txnId, 1, payload("b"))).failsWithin(Duration.ofSeconds(10));
+        reads.get(1).complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow()
+                .value()).isEqualTo(new AbortedTxnRecord(5, 0)));
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
+
+        tb.pruneTrimmedAbortedTxns().get();
+
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 21))).isTrue();
+        confirm(submitted.get(0), 21);
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow()
+                .value()).isEqualTo(new AbortedTxnRecord(10, 21)));
+        // Released after the last apply
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(11, 0));
+        Awaitility.await().untilAsserted(() -> {
+            tb.pruneTrimmedAbortedTxns().get();
+            assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isEmpty();
+        });
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 21))).isFalse();
+    }
+
     @Test
     public void abortedRecordRaisedDuringTheSweepIsNotPruned() throws Exception {
         TxnID txnId = new TxnID(1, 1);
