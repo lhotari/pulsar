@@ -421,6 +421,16 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         buffer.retain();
         String txnIdKey = TxnIds.toKey(txnId);
         TxnAppend append = new TxnAppend(txnId, txnIdKey, buffer, context);
+        // Before the entry can go to the ledger, so that the positions are tracked in the ledger's order: a later
+        // entry's position known without this one's would let maxReadPosition move over this entry
+        CompletableFuture<Position> published = append.result.whenComplete((position, failure) -> {
+                    long start = PublishTrace.now(trace);
+                    ledgerAppendCompleted(append, position);
+                    if (failure == null) {
+                        PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_TRACK_POSITION, start);
+                    }
+                })
+                .whenComplete((p, ex) -> buffer.release());
         long lockStart = PublishTrace.now(trace);
         synchronized (lock) {
             PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_LOCK_WAIT, lockStart);
@@ -436,13 +446,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             return writeOpRecord(txnId, txnIdKey, trace);
         })
                 .whenComplete((__, opWriteFailure) -> append.opWriteCompleted(opWriteFailure));
-        return append.result.thenApply(position -> {
-                    long start = PublishTrace.now(trace);
-                    trackPosition(txnIdKey, position);
-                    PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_TRACK_POSITION, start);
-                    return position;
-                })
-                .whenComplete((p, ex) -> buffer.release());
+        return published;
     }
 
     /**
@@ -498,6 +502,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         private final String txnIdKey;
         private final ByteBuf buffer;
         private final CompletableFuture<Position> result = new CompletableFuture<>();
+        /** The txn's entry, once the append went to the ledger. Guarded by {@link #lock}. */
+        private TxnEntry appendedTo;
         /** Set under {@link #lock} before it's ready, and not changed after. */
         private boolean opWriteDone;
         private Throwable opWriteFailure;
@@ -548,7 +554,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             } else {
                 // A failed earlier append must not leave a sequence hole below a later
                 // dedup high watermark, even when this op record was already written.
-                appendToLedgerIfOpen(txnId, txnIdKey, buffer, result, context);
+                appendToLedgerIfOpen(this);
             }
         }
     }
@@ -682,25 +688,30 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * checked, and the entry handed over, under the lock {@link #applyTerminalNow} reads the positions
      * under, so no outcome is applied in between.
      */
-    private void appendToLedgerIfOpen(TxnID txnId, String txnIdKey, ByteBuf buffer,
-                                      CompletableFuture<Position> result, PublishContext context) {
+    private void appendToLedgerIfOpen(TxnAppend append) {
         Throwable failure = null;
-        PublishTrace trace = PublishTrace.from(context);
+        PublishTrace trace = append.trace;
         long start = PublishTrace.now(trace);
         synchronized (lock) {
             PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_HANDOFF_LOCK_WAIT, start);
-            TxnEntry entry = txns.get(txnIdKey);
+            TxnEntry entry = txns.get(append.txnIdKey);
             if (publishFailure != null) {
                 failure = publishFailure;
             } else if (closed) {
                 failure = new BrokerServiceException.ServiceUnitNotReadyException("Transaction buffer is closed");
             } else if (entry == null || entry.state != TxnState.OPEN) {
-                failure = new BrokerServiceException.NotAllowedException("Transaction " + txnId + " is already "
-                        + (entry == null ? "resolved" : entry.state.toString()) + " — TxnConflict");
+                failure = new BrokerServiceException.NotAllowedException("Transaction " + append.txnId
+                        + " is already " + (entry == null ? "resolved" : entry.state.toString()) + " — TxnConflict");
             } else {
+                append.appendedTo = entry;
+                if (entry.appendsInLedger++ == 0) {
+                    // Confirmed before this append is submitted, so the txn's entry is above it. Not below
+                    // maxReadPosition either, which is never above the last confirmed entry.
+                    entry.lastConfirmedBefore = ledger.getLastConfirmedEntry();
+                }
                 try {
                     // Only queues the add: it completes on the ledger's thread.
-                    appendToLedger(buffer, result, context);
+                    appendToLedger(append.buffer, append.result, append.context);
                 } catch (RuntimeException e) {
                     failure = e;
                 }
@@ -708,7 +719,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }
         if (failure != null) {
             // Only this append fails: the ones behind it still go to the ledger.
-            result.completeExceptionally(failure);
+            append.result.completeExceptionally(failure);
         }
     }
 
@@ -746,21 +757,28 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         handOverPendingPublishes();
     }
 
-    private void trackPosition(String txnIdKey, Position position) {
+    /** Tracks the position of an append, or null when it failed. */
+    private void ledgerAppendCompleted(TxnAppend append, Position position) {
         boolean advanced;
         synchronized (lock) {
-            TxnEntry entry = txns.get(txnIdKey);
+            if (append.appendedTo == null) {
+                return;
+            }
+            append.appendedTo.appendsInLedger--;
+            TxnEntry entry = txns.get(append.txnIdKey);
             // Only an OPEN, non-recovery entry tracks positions. Recovery-discovered entries pin
             // at the watermark and shouldn't be re-keyed by later appends (we don't know the
             // earliest position).
             if (entry == null || entry.state != TxnState.OPEN || entry.recoveryDiscovered) {
                 return;
             }
-            if (entry.firstPosition == null || position.compareTo(entry.firstPosition) < 0) {
-                entry.firstPosition = position;
-            }
-            if (entry.lastPosition == null || position.compareTo(entry.lastPosition) > 0) {
-                entry.lastPosition = position;
+            if (position != null) {
+                if (entry.firstPosition == null || position.compareTo(entry.firstPosition) < 0) {
+                    entry.firstPosition = position;
+                }
+                if (entry.lastPosition == null || position.compareTo(entry.lastPosition) > 0) {
+                    entry.lastPosition = position;
+                }
             }
             advanced = recomputeMaxReadPositionLocked();
         }
@@ -991,26 +1009,29 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             next = maxReadPosition;
         } else {
             Position min = null;
-            boolean anyOpen = false;
+            Position lastBeforeUntracked = null;
             for (TxnEntry e : txns.values()) {
-                if (e.state == TxnState.OPEN) {
-                    anyOpen = true;
-                    if (e.firstPosition != null
-                            && (min == null || e.firstPosition.compareTo(min) < 0)) {
-                        min = e.firstPosition;
-                    }
+                if (e.state != TxnState.OPEN) {
+                    continue;
                 }
+                if (e.firstPosition != null) {
+                    min = lower(min, e.firstPosition);
+                } else if (e.appendsInLedger > 0) {
+                    // Its first write isn't tracked yet: the entry may be in the ledger already, above
+                    // the last one confirmed before the append. Not held at the current maxReadPosition:
+                    // with a steady flow of new txns there may always be one.
+                    lastBeforeUntracked = lower(lastBeforeUntracked, e.lastConfirmedBefore);
+                }
+                // Otherwise no append of the txn went to the ledger, or they failed: it has no entry, and a
+                // later one will be above the last confirmed entry of then.
             }
             if (min != null) {
                 // Pin just below the lowest open txn's first write.
-                next = ledger.getPreviousPosition(min);
-            } else if (anyOpen) {
-                // Open txn(s) whose first write isn't tracked yet (an append is in flight between
-                // the /txn/op record and the ledger entry): hold the current ceiling rather than
-                // risk exposing the in-flight entry.
-                next = maxReadPosition;
+                next = lower(lastBeforeUntracked, ledger.getPreviousPosition(min));
+            } else if (lastBeforeUntracked != null) {
+                next = lastBeforeUntracked;
             } else {
-                // No open txns: every written entry is resolved — committed data is visible and
+                // No open txns with entries: every written entry is resolved — committed data is visible and
                 // aborted data is filtered by isTxnAborted — so advance to the last written entry.
                 next = ledger.getLastConfirmedEntry();
             }
@@ -1018,6 +1039,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         Position prev = maxReadPosition;
         maxReadPosition = next;
         return next.compareTo(prev) > 0;
+    }
+
+    /** The lower of the two positions; the first may be null. */
+    private static Position lower(Position a, Position b) {
+        return a == null || b.compareTo(a) < 0 ? b : a;
     }
 
     /** Tells the topic that maxReadPosition moved forward. Not to be called with {@link #lock} held. */
@@ -1277,6 +1303,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         TxnState state;
         /** Earliest position the TB itself has seen on this segment for this txn. */
         Position firstPosition;
+        /** Appends handed to the ledger that haven't completed or failed. */
+        int appendsInLedger;
+        /** The ledger's last confirmed entry just before the oldest of {@link #appendsInLedger} was handed over. */
+        Position lastConfirmedBefore;
         /** Latest position the TB itself has seen on this segment for this txn. */
         Position lastPosition;
         /**
