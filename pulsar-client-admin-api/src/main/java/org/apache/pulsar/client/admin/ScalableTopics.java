@@ -389,6 +389,9 @@ public interface ScalableTopics {
      * anything. After any other failure, the subscription may be partly deleted, and a consumer that
      * uses it can get messages again or miss some. Repeat the call then.
      *
+     * <p>Members of a checkpoint consumer group, and stream consumers that have no segment assigned,
+     * don't make the call fail. They are unregistered without being told.
+     *
      * @param topic        Topic name in the format "tenant/namespace/topic"
      * @param subscription Name of the subscription to delete
      */

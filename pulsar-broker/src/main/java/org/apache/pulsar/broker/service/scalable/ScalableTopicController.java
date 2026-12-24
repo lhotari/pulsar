@@ -2128,7 +2128,9 @@ public class ScalableTopicController {
      * {@code SubscriptionMetadata} (and all its consumer registration children).
      *
      * <p>Before it deletes anything, it fails with {@code 412 Precondition Failed} if a consumer is attached to the
-     * subscription on any segment, and with another error if that can't be determined for a segment.
+     * subscription on any segment, and with another error if that can't be determined for a segment. Members that
+     * have no consumer with the subscription's name on a segment don't fail it: those of a CHECKPOINT group, and STREAM
+     * members without a segment. They are unregistered without being told.
      *
      * <p>A segment topic or a segment's subscription that doesn't exist counts as deleted. Any other failure of a
      * segment fails the delete once the other segments are done. The subscription may then be partly deleted: on a
