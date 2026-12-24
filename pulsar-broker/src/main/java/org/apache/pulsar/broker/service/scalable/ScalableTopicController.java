@@ -2109,7 +2109,6 @@ public class ScalableTopicController {
      */
     public CompletableFuture<Void> createSubscription(String subscription,
             org.apache.pulsar.broker.resources.SubscriptionType type) {
-        checkLeader();
         return serializeSubscriptionMutation(operationTerm -> resources
                 .createSubscriptionAsync(topicName, subscription, type)
                 .exceptionally(ex -> {
@@ -2127,22 +2126,21 @@ public class ScalableTopicController {
      * topic, unregisters any in-memory consumers on this leader, and deletes the persisted
      * {@code SubscriptionMetadata} (and all its consumer registration children).
      *
-     * <p>Before it deletes anything, it fails with {@code 412 Precondition Failed} if a consumer is attached to the
-     * subscription on any segment, and with another error if that can't be determined for a segment. Members that
-     * have no consumer with the subscription's name on a segment don't fail it: those of a CHECKPOINT group, and STREAM
-     * members without a segment. They are unregistered without being told.
+     * <p>First, it checks the segments for consumers that are attached to the subscription. If it finds one, it fails
+     * with {@code 412 Precondition Failed}. If the check fails, so does the delete. This attempt hasn't started to
+     * delete then. The check doesn't find members of a CHECKPOINT group, nor STREAM members without a segment. They are
+     * unregistered without being told.
      *
      * <p>A segment topic or a segment's subscription that doesn't exist counts as deleted. Any other failure of a
      * segment fails the delete once the other segments are done. The subscription may then be partly deleted: on a
-     * segment without its cursor, a consumer starts at its initial position. The record is kept until all segments are
-     * done, so that the delete can be repeated.
+     * segment without its cursor, a consumer starts at its initial position. The subscription's record, if it has one,
+     * is kept until all segments are done, so that the delete can be repeated.
      *
-     * <p>It doesn't prevent consumers from attaching meanwhile. One that attaches after the check makes its segment
-     * refuse the delete, or creates the subscription again on a segment that is done. The check of the leadership
-     * between the steps isn't atomic with them either.
+     * <p>It doesn't prevent consumers from attaching meanwhile. One that attaches after the check can make its
+     * segment refuse the delete, or create the subscription again on a segment that is done. The checks of the
+     * leadership between the steps aren't atomic with them either.
      */
     public CompletableFuture<Void> deleteSubscription(String subscription) {
-        checkLeader();
         return serializeSubscriptionMutation(operationTerm -> {
             SegmentLayout layout = currentLayout;
             SubscriptionCoordinator coordinator = subscriptions.get(subscription);
@@ -2204,29 +2202,35 @@ public class ScalableTopicController {
     }
 
     /**
-     * The stats of a segment, or {@code null} if its managed ledger doesn't exist. A 404 alone doesn't tell: the
-     * segment's owner also answers it while its cached layout doesn't have the segment yet.
+     * The stats of a segment, or {@code null} if its managed ledger doesn't exist. A segment that isn't found can
+     * still exist: its owner may use an old cached layout, or this broker an old cached absence of the topic.
      */
     private CompletableFuture<SegmentTopicStats> fetchStatsOfExistingSegment(SegmentInfo segment) {
-        return fetchSegmentStats(segment).exceptionallyCompose(ex -> {
-            Throwable cause = FutureUtil.unwrapCompletionException(ex);
-            if (!(cause instanceof PulsarAdminException.NotFoundException)) {
-                return CompletableFuture.failedFuture(cause);
-            }
-            return segmentDurableSubscriptions(segment).thenApply(durable -> {
-                if (durable.isPresent()) {
-                    throw new RestException(Response.Status.INTERNAL_SERVER_ERROR, "Segment " + segment.segmentId()
-                            + " of " + topicName + " exists, but its owner didn't find it: " + cause.getMessage());
-                }
-                return null;
-            });
-        });
+        return fetchSegmentStats(segment)
+                .exceptionally(ex -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (cause instanceof PulsarAdminException.NotFoundException) {
+                        return null;
+                    }
+                    throw FutureUtil.wrapToCompletionException(cause);
+                })
+                .thenCompose(stats -> stats != null ? CompletableFuture.completedFuture(stats)
+                        : segmentDurableSubscriptions(segment).thenApply(durable -> {
+                            if (durable.isPresent()) {
+                                throw new RestException(Response.Status.INTERNAL_SERVER_ERROR,
+                                        "Segment " + segment.segmentId() + " of " + topicName
+                                                + " exists, but its owner didn't find it");
+                            }
+                            return null;
+                        }));
     }
 
     /** New subscriptions must see either all predecessors or all successors of a transition. */
     private CompletableFuture<Void> serializeSubscriptionMutation(LongFunction<CompletableFuture<Void>> action) {
         long operationTerm;
         synchronized (this) {
+            // Together: a leadership lost in between would give the operation the term of a follower.
+            checkLeader();
             operationTerm = term;
         }
         return layoutMutations.sequential(() -> recoverPendingLayoutTransition(operationTerm)

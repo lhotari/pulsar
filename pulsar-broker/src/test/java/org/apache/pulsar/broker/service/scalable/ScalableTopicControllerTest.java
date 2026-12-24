@@ -65,6 +65,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -107,6 +109,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.coordination.CoordinationService;
+import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
@@ -1124,6 +1127,60 @@ public class ScalableTopicControllerTest {
         assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
     }
 
+    /** This broker owns the segment, but has an old cached absence of its topic. */
+    @Test
+    public void testDeleteSubscriptionFailsWithoutChangeIfOwnedSegmentIsNotFound() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.QUEUE).get();
+        when(namespaceService.isServiceUnitOwnedAsync(TopicName.get(backingTopicOf(1))))
+                .thenReturn(CompletableFuture.completedFuture(true));
+
+        assertThatThrownBy(() -> controller.deleteSubscription("sub-a").get())
+                .hasMessageContaining("its owner didn't find it");
+
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+    }
+
+    /** The leadership is lost right after the request arrived: it must not go on with the term of a follower. */
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testDeleteSubscriptionFailsIfLeadershipIsLostAsItStarts() throws Exception {
+        controller.close().get();
+        CoordinationService original = coordinationService;
+        AtomicReference<Consumer<LeaderElectionState>> listener = new AtomicReference<>();
+        coordinationService = mock(CoordinationService.class);
+        when(coordinationService.getLeaderElection(any(), anyString(), any())).thenAnswer(inv -> {
+            listener.set(inv.getArgument(2));
+            return original.getLeaderElection((Class<String>) inv.getArgument(0), inv.getArgument(1),
+                    inv.getArgument(2));
+        });
+        controller = newController(topicName);
+        coordinationService = original;
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+
+        CompletableFuture<Void> delete = new CompletableFuture<>();
+        Thread request = new Thread(() -> FutureUtil.supplySafely(() -> controller.deleteSubscription("sub-a"))
+                .whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        delete.completeExceptionally(ex);
+                    } else {
+                        delete.complete(null);
+                    }
+                }), "delete-subscription");
+        synchronized (controller) {
+            request.start();
+            Awaitility.await().until(() -> request.getState() == Thread.State.BLOCKED);
+            listener.get().accept(LeaderElectionState.Following);
+        }
+
+        assertThatThrownBy(() -> delete.get(5, TimeUnit.SECONDS)).hasMessageContaining("not the leader");
+        request.join();
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+    }
+
     /** What the next leader has registered must stay when the delete of the previous leader goes on. */
     @Test
     public void testDeleteSubscriptionStopsIfLeadershipIsLostDuringCheck() throws Exception {
@@ -1205,8 +1262,10 @@ public class ScalableTopicControllerTest {
 
         controller.registerConsumer("sub-a", "c1", 2L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
 
-        Awaitility.await().during(Duration.ofSeconds(3)).atMost(Duration.ofSeconds(10)).untilAsserted(() ->
-                assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).containsExactly("c1"));
+        Awaitility.await().during(Duration.ofSeconds(3)).atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            verify(resources, never()).unregisterConsumerAsync(any(), anyString(), anyString());
+            assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).containsExactly("c1");
+        });
     }
 
     @Test
