@@ -113,6 +113,11 @@ public class SubscribeAfterFailedUnsubscribeTest extends MockedPulsarServiceBase
         Awaitility.await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(5))
                 .untilAsserted(() -> assertThat(subscribing).isNotDone());
         assertThat(other.getLastDisconnectedTimestamp()).as("disconnect of another consumer of the client").isZero();
+        // The new subscription object gets the same cursor
+        ((PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get().orElseThrow())
+                .unloadSubscription("sub").get();
+        Awaitility.await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> assertThat(subscribing).isNotDone());
         if (repeatDelete) {
             admin.topics().deleteSubscription(topic, "sub");
         } else {

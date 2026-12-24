@@ -32,6 +32,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
@@ -811,6 +812,42 @@ public class PersistentSubscriptionTest {
 
         verify(cursorMock, never()).asyncMarkDelete(any(), any(), any(), any());
         verify(testDispatcher, never()).markDeletePositionMoveForward();
+    }
+
+    /**
+     * The delete of the cursor fails while a consumer is being added. The cursor is closed before the fence is lifted:
+     * a subscribe that reads the cursor first and the fence last would find neither.
+     */
+    @Test
+    public void testAddConsumerWhileDeleteOfCursorFails() {
+        pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+        PersistentTopic topicWithHeldDelete = spy(topic);
+        CompletableFuture<Void> cursorDelete = new CompletableFuture<>();
+        doReturn(cursorDelete).when(topicWithHeldDelete).unsubscribe(subName);
+        var subscription = new PersistentSubscription(topicWithHeldDelete, subName, cursorMock, false);
+        AtomicBoolean cursorClosed = new AtomicBoolean();
+        Runnable failDelete = () -> {
+            cursorClosed.set(true);
+            cursorDelete.completeExceptionally(new BrokerServiceException.PersistenceException("delete failed"));
+        };
+        doAnswer(invocation -> {
+            boolean closed = cursorClosed.get();
+            failDelete.run();
+            return closed;
+        }).when(cursorMock).isClosed();
+        CompletableFuture<Void> delete = subscription.delete();
+        assertThat(delete).isNotDone();
+
+        assertThatThrownBy(() -> subscription.addConsumer(consumerMock).get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(SubscriptionFencedException.class);
+        failDelete.run();
+        assertThat(delete).isCompletedExceptionally();
+        assertThatThrownBy(() -> subscription.addConsumer(consumerMock).get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(BrokerServiceException.PersistenceException.class);
+
+        // The waiting consumer keeps the subscription from expiring, but doesn't use the cursor
+        verify(cursorMock, times(2)).updateLastActive();
+        verify(cursorMock, never()).setActive();
     }
 
     @Test
