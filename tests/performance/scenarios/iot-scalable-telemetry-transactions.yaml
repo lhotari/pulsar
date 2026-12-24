@@ -48,3 +48,5 @@ workloads:
         # pause are acknowledged by this time
         maxMillis: 1000
         timeoutSeconds: 60
+        # Also in mode plain. false only without a transaction coordinator, or to leave out the clients' part of it
+        transactionClient: true

@@ -149,7 +149,8 @@ final class ContainerStatsReport {
 
     /**
      * Sets the CPU time that each container used from the measurement's start until the slowest application received
-     * the last measured message, and until it committed the last one, from the container's own samples. It stays
+     * the last measured message, and until it committed the last one, or until the measurement's end when that is
+     * later, from the container's own samples. It stays
      * unknown when there was no such receipt or commit, or when the container's samples don't cover the time: only the
      * containers of the gateways and of the applications exit by themselves. The part of a second between such a
      * container's last sample and the end of its work counts at the last sample's rate.
@@ -254,17 +255,18 @@ final class ContainerStatsReport {
                 .append(" stats](").append(RunReport.CONTAINER_STATS_FILE).append(") are a CSV file, and")
                 .append(" [the summary](").append(RunReport.CONTAINER_SUMMARY_FILE).append(") holds these tables'")
                 .append(" numbers as JSON. The CPU seconds per million messages are counted twice: in the")
-                .append(" measurement, which ends when the gateways have sent the last message, and until the slowest")
-                .append(" application received it. The first leaves out the work on the backlog that is left at the")
+                .append(" measurement, which ends when the gateways have sent the last message, and from its start")
+                .append(" to the later of its end and the slowest application's last receipt. The first leaves out")
+                .append(" the work on the backlog that is left at the")
                 .append(" gateways' end, so compare the second between runs that end with different backlogs. It is")
                 .append(" empty when the container's samples don't cover the time. The first is the average of the")
                 .append(" whole seconds within the measurement and the second the sum over its exact time, so the")
                 .append(" second can be slightly lower when little is left to receive.")
-                .append(commits ? " A third number is until the slowest application committed the last measured"
-                        + " message." : "")
+                .append(commits ? " A third number is from the start to the later of the measurement's end and"
+                        + " the slowest application's last commit." : "")
                 .append("\n\n| Container | CPUs | CPU s per million messages, measurement |")
-                .append(" CPU s per million messages, until the last receipt |")
-                .append(commits ? " CPU s per million messages, until the last commit |" : "")
+                .append(" CPU s per million messages, until the gateways' end or the last receipt |")
+                .append(commits ? " CPU s per million messages, until the gateways' end or the last commit |" : "")
                 .append(" Voluntary switches/s |")
                 .append(" Involuntary switches/s |").append(perf ? " CPU migrations/s | Page faults/s |" : "")
                 .append("\n|---|---:|---:|---:|---:|---:|").append(commits ? "---:|" : "")

@@ -1115,6 +1115,27 @@ public class RunReportTest {
     }
 
     @Test
+    public void countsAMetadataSampleAtTheMiddleOfItsRequests() throws IOException {
+        StringBuilder report = new StringBuilder();
+        Files.write(run.resolve(RunReport.METADATA_OPERATIONS_FILE), List.of(RunReport.METADATA_OPERATIONS_HEADER,
+                "1000,1200,0,0,0,0,0", "9000,13200,1000,2000,0,0,0"));
+
+        RunReport.appendMetadataOperations(report, run, 1_000, 14_000);
+
+        // from 1,100 to 11,100 ms
+        assertThat(report.toString()).contains("100.0 gets, 200.0 puts").contains("over 10 s");
+    }
+
+    @Test
+    public void saysWhichSideSupportsTransactions() throws IOException {
+        assertThat(RunReport.transactionSupport(mapper.readTree("{\"transactionCoordinatorEnabled\": \"false\"}"),
+                mapper.readTree("{\"transactionClient\": false}"))).isEqualTo("`transactionCoordinatorEnabled` `false`"
+                + " on the brokers, `transactionClient` `false` for the applications");
+        assertThat(RunReport.transactionSupport(mapper.readTree("{}"), mapper.readTree("{}")))
+                .contains("not set on the brokers").contains("`transactionClient` `true`");
+    }
+
+    @Test
     public void describesTheOxiaMetadataStore() throws IOException {
         assertThat(RunReport.metadataStore(mapper.readTree("{\"image\": \"oxia/oxia:0.16.13\","
                 + " \"version\": \"0.16.13\", \"revision\": \"e1a750f4dfb1ea7735e0\", \"shards\": 1,"

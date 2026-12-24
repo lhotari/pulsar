@@ -2198,10 +2198,6 @@ public class PerformanceLauncher implements Callable<Integer> {
     }
 
     /**
-     * Waits until every workload has exited, and fails as soon as one exits with an error, or when they haven't
-     * finished within {@code timeoutSeconds}, with the cause from the failed workload's log.
-     */
-    /**
      * How long the launcher waits for the workloads. With acknowledgmentBatch, the backlog check, the time that the
      * applications wait longer for it, and closing the applications' pods, one application after another, come after
      * the workload's own timeout.
@@ -2211,6 +2207,10 @@ public class PerformanceLauncher implements Callable<Integer> {
                 : (int) BacklogCheckMarkers.MARGIN_SECONDS + batch.timeoutSeconds() * (1 + applications));
     }
 
+    /**
+     * Waits until every workload has exited, and fails as soon as one exits with an error, or when they haven't
+     * finished within {@code timeoutSeconds}, with the cause from the failed workload's log.
+     */
     private static void awaitWorkloads(List<Workload> workloads, int timeoutSeconds, CompletableFuture<?> failure)
             throws Exception {
         Map<Workload, CompletableFuture<Integer>> running = new LinkedHashMap<>();

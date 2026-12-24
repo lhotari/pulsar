@@ -57,6 +57,23 @@ public class AcknowledgmentBatchesTest {
     }
 
     @Test
+    public void tellsWhetherTheLastCommitWasInTime() {
+        AcknowledgmentBatches batches = batches("plain", 2);
+        batches.committed(new long[] {0, 0}, true, 0, 0, 100);
+        long afterTheFirst = System.nanoTime();
+        assertThat(batches.committedBy(2, afterTheFirst)).isTrue();
+        assertThat(batches.committedBy(3, afterTheFirst)).isFalse();
+
+        while (System.nanoTime() == afterTheFirst) {
+            Thread.onSpinWait();
+        }
+        batches.committed(new long[] {0}, true, 0, 0, 100);
+        // However late this is asked, only the time of the commit counts
+        assertThat(batches.committedBy(3, afterTheFirst)).isFalse();
+        assertThat(batches.committedBy(3, System.nanoTime())).isTrue();
+    }
+
+    @Test
     public void hasNoTransactionLatenciesWithoutTransactions() throws Exception {
         AcknowledgmentBatches batches = batches("plain", 1);
         batches.committed(new long[] {1_000}, true, 0, 0, 1_005);

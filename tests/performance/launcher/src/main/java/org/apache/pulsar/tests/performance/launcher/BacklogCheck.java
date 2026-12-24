@@ -25,15 +25,16 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.pulsar.client.admin.PulsarAdmin;
-import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.policies.data.SegmentTopicStats;
 import org.apache.pulsar.tests.performance.tools.BacklogCheckMarkers;
 import org.apache.pulsar.tests.performance.tools.IotScenario;
@@ -44,7 +45,8 @@ import org.apache.pulsar.tests.performance.tools.IotScenario;
  * segment has to reach 0. It asks for the stats of each segment, since those of a whole topic leave out a segment
  * whose stats are missing. No message is published any more, so a segment without a backlog keeps none.
  *
- * <p>It can't see an acknowledgment that was lost when a later cumulative one covers its messages.
+ * <p>It can't see an acknowledgment that was lost when a later cumulative one covers its messages. The backlog is what
+ * the brokers report, from what they hold in memory: a backlog of 0 doesn't prove that the acknowledgments are stored.
  */
 final class BacklogCheck implements AutoCloseable {
     private static final long POLL_INTERVAL_MILLIS = 200;
@@ -108,17 +110,18 @@ final class BacklogCheck implements AutoCloseable {
     }
 
     /**
-     * Waits until no segment has a backlog, and fails after the timeout with the segments that have one. An answer
-     * after the timeout doesn't count, so only the request that is in progress then can delay the failure.
+     * Waits until no segment has a backlog, and fails after the timeout with the segments that have one. No request
+     * starts after the timeout, and one in progress then isn't waited for.
      */
     void awaitDrained(long timeoutMillis) throws Exception {
         long started = System.nanoTime();
+        long deadline = started + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         List<String> subscriptions = IntStream.range(0, scenario.applicationCount())
                 .mapToObj(scenario::subscriptionName).toList();
         // With the latest answer
         Map<Segment, String> remaining = new LinkedHashMap<>();
         for (String topic : scenario.topicNames()) {
-            admin.scalableTopics().getMetadata(topic).getSegments().keySet()
+            segments(topic, deadline, timeoutMillis)
                     .forEach(segmentId -> remaining.put(new Segment(topic, segmentId), "not asked"));
         }
         if (remaining.isEmpty()) {
@@ -129,11 +132,17 @@ final class BacklogCheck implements AutoCloseable {
         TreeSet<String> types = new TreeSet<>();
         while (true) {
             for (Segment segment : List.copyOf(remaining.keySet())) {
-                String backlog = backlog(segment, subscriptions, types);
-                if (elapsedMillis(started) >= timeoutMillis) {
-                    if (backlog != null) {
-                        remaining.put(segment, backlog);
+                String backlog = null;
+                boolean answered = false;
+                if (deadline - System.nanoTime() > 0) {
+                    try {
+                        backlog = backlog(segment, subscriptions, types, deadline);
+                        answered = true;
+                    } catch (TimeoutException e) {
+                        remaining.put(segment, "no answer in time, before it: " + remaining.get(segment));
                     }
+                }
+                if (!answered) {
                     throw new IllegalStateException(String.format(Locale.ROOT, "The applications have committed every"
                             + " message, but after %d s, %d of %d segment(s) aren't known to have no backlog: %s",
                             timeoutMillis / 1000, remaining.size(), segments, remaining.entrySet().stream()
@@ -148,25 +157,47 @@ final class BacklogCheck implements AutoCloseable {
             }
             if (remaining.isEmpty()) {
                 status.accept(String.format(Locale.ROOT, "The applications' subscriptions have no backlog left on any"
-                        + " of the %d segment(s), %.1f s after the last commit; subscription types: %s", segments,
-                        elapsedMillis(started) / 1000.0, types));
+                        + " of the %d segment(s), %.1f s after the check began; subscription types: %s", segments,
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) / 1000.0, types));
                 return;
             }
-            Thread.sleep(POLL_INTERVAL_MILLIS);
+            TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(POLL_INTERVAL_MILLIS),
+                    deadline - System.nanoTime()));
         }
     }
 
-    private static long elapsedMillis(long started) {
-        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+    private Set<Long> segments(String topic, long deadline, long timeoutMillis) throws Exception {
+        try {
+            if (deadline - System.nanoTime() > 0) {
+                return await(admin.scalableTopics().getMetadataAsync(topic), deadline).getSegments().keySet();
+            }
+        } catch (ExecutionException e) {
+            throw e.getCause() instanceof Exception cause ? cause : e;
+        } catch (TimeoutException e) {
+            // fails below
+        }
+        throw new IllegalStateException(String.format(Locale.ROOT, "The applications have committed every message, but"
+                + " after %d s, the segments of %s to check for a backlog aren't known", timeoutMillis / 1000, topic));
+    }
+
+    // An answer after the deadline counts as a timeout, also when it was there before it was waited for
+    private static <T> T await(CompletableFuture<T> request, long deadline)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        T answer = request.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        if (deadline - System.nanoTime() < 0) {
+            throw new TimeoutException();
+        }
+        return answer;
     }
 
     // What is left on the segment, or null when it has every subscription and none of them has a backlog
-    private String backlog(Segment segment, List<String> subscriptions, TreeSet<String> types) {
+    private String backlog(Segment segment, List<String> subscriptions, TreeSet<String> types, long deadline)
+            throws InterruptedException, TimeoutException {
         SegmentTopicStats stats;
         try {
-            stats = admin.scalableTopics().getSegmentStats(segment.topic(), segment.segmentId());
-        } catch (PulsarAdminException e) {
-            return "no stats, " + e.getMessage();
+            stats = await(admin.scalableTopics().getSegmentStatsAsync(segment.topic(), segment.segmentId()), deadline);
+        } catch (ExecutionException e) {
+            return "no stats, " + e.getCause().getMessage();
         }
         List<String> left = new ArrayList<>();
         for (String subscription : subscriptions) {

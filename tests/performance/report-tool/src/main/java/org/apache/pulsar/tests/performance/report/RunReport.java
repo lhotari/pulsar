@@ -526,6 +526,10 @@ public final class RunReport {
                 .append(row("Applications", workload.path("applications").path("count").asInt() + " × "
                         + workload.path("applications").path("podsPerApplication").asInt()
                         + " pods, " + consumerType(workload)));
+        JsonNode batch = workload.path("applications").path("acknowledgmentBatch");
+        if (batch.isObject()) {
+            report.append(row("Transaction support", transactionSupport(brokerEnvs, batch)));
+        }
         String clients = sharedClients(workload);
         if (!clients.isEmpty()) {
             report.append(row("Pulsar clients", clients));
@@ -565,6 +569,15 @@ public final class RunReport {
 
     private static String megabytes(JsonNode kilobytes) {
         return kilobytes.isNumber() ? String.format(Locale.ROOT, "%,.1f MB", kilobytes.asLong() / 1024.0) : "unknown";
+    }
+
+    /** Whether the brokers run the transaction coordinator, and whether the applications' clients connect to it. */
+    static String transactionSupport(JsonNode brokerEnvs, JsonNode batch) {
+        return "`transactionCoordinatorEnabled` "
+                + (brokerEnvs.has("transactionCoordinatorEnabled")
+                ? code(brokerEnvs.path("transactionCoordinatorEnabled").asText()) : "not set")
+                + " on the brokers, `transactionClient` " + code(batch.path("transactionClient").asText("true"))
+                + " for the applications";
     }
 
     /** How the topics are divided: into partitions, or a scalable topic's segments; empty for undivided topics. */
@@ -1045,7 +1058,8 @@ public final class RunReport {
 
     /**
      * The brokers' metadata operations per second between the first and the last sample that were collected within the
-     * time, so that neither has operations from outside it. Nothing without two samples.
+     * time, so that neither has operations from outside it. A sample counts at the middle of its requests, since the
+     * brokers answer at different times within them. Nothing without two samples.
      */
     static void appendMetadataOperations(StringBuilder report, Path runDirectory, long from, long to)
             throws IOException {
@@ -1061,7 +1075,7 @@ public final class RunReport {
         }
         long[] first = samples.get(0);
         long[] last = samples.get(samples.size() - 1);
-        double seconds = (last[0] - first[0]) / 1000.0;
+        double seconds = (last[0] + last[1] - first[0] - first[1]) / 2000.0;
         report.append(String.format(Locale.ROOT, "%nThe brokers made %s gets, %s puts and %s deletes per second in the"
                         + " metadata store, and %s puts and %s deletes per second failed, over %.0f s of the measured"
                         + " time until the last commit. The brokers' metric doesn't count other operations, such as the"
