@@ -23,7 +23,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
+import org.apache.commons.lang3.ArrayUtils;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.Producer;
@@ -180,16 +182,87 @@ public class V5TransactionMixedVersionsTest extends PulsarClusterTestBase {
             Transaction open = client.newTransaction();
             send(producer, open, "open");
             moveSegment(topic, oldBrokerId);
+            assertNewBrokerCoordinates();
             open.commit();
-
-            // Several intervals at which the coordinator repeats the outcome
-            assertThat(consumer.receive(Duration.ofSeconds(20))).isNull();
+            awaitRepeatedOutcome("/txn/segment-outcomes/", topic, 1);
+            assertThat(consumer.receive(Duration.ofSeconds(5))).isNull();
 
             changeSetting(false);
             receive(consumer, "open");
         } finally {
             changeSetting(false);
         }
+    }
+
+    /**
+     * A subscription that moves to a broker of the older version during a transaction. Two things happen: the outcome
+     * doesn't arrive until the setting is off, as for a segment, and the older version restores the transaction
+     * without its acknowledgments. The second one is a fault of that version, with either value of the setting: the
+     * messages are delivered again although the transaction is committed.
+     */
+    @Test(timeOut = 300_000)
+    public void oldBrokerTakesOverPendingAcknowledgments() throws Exception {
+        String topic = newTopic("acks");
+        @Cleanup
+        Producer<String> producer = client.newProducer(Schema.string()).topic(topic).create();
+        @Cleanup
+        QueueConsumer<String> consumer = subscribe(topic);
+        moveSegment(topic, newBrokerId);
+        try {
+            changeSetting(true);
+            for (int i = 0; i < MESSAGES; i++) {
+                producer.newMessage().value("acknowledged").send();
+            }
+            Transaction open = client.newTransaction();
+            receive(consumer, "acknowledged").forEach(m -> consumer.acknowledge(m.id(), open));
+            // Acknowledging is asynchronous
+            Awaitility.await().untilAsserted(() -> assertThat(oxiaKeys("/txn/op/", "")).hasSize(MESSAGES));
+            moveSegment(topic, oldBrokerId);
+            assertNewBrokerCoordinates();
+            open.commit();
+            awaitRepeatedOutcome("/txn/subscription-outcomes/", topic, 0);
+            assertThat(oxiaKeys("/txn/op/", "")).as("records of the acknowledgments").hasSize(MESSAGES);
+
+            changeSetting(false);
+            Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() ->
+                    assertThat(oxiaKeys("/txn/op/", "")).isEmpty());
+            receive(consumer, "acknowledged");
+        } finally {
+            changeSetting(false);
+        }
+    }
+
+    /** Only a broker of this version writes the paths that the setting enables. */
+    private void assertNewBrokerCoordinates() throws Exception {
+        List<String> leaders = oxiaKeys("/txn/tc/leader/", "");
+        assertThat(leaders).isNotEmpty();
+        for (String leader : leaders) {
+            assertThat(oxia("get", leader)).as(leader).contains(newBrokerId).doesNotContain(OLD_BROKER);
+        }
+    }
+
+    /**
+     * Waits until the coordinator has published the outcome three times: at the commit and at two repeats,
+     * after the given number of earlier outcomes.
+     */
+    private void awaitRepeatedOutcome(String prefix, String topic, int before) {
+        String namespace = topic.substring("topic://public/".length(), topic.lastIndexOf('/'));
+        Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() ->
+                assertThat(oxiaKeys(prefix, namespace)).hasSizeGreaterThanOrEqualTo(before + 3));
+    }
+
+    private List<String> oxiaKeys(String prefix, String content) throws Exception {
+        return oxia("list").lines().filter(key -> key.startsWith(prefix) && key.contains(content)).toList();
+    }
+
+    private String oxia(String... arguments) throws Exception {
+        AtomicReference<OxiaContainer> oxia = new AtomicReference<>();
+        pulsarCluster.forEachContainer(container -> {
+            if (container instanceof OxiaContainer oxiaContainer) {
+                oxia.set(oxiaContainer);
+            }
+        });
+        return oxia.get().execCmd(ArrayUtils.insert(0, arguments, "oxia", "client")).getStdout();
     }
 
     /** Creates a topic with one segment, in a namespace of its own with one bundle, so that it can be moved alone. */
