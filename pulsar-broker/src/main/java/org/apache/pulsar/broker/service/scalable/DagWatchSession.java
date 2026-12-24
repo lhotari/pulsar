@@ -90,13 +90,19 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
 
     private static final long MAX_RELOAD_DELAY_SECONDS = 60;
 
-    /** Counts the starts and ends of metadata reads. Guarded by this, as the four fields below. */
+    /** Counts the starts and ends of metadata reads. Guarded by this, as the fields up to failedReloads. */
     private long clock;
     /** Whether the metadata has changed since the last read for a notification started. */
     private boolean reloadWanted;
     private int unfinishedReads;
     /** How many of the unfinished reads have exceeded the operation timeout. */
     private int overdueReads;
+    /** The start of the latest read that was answered. */
+    private long answeredStart;
+    /** The start of the latest read without an answer that the scheduled retry stands in for. */
+    private long retriedStart;
+    /** The scheduled retry, or null. */
+    private CompletableFuture<Void> retry;
     private int failedReloads;
 
     /** What {@link #start} builds its response from. */
@@ -233,7 +239,7 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
                     }
                 });
         return metadata.handle((result, failure) -> {
-            long end = readEnded(read);
+            long end = readEnded(read, failure == null);
             if (failure != null) {
                 throw FutureUtil.wrapToCompletionException(failure);
             }
@@ -241,7 +247,7 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
         });
     }
 
-    private long readEnded(MetadataRead read) {
+    private long readEnded(MetadataRead read, boolean answered) {
         long end;
         synchronized (this) {
             end = ++clock;
@@ -250,26 +256,39 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
             if (read.overdue) {
                 overdueReads--;
             }
+            if (answered) {
+                answeredStart = Math.max(answeredStart, read.start);
+                if (answeredStart >= retriedStart) {
+                    failedReloads = 0;
+                    cancelRetry();
+                }
+            }
         }
         reloadIfWanted();
         return end;
     }
 
     private void readOverdue(MetadataRead read) {
+        boolean anotherFollows;
         synchronized (this) {
             if (read.end > 0) {
                 return;
             }
             read.overdue = true;
             overdueReads++;
+            anotherFollows = reloadWanted;
         }
         log.warn().log("The metadata store hasn't answered a read of the topic's metadata in time");
-        reloadIfWanted();
+        if (anotherFollows) {
+            reloadIfWanted();
+        } else {
+            reloadLater(read);
+        }
     }
 
     /**
      * Read the changed metadata once the reads before have ended or exceeded the operation timeout. So at most one more
-     * unanswered read is added in that time, and only if the metadata has changed.
+     * unanswered read is added in that time.
      */
     private void reloadIfWanted() {
         MetadataRead read;
@@ -284,11 +303,7 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
         snapshot.whenComplete((ignored, error) -> {
             if (error != null) {
                 recordWatchUpdate(false);
-                reloadLater();
-            } else {
-                synchronized (this) {
-                    failedReloads = 0;
-                }
+                reloadLater(read);
             }
         });
         snapshot.thenAccept(result -> {
@@ -298,18 +313,41 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
         });
     }
 
-    /** Nothing else might cause another read after one that failed: the notification has been used up. */
-    private void reloadLater() {
+    /**
+     * Read again after a delay, as the read has failed or isn't answered: the notification has been used up, and no
+     * other one might follow. There is one retry at a time. It isn't needed anymore once this read or a later one is
+     * answered.
+     */
+    private void reloadLater(MetadataRead read) {
         long delaySeconds;
         synchronized (this) {
-            if (closed) {
+            if (closed || read.start <= answeredStart) {
+                return;
+            }
+            retriedStart = Math.max(retriedStart, read.start);
+            if (retry != null) {
                 return;
             }
             delaySeconds = Math.min(1L << Math.min(failedReloads++, 6), MAX_RELOAD_DELAY_SECONDS);
+            retry = CompletableFuture.runAsync(this::retryReload,
+                    CompletableFuture.delayedExecutor(delaySeconds, TimeUnit.SECONDS));
         }
-        log.warn().attr("delaySeconds", delaySeconds)
-                .log("Failed to read the topic's metadata after a change, trying again after a delay");
-        CompletableFuture.delayedExecutor(delaySeconds, TimeUnit.SECONDS).execute(this::reload);
+        log.warn().attr("delaySeconds", delaySeconds).log("Reading the topic's metadata again after a delay");
+    }
+
+    private void retryReload() {
+        synchronized (this) {
+            retry = null;
+        }
+        reload();
+    }
+
+    private synchronized void cancelRetry() {
+        if (retry != null) {
+            // Its task doesn't run then.
+            retry.cancel(false);
+            retry = null;
+        }
     }
 
     private void reload() {
@@ -645,6 +683,7 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
 
     public void close() {
         closed = true;
+        cancelRetry();
         completeInitialRequest(false);
         stopMetricsTracking();
         // Drop ourselves from the resources' fan-out so the per-event dispatch skips

@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -35,6 +36,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.DefaultChannelPromise;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -43,8 +45,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -414,7 +418,8 @@ public class DagWatchSessionTest {
         assertEquals(sentEpochs(), List.of(6L));
         // It can't be told which one is newer, and there may be no other notification: another read decides.
         heldBack.complete(Optional.empty());
-        assertEquals(sentEpochs(), List.of(6L, 7L));
+        // The thread of the timeout may still be adding what follows the lookup.
+        Awaitility.await().untilAsserted(() -> assertEquals(sentEpochs(), List.of(6L, 7L)));
     }
 
     /** Each read gets the whole timeout, and unanswered ones don't keep the client from the later layouts. */
@@ -454,11 +459,77 @@ public class DagWatchSessionTest {
         Awaitility.await().untilAsserted(() -> assertEquals(sentEpochs(), List.of(2L)));
     }
 
+    /** Reads for other notifications fail meanwhile: there is still one retry, and none after an answered read. */
+    @Test
+    public void testThereIsOneRetryAtATime() {
+        var reads = new AtomicInteger();
+        var failing = new AtomicBoolean(true);
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenAnswer(__ -> {
+            reads.incrementAndGet();
+            return failing.get() ? CompletableFuture.failedFuture(new IllegalStateException("Read failed"))
+                    : CompletableFuture.completedFuture(Optional.of(metadata(2)));
+        });
+        layoutsAreBuiltAtOnce();
+        for (int i = 0; i < 5; i++) {
+            notifyChange(session, TOPIC_PATH);
+        }
+        assertEquals(reads.get(), 5);
+        // After 1 s, and then not before 2 s more
+        Awaitility.await().during(1500, TimeUnit.MILLISECONDS).atMost(5, TimeUnit.SECONDS)
+                .until(() -> reads.get() == 6);
+        failing.set(false);
+        notifyChange(session, TOPIC_PATH);
+        assertEquals(reads.get(), 7);
+        verify(resources, after(3000).times(7)).getScalableTopicMetadataAsync(TOPIC, true);
+        assertEquals(sentEpochs(), List.of(2L));
+    }
+
+    @Test
+    public void testThereIsNoRetryAfterTheClose() {
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("Read failed")));
+        notifyChange(session, TOPIC_PATH);
+        session.close();
+        verify(resources, after(2000)).getScalableTopicMetadataAsync(TOPIC, true);
+    }
+
+    /** The late answer of an earlier read can lack the change that the failed read was for. */
+    @Test
+    public void testALateAnswerOfAnEarlierReadDoesNotReplaceTheRetry() {
+        when(resources.getOperationTimeoutSec()).thenReturn(1);
+        var hanging = new CompletableFuture<Optional<ScalableTopicMetadata>>();
+        var second = new CompletableFuture<Optional<ScalableTopicMetadata>>();
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(hanging, second,
+                CompletableFuture.completedFuture(Optional.of(metadata(2))));
+        layoutsAreBuiltAtOnce();
+        notifyChange(session, TOPIC_PATH);
+        notifyChange(session, TOPIC_PATH);
+        verify(resources, timeout(10_000).times(2)).getScalableTopicMetadataAsync(TOPIC, true);
+        second.completeExceptionally(new IllegalStateException("Read failed"));
+        hanging.complete(Optional.of(metadata(1)));
+        Awaitility.await().untilAsserted(() -> assertEquals(sentEpochs(), List.of(1L, 2L)));
+    }
+
+    /** The metadata store doesn't answer the read for the last change of the topic. */
+    @Test
+    public void testAReadThatIsNotAnsweredIsRepeatedWithoutAnotherNotification() {
+        when(resources.getOperationTimeoutSec()).thenReturn(1);
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true)).thenReturn(new CompletableFuture<>(),
+                CompletableFuture.completedFuture(Optional.of(metadata(2))));
+        layoutsAreBuiltAtOnce();
+        notifyChange(session, TOPIC_PATH);
+        Awaitility.await().untilAsserted(() -> assertEquals(sentEpochs(), List.of(2L)));
+        verify(resources, times(2)).getScalableTopicMetadataAsync(TOPIC, true);
+    }
+
     /** The client doesn't have the layout, and wouldn't get it again on this connection. */
     @Test
     public void testAFailedWriteClosesTheConnection() {
-        when(ctx.writeAndFlush(any())).thenReturn(new DefaultChannelPromise(mock(Channel.class),
-                ImmediateEventExecutor.INSTANCE).setFailure(new IllegalStateException("Write failed")));
+        when(ctx.writeAndFlush(any())).thenAnswer(invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            return new DefaultChannelPromise(mock(Channel.class), ImmediateEventExecutor.INSTANCE)
+                    .setFailure(new IllegalStateException("Write failed"));
+        });
         layoutsAreBuiltAtOnce();
         session.onMetadataChanged(metadata(1));
         verify(ctx).close();
