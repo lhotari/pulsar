@@ -1155,7 +1155,13 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 : CompletableFuture.completedFuture(null);
 
         return persistAborted
-                .thenCompose(__ -> persistWatermarkIfAdvanced())
+                .thenCompose(__ -> persistWatermarkIfAdvanced().exceptionally(err -> {
+                    // The outcome doesn't depend on it, and the next update stores it. If the op records stayed,
+                    // nothing would delete them before the next load.
+                    log.warn().attr("segment", segmentName).attr("txnId", txnIdKey).exception(err)
+                            .log("Storing the watermark failed; the next update repeats it");
+                    return null;
+                }))
                 .thenCompose(__ -> txnStore.deleteWriteOpsForSegmentAndTxn(segmentName, txnIdKey));
     }
 
@@ -1182,7 +1188,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             maxLedger = lac == null ? 0L : lac.getLedgerId();
             maxEntry = lac == null ? 0L : lac.getEntryId();
         }
-        return txnStore.putAbortedTxn(segmentName, txnIdKey, maxLedger, maxEntry).thenApply(s -> null);
+        return txnStore.putAbortedTxn(segmentName, txnIdKey, maxLedger, maxEntry);
     }
 
     /**
@@ -1420,11 +1426,17 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     public void onCompleted() {
                     }
                 }).thenCompose(__ -> {
+                    synchronized (lock) {
+                        // A previous owner stored it, without the entries of this one. It tells this buffer about the
+                        // abort if the header is gone (see readStateOfOpenTxn).
+                        toPrune.removeIf(txnIdKey -> {
+                            TxnEntry entry = txns.get(txnIdKey);
+                            return entry != null && entry.state == TxnState.OPEN;
+                        });
+                        toPrune.forEach(abortedTxns::remove);
+                    }
                     if (toPrune.isEmpty()) {
                         return CompletableFuture.completedFuture(null);
-                    }
-                    synchronized (lock) {
-                        toPrune.forEach(abortedTxns::remove);
                     }
                     List<CompletableFuture<Void>> deletes = new ArrayList<>(toPrune.size());
                     for (String txnIdKey : toPrune) {

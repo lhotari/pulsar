@@ -87,6 +87,23 @@ public class TxnMetadataStoreShardedOxiaTest {
     }
 
     @Test
+    public void abortedTxnIsReadBackAndKeepsTheHigherPosition() throws Exception {
+        String segment = "segment://public/default/position/0000-ffff-0";
+        for (String txnId : TXN_IDS) {
+            assertThat(txn.getAbortedTxn(segment, txnId).get()).isEmpty();
+            txn.putAbortedTxn(segment, txnId, 5L, 1L).get();
+            txn.putAbortedTxn(segment, txnId, 4L, 9L).get();
+            assertThat(txn.getAbortedTxn(segment, txnId).get().orElseThrow().value())
+                    .isEqualTo(new AbortedTxnRecord(5L, 1L));
+            txn.putAbortedTxn(segment, txnId, 6L, 0L).get();
+            assertThat(txn.getAbortedTxn(segment, txnId).get().orElseThrow().value())
+                    .isEqualTo(new AbortedTxnRecord(6L, 0L));
+            txn.deleteAbortedTxn(segment, txnId).get();
+            assertThat(txn.getAbortedTxn(segment, txnId).get()).isEmpty();
+        }
+    }
+
+    @Test
     public void listWritesBySegmentFindsTheWritesOfEveryTxn() throws Exception {
         assertThat(txnIds(scan(c -> txn.listWritesBySegment(SEGMENT, c)), TxnPaths::txnIdFromOpPath))
                 .containsExactlyInAnyOrderElementsOf(TXN_IDS);
