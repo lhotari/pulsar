@@ -2199,14 +2199,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 // finding the failed one cached. The eviction in getOrCreateSegmentProducerAsync
                 // may still be pending, since dependents of a future run most recent first.
                 segmentProducers.remove(segmentId, creation);
-                // Let the next send start a new chain instead of keeping this chain failed.
-                // The failed head stays tracked until it completes, as for a dropped chain.
-                synchronized (dispatchLock) {
-                    if (removeChain(segmentId, pending)) {
-                        droppedChainTails.add(pending.head);
-                        pending.head.whenComplete((__, ___) -> droppedChainTails.remove(pending.head));
-                    }
-                }
+                dropChain(segmentId, pending);
             }
             pending.head.completeExceptionally(failure);
             return null;
@@ -2226,6 +2219,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             DispatchWaiter<T> waiter = null;
             DispatchWaiter<T> unregistered = null;
             boolean dropped = false;
+            boolean replaced = false;
             boolean closing;
             synchronized (dispatchLock) {
                 if (pending.stopped) {
@@ -2240,6 +2234,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                         if (waiter.queued().target.dropped) {
                             // The segment doesn't have this message or those behind it: they skip it.
                             dropped = true;
+                        } else if (!isProducerOf(segmentId, producer)) {
+                            // The segment was dropped and is back: this producer is closed or will be.
+                            replaced = true;
+                            pending.running = false;
                         } else if (waiter.txn() != null
                                 && waiter.txn().doneRegistration(producer.getTopic()) == null) {
                             unregistered = waiter;
@@ -2266,9 +2264,21 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 failDroppedDispatch(segmentId, pending);
                 return;
             }
+            if (replaced) {
+                startPendingDispatch(segmentId, pending, true);
+                return;
+            }
             if (unregistered != null) {
-                if (pauseForRegistration(segmentId, pending, unregistered, producer)) {
-                    return;
+                try {
+                    if (pauseForRegistration(segmentId, pending, unregistered, producer)) {
+                        return;
+                    }
+                } catch (Throwable failure) {
+                    // The registration couldn't be started. Only this message fails, the queue goes on.
+                    synchronized (dispatchLock) {
+                        pending.waiters.remove(unregistered);
+                    }
+                    unregistered.failure().accept(failure);
                 }
                 continue;
             }
@@ -2283,6 +2293,11 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 return;
             }
         }
+    }
+
+    private boolean isProducerOf(long segmentId, org.apache.pulsar.client.api.Producer<T> producer) {
+        var current = segmentProducers.get(segmentId);
+        return current != null && !current.isCompletedExceptionally() && current.getNow(null) == producer;
     }
 
     /**
@@ -2330,6 +2345,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     }
 
     private void failDroppedDispatch(long segmentId, PendingDispatch<T> pending) {
+        // The layout can have dropped the segment's chain before this queue started a new one.
+        dropChain(segmentId, pending);
         pending.head.completeExceptionally(new SegmentNotActiveException(segmentId));
     }
 
@@ -2368,6 +2385,19 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             dispatch.pending = null;
             if (dispatch.isUnused()) {
                 segmentDispatches.remove(segmentId);
+            }
+        }
+    }
+
+    /**
+     * Let the next send start a new chain instead of inheriting the failure of this one. The failed head stays
+     * tracked until it completes, as for a dropped chain.
+     */
+    private void dropChain(long segmentId, PendingDispatch<T> pending) {
+        synchronized (dispatchLock) {
+            if (removeChain(segmentId, pending)) {
+                droppedChainTails.add(pending.head);
+                pending.head.whenComplete((__, ___) -> droppedChainTails.remove(pending.head));
             }
         }
     }
