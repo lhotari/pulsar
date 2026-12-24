@@ -62,6 +62,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
 import org.apache.pulsar.broker.transaction.metadata.TxnPaths;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
+import org.apache.pulsar.broker.transaction.metadata.Versioned;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
 import org.apache.pulsar.common.policies.data.TransactionInBufferStats;
@@ -145,6 +146,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     /** Aborted-txn set hydrated from durable state at recovery, updated on abort-apply. */
     private final Set<String> abortedTxns = new HashSet<>();
+
+    /**
+     * Txns that this buffer has aborted, until their aborted record is stored. The record of a previous owner, with a
+     * lower position, must not be pruned meanwhile.
+     */
+    private final Set<String> abortsToStore = new HashSet<>();
 
     /** Count of OPEN txns we discovered at recovery whose first position we don't know. */
     private int recoveryDiscoveredOpen;
@@ -1101,6 +1108,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 } else if (newState == TxnState.ABORTED) {
                     abortedCount.increment();
                     abortedTxns.add(txnIdKey);
+                    abortsToStore.add(txnIdKey);
                 }
                 advancedTo = recomputeMaxReadPositionLocked();
             } else if (newState == TxnState.ABORTED) {
@@ -1151,7 +1159,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
         // Persist aborted record if this is an abort.
         CompletableFuture<Void> persistAborted = (newState == TxnState.ABORTED)
-                ? persistAbortedRecord(txnIdKey, lastPos)
+                ? persistAbortedRecord(txnIdKey, lastPos).thenRun(() -> {
+                    synchronized (lock) {
+                        abortsToStore.remove(txnIdKey);
+                    }
+                })
                 : CompletableFuture.completedFuture(null);
 
         return persistAborted
@@ -1403,7 +1415,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         if (firstValid == null) {
             return CompletableFuture.completedFuture(null);
         }
-        List<String> toPrune = Collections.synchronizedList(new ArrayList<>());
+        List<Versioned<String>> toPrune = Collections.synchronizedList(new ArrayList<>());
         return txnStore.scanAbortedTxns(segmentName,
                 TxnPaths.abortedByPositionSegmentLowerBound(segmentName),
                 TxnPaths.abortedByPositionSegmentUpperBound(segmentName),
@@ -1418,7 +1430,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                         Position maxPos = PositionFactory.create(rec.maxLedgerId(), rec.maxEntryId());
                         // Strictly below the first valid position → fully trimmed (conservative).
                         if (maxPos.compareTo(firstValid) < 0) {
-                            toPrune.add(txnIdKey);
+                            toPrune.add(new Versioned<>(txnIdKey, r.getStat().getVersion()));
                         }
                     }
 
@@ -1435,21 +1447,33 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     synchronized (lock) {
                         // A previous owner stored it, without the entries of this one. It tells this buffer about the
                         // abort if the header is gone (see readStateOfOpenTxn).
-                        toPrune.removeIf(txnIdKey -> {
-                            TxnEntry entry = txns.get(txnIdKey);
-                            return entry != null && entry.state == TxnState.OPEN;
+                        toPrune.removeIf(txn -> {
+                            TxnEntry entry = txns.get(txn.value());
+                            return entry != null && entry.state == TxnState.OPEN
+                                    || abortsToStore.contains(txn.value());
                         });
-                        toPrune.forEach(abortedTxns::remove);
                     }
                     if (toPrune.isEmpty()) {
                         return CompletableFuture.completedFuture(null);
                     }
                     List<CompletableFuture<Void>> deletes = new ArrayList<>(toPrune.size());
-                    for (String txnIdKey : toPrune) {
-                        deletes.add(txnStore.deleteAbortedTxn(segmentName, txnIdKey));
+                    for (Versioned<String> txn : toPrune) {
+                        deletes.add(pruneAbortedTxn(txn.value(), txn.version()));
                     }
                     return FutureUtil.waitForAll(deletes);
                 });
+    }
+
+    private CompletableFuture<Void> pruneAbortedTxn(String txnIdKey, long version) {
+        return txnStore.deleteAbortedTxn(segmentName, txnIdKey, Optional.of(version)).thenRun(() -> {
+            synchronized (lock) {
+                abortedTxns.remove(txnIdKey);
+            }
+        }).exceptionallyCompose(ex -> {
+            // The position was raised since the scan: a later sweep checks the record again.
+            return FutureUtil.unwrapCompletionException(ex) instanceof MetadataStoreException.BadVersionException
+                    ? CompletableFuture.completedFuture(null) : FutureUtil.failedFuture(ex);
+        });
     }
 
     private void closeSubscriptionQuietly() {

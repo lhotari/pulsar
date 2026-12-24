@@ -538,9 +538,16 @@ public class TxnMetadataStore {
      * Delete a single aborted-txn record (and its index entry).
      */
     public CompletableFuture<Void> deleteAbortedTxn(String segment, String txnId) {
+        return deleteAbortedTxn(segment, txnId, Optional.empty());
+    }
+
+    /**
+     * Delete a single aborted-txn record (and its index entry). With an expected version, a record that was changed
+     * since fails the delete with {@link MetadataStoreException.BadVersionException}.
+     */
+    public CompletableFuture<Void> deleteAbortedTxn(String segment, String txnId, Optional<Long> expectedVersion) {
         Set<Option> opts = Set.of(new Option.PartitionKey(TxnPaths.segmentKey(segment)));
-        return store.deleteIfExists(TxnPaths.segmentAbortedTxnPath(segment, txnId),
-                Optional.empty(), opts);
+        return store.deleteIfExists(TxnPaths.segmentAbortedTxnPath(segment, txnId), expectedVersion, opts);
     }
 
     /**
