@@ -72,6 +72,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.transaction.common.exception.TransactionConflictException;
+import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -91,6 +92,7 @@ import org.testng.annotations.Test;
 public class PendingAckHandleImplCumulativeAckConflictTest {
 
     private static final String SEGMENT = "segment://public/default/topic/0000-ffff-0";
+    private static final String REGULAR_TOPIC = "persistent://public/default/topic";
     private static final String SUB = "my-sub";
 
     private MetadataStore store;
@@ -274,6 +276,124 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
     @DataProvider
     public Object[][] ackTypes() {
         return new Object[][] {{AckType.Individual}, {AckType.Cumulative}};
+    }
+
+    @DataProvider
+    public Object[][] lateAcks() {
+        return new Object[][] {
+                {AckType.Individual, true, false}, {AckType.Individual, false, false}, {AckType.Individual, true, true},
+                {AckType.Cumulative, true, false}, {AckType.Cumulative, false, false},
+                {AckType.Cumulative, true, true}};
+    }
+
+    /** The ack arrives after its transaction was aborted. A later end of any transaction on the subscription helps. */
+    @Test(dataProvider = "lateAcks")
+    public void testLowWaterMarkReleasesLateAck(AckType ackType, boolean commit, boolean reload) throws Exception {
+        when(subscription.getTopicName()).thenReturn(REGULAR_TOPIC);
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog();
+        replaceHandle(log);
+        TxnID ended = new TxnID(1, 5);
+        handle.abortTxn(ended, null, 4).get(10, TimeUnit.SECONDS);
+        acknowledge(ackType, ended).get(10, TimeUnit.SECONDS);
+        if (reload) {
+            replaceHandle(log);
+        }
+
+        // Too low, and another coordinator
+        handle.abortTxn(new TxnID(1, 6), null, 4).get(10, TimeUnit.SECONDS);
+        handle.abortTxn(new TxnID(2, 8), null, 7).get(10, TimeUnit.SECONDS);
+        // A wrong release would be done after two more tasks
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        TxnID next = new TxnID(1, 9);
+        assertConflict(acknowledge(ackType, next));
+
+        TxnID other = new TxnID(1, 8);
+        if (commit) {
+            handle.commitTxn(other, Map.of(), 7).get(10, TimeUnit.SECONDS);
+        } else {
+            handle.abortTxn(other, null, 7).get(10, TimeUnit.SECONDS);
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(holdsAck(ended)).isFalse());
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+
+        // The low water mark has written the abort, so a reload doesn't restore the ack
+        replaceHandle(log);
+        acknowledge(ackType, next).get(10, TimeUnit.SECONDS);
+    }
+
+    @DataProvider
+    public Object[][] endOfTransaction() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /**
+     * An older version rejected the cumulative ack of a transaction, because another one had one, but wrote its record.
+     * It wrote no mark when the transaction ended. The replay restores the ack, since the mark-delete position has
+     * passed the one of the other transaction. All later cumulative acks conflict with it, so only the end of a
+     * transaction that has no ack can release it.
+     */
+    @Test(dataProvider = "endOfTransaction")
+    public void testLowWaterMarkReleasesRejectedCumulativeAckOfOldLog(boolean commit) throws Exception {
+        Position passed = PositionFactory.create(3, 0);
+        Position last = PositionFactory.create(3, 2);
+        TxnID rejected = new TxnID(1, 5);
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog();
+        log.appendCumulativeAck(new TxnID(1, 4), passed);
+        log.appendCumulativeAck(rejected, PositionFactory.create(3, 1));
+        log.appendAbortMark(new TxnID(1, 4), AckType.Cumulative);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(passed);
+        when(subscription.getTopicName()).thenReturn(REGULAR_TOPIC);
+        replaceHandle(log);
+        TxnID next = new TxnID(1, 9);
+        assertConflict(handle.cumulativeAcknowledgeMessage(next, List.of(last)));
+
+        // The low water mark is too low while an older transaction is open, or is the one of another coordinator
+        endTransaction(new TxnID(1, 7), commit, 4);
+        endTransaction(new TxnID(2, 9), commit, 8);
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        assertConflict(handle.cumulativeAcknowledgeMessage(next, List.of(last)));
+
+        endTransaction(next, commit, 5);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isNull());
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+
+        // The next ack is accepted without a reload, and is the one that a reload restores
+        TxnID accepted = new TxnID(1, 10);
+        handle.cumulativeAcknowledgeMessage(accepted, List.of(last)).get(10, TimeUnit.SECONDS);
+        replaceHandle(log);
+        endTransaction(accepted, true, 9);
+        verify(subscription).acknowledgeMessageAsync(eq(List.of(last)), eq(AckType.Cumulative), any());
+    }
+
+    private void endTransaction(TxnID txnID, boolean commit, long lowWaterMark) throws Exception {
+        (commit ? handle.commitTxn(txnID, Map.of(), lowWaterMark) : handle.abortTxn(txnID, null, lowWaterMark))
+                .get(10, TimeUnit.SECONDS);
+    }
+
+    /** Segments pass 0 as the low water mark, and the IDs of their transactions start with 0. */
+    @Test(dataProvider = "ackTypes")
+    public void testFirstTransactionIsNotReleasedWithoutLowWaterMark(AckType ackType) throws Exception {
+        replaceHandle(new InMemoryPendingAckLog());
+        TxnID first = new TxnID(1, 0);
+        acknowledge(ackType, first).get(10, TimeUnit.SECONDS);
+        TxnID other = new TxnID(1, 1);
+        handle.individualAcknowledgeMessage(other, List.of(MutablePair.of(PositionFactory.create(3, 7), 1)))
+                .get(10, TimeUnit.SECONDS);
+
+        handle.abortTxn(other, null, 0).get(10, TimeUnit.SECONDS);
+
+        // Both tasks of a release would have run before this one
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        assertThat(holdsAck(first)).isTrue();
+    }
+
+    private boolean holdsAck(TxnID txnID) {
+        return handle.getTransactionInPendingAckStats(txnID).cumulativeAckPosition != null
+                || handle.getPositionInPendingAck(PositionFactory.create(3, 0)) != null;
     }
 
     private CompletableFuture<Void> acknowledge(AckType ackType, TxnID txnID) {
