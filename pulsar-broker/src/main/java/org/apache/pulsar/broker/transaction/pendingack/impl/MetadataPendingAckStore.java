@@ -111,6 +111,8 @@ public class MetadataPendingAckStore implements PendingAckStore {
      * {@link #closed} check of an append. The value is the txnIdKey.
      */
     private final Map<CompletableFuture<Void>, String> appendsInProgress = new HashMap<>();
+    /** The outcomes that wait for the last append in progress of their txn. Guarded by {@link #lock}. */
+    private final Map<String, TxnState> postponedOutcomes = new HashMap<>();
     /** The txns with an ack that was confirmed to the client, or found by the recovery. Guarded by {@link #lock}. */
     private final Set<String> txnsWithConfirmedAcks = new HashSet<>();
 
@@ -264,19 +266,24 @@ public class MetadataPendingAckStore implements PendingAckStore {
             appends[i] = txnStore.appendOp(txnIdKey, op);
         }
         CompletableFuture.allOf(appends).whenComplete((__, err) -> {
+            TxnState postponedOutcome;
             synchronized (lock) {
                 appendsInProgress.remove(appended);
                 if (err == null) {
                     txnsWithConfirmedAcks.add(txnIdKey);
                 }
-                // The txn may have ended meanwhile, and its records were deleted before this one was written. Track it
-                // again, so that this one is deleted too.
-                trackOpenTxn(txnIdKey);
+                // Checked in this order, so that the appends are searched only for the few txns that have ended
+                postponedOutcome = postponedOutcomes.containsKey(txnIdKey)
+                        && !appendsInProgress.containsValue(txnIdKey) ? postponedOutcomes.remove(txnIdKey) : null;
             }
             if (err != null) {
                 appended.completeExceptionally(err);
             } else {
                 appended.complete(null);
+            }
+            // After the ack, whose completion is queued on the handle's executor before the outcome is applied there
+            if (postponedOutcome != null) {
+                applyTerminal(txnIdKey, postponedOutcome);
             }
         });
         return appended;
@@ -395,8 +402,13 @@ public class MetadataPendingAckStore implements PendingAckStore {
      * delete the matching op records, drop from {@link #openTxns}. Idempotent: if the handle
      * doesn't know the txn (already applied / was never on this sub), the calls are inexpensive.
      *
+     * <p>While an ack of the txn is being appended, the state is postponed until the append is done, which the
+     * metadata store limits by its timeouts. The consumer changes its own pending acks when an ack completes, and an
+     * abort that has already released the message would make it remove the entry of the redelivered message. For a
+     * commit, it isn't known before whether an ack gets confirmed.
+     *
      * @return a future that completes once the handle has applied the state, the one of the apply in progress if
-     *         another caller is already applying it
+     *         another caller is already applying it, or a completed one if the state is postponed
      */
     private CompletableFuture<Void> applyTerminal(String txnIdKey, TxnState state) {
         CompletableFuture<Void> applied = new CompletableFuture<>();
@@ -411,14 +423,14 @@ public class MetadataPendingAckStore implements PendingAckStore {
                 // If the txn is tracked again meanwhile, it stays tracked for the next check
                 return applying;
             }
-            unconfirmed = state == TxnState.COMMITTED && !txnsWithConfirmedAcks.contains(txnIdKey);
-            if (unconfirmed && appendsInProgress.containsValue(txnIdKey)) {
-                // It isn't known yet whether an ack gets confirmed: the txn stays tracked for the next check
+            if (appendsInProgress.containsValue(txnIdKey)) {
+                postponedOutcomes.put(txnIdKey, state);
                 return CompletableFuture.completedFuture(null);
             }
             if (!openTxns.remove(txnIdKey)) {
                 return CompletableFuture.completedFuture(null);
             }
+            unconfirmed = state == TxnState.COMMITTED && !txnsWithConfirmedAcks.contains(txnIdKey);
             applyingTxns.put(txnIdKey, applied);
         }
         TxnID txnID = TxnIds.fromKey(txnIdKey);

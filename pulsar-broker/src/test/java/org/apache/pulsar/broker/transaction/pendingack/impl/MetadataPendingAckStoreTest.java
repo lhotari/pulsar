@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -33,6 +34,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.util.Timer;
+import io.netty.util.TimerTask;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -46,6 +48,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.tuple.MutablePair;
@@ -64,8 +68,10 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -413,45 +419,52 @@ public class MetadataPendingAckStoreTest {
         abortHeader(txnId);
 
         // Only the headers of the txns that were open at the check before are read.
-        ackStore.checkOpenTxns();
+        runScheduledCheck();
         verify(failingStore, never()).getHeader(any());
-        ackStore.checkOpenTxns();
+        runScheduledCheck();
 
         Awaitility.await().untilAsserted(() -> verify(handle).abortTxn(eq(txnId), any(), eq(0L)));
     }
 
+    /** The consumer must have handled the end of the ack before the abort releases the message. */
     @Test
-    public void checkOpenTxns_deletesTheRecordWrittenAfterTheOutcomeWasApplied() throws Exception {
+    public void abortOfATxnWhoseAppendsAreInProgress_isAppliedAfterTheLastOne() throws Exception {
         TxnMetadataStore slowStore = spy(txnStore);
-        CompletableFuture<Void> releaseAppend = new CompletableFuture<>();
+        List<CompletableFuture<Void>> releaseAppends = List.of(new CompletableFuture<>(), new CompletableFuture<>());
+        AtomicInteger appends = new AtomicInteger();
         doAnswer(invocation -> {
             String txnIdKey = invocation.getArgument(0);
             TxnOp op = invocation.getArgument(1);
-            return releaseAppend.thenCompose(__ -> txnStore.appendOp(txnIdKey, op));
+            return releaseAppends.get(appends.getAndIncrement()).thenCompose(__ -> txnStore.appendOp(txnIdKey, op));
         }).when(slowStore).appendOp(any(), any());
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, slowStore, timer);
         ackStore.replayAsync(handle, null);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
-        CompletableFuture<Void> ack = ackStore.appendCumulativeAck(txnId, PositionFactory.create(3, 5));
+        CompletableFuture<Void> ack1 = ackStore.appendCumulativeAck(txnId, PositionFactory.create(3, 5));
+        CompletableFuture<Void> ack2 = ackStore.appendCumulativeAck(txnId, PositionFactory.create(3, 6));
         abortHeader(txnId);
+        AtomicBoolean ackDoneAtAbort = new AtomicBoolean();
+        doAnswer(invocation -> {
+            ackDoneAtAbort.set(ack1.isDone() && ack2.isDone());
+            return CompletableFuture.completedFuture(null);
+        }).when(handle).abortTxn(any(), any(), anyLong());
 
-        // The ack is already in the handle, so the outcome is applied although the record isn't written yet.
         ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
-        verify(handle, times(1)).abortTxn(eq(txnId), any(), eq(0L));
-        releaseAppend.complete(null);
-        ack.get(5, TimeUnit.SECONDS);
-
-        ackStore.checkOpenTxns();
-        ackStore.checkOpenTxns();
+        releaseAppends.get(0).complete(null);
+        ack1.get(5, TimeUnit.SECONDS);
+        verify(handle, never()).abortTxn(any(), any(), anyLong());
+        releaseAppends.get(1).complete(null);
+        ack2.get(5, TimeUnit.SECONDS);
 
         Awaitility.await().untilAsserted(() -> {
-            verify(handle, times(2)).abortTxn(eq(txnId), any(), eq(0L));
+            verify(handle).abortTxn(eq(txnId), any(), eq(0L));
             List<TxnOp> remaining = new ArrayList<>();
             txnStore.listAcksBySegmentSubscription(SEGMENT, SUB, collectOps(remaining)).get();
             assertThat(remaining).isEmpty();
         });
+        assertThat(ackDoneAtAbort).isTrue();
     }
 
     @Test
@@ -583,8 +596,14 @@ public class MetadataPendingAckStoreTest {
         verify(handle, never()).abortTxn(any(), any(), anyLong());
     }
 
-    @Test
-    public void commitOfATxnWhoseAppendIsInProgress_isAppliedLater() throws Exception {
+    @DataProvider
+    public static Object[][] appendSucceeds() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /** Whether the commit applies the ack or releases it depends on the append. */
+    @Test(dataProvider = "appendSucceeds")
+    public void commitOfATxnWhoseAppendIsInProgress_isAppliedAfterIt(boolean appendSucceeds) throws Exception {
         TxnMetadataStore slowStore = spy(txnStore);
         CompletableFuture<Stat> appending = new CompletableFuture<>();
         doReturn(appending).when(slowStore).appendOp(any(), any());
@@ -600,15 +619,27 @@ public class MetadataPendingAckStoreTest {
         verify(handle, never()).commitTxn(any(), any(), anyLong());
         verify(handle, never()).abortTxn(any(), any(), anyLong());
 
-        appending.complete(null);
-        ack.get(5, TimeUnit.SECONDS);
-        ackStore.checkOpenTxns();
-        ackStore.checkOpenTxns();
-        Awaitility.await().untilAsserted(() -> verify(handle).commitTxn(eq(txnId), any(), eq(0L)));
-        verify(handle, never()).abortTxn(any(), any(), anyLong());
+        if (appendSucceeds) {
+            appending.complete(null);
+            ack.get(5, TimeUnit.SECONDS);
+            Awaitility.await().untilAsserted(() -> verify(handle).commitTxn(eq(txnId), any(), eq(0L)));
+            verify(handle, never()).abortTxn(any(), any(), anyLong());
+        } else {
+            appending.completeExceptionally(new MetadataStoreException("append failed"));
+            Awaitility.await().untilAsserted(() -> verify(handle).abortTxn(eq(txnId), any(), eq(0L)));
+            verify(handle, never()).commitTxn(any(), any(), anyLong());
+            assertThat(ack).isCompletedExceptionally();
+        }
     }
 
     // ---- helpers ----------------------------------------------------------
+
+    /** Runs the last task that was given to the timer. */
+    private void runScheduledCheck() throws Exception {
+        ArgumentCaptor<TimerTask> task = ArgumentCaptor.forClass(TimerTask.class);
+        verify(timer, atLeastOnce()).newTimeout(task.capture(), anyLong(), any());
+        task.getValue().run(null);
+    }
 
     private void verifyScheduledChecks(int count) {
         verify(timer, times(count)).newTimeout(any(),
