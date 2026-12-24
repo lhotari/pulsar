@@ -53,7 +53,7 @@ public class MetricsStatsSamplerTest {
     public void deleteRun() throws IOException {
         broker.stop(0);
         for (String name : List.of(TopicStatsSampler.FILE_NAME, RunReport.TOPIC_STATS_SAMPLING_FILE,
-                RunReport.MESSAGES_PER_PARTITION_FILE)) {
+                RunReport.MESSAGES_PER_PARTITION_FILE, RunReport.METADATA_OPERATIONS_FILE)) {
             Files.deleteIfExists(run.resolve(name));
         }
         Files.deleteIfExists(run);
@@ -87,6 +87,21 @@ public class MetricsStatsSamplerTest {
                 .containsExactly("p0,app-0,7,100,90,1", "p1,app-0,,,,", "p0,app-0,7,100,90,1", "p1,app-0,7,100,90,1",
                         "p0,app-0,,,,", "p1,app-0,,,,");
         assertThat(run.resolve(RunReport.TOPIC_STATS_SAMPLING_FILE)).exists();
+    }
+
+    @Test
+    public void writesTheMetadataOperations() throws IOException {
+        BrokerMetrics operations = metrics(0);
+        operations.add("pulsar_metadata_store_ops_latency_ms_count{name=\"metadata-store\",type=\"put\","
+                + "status=\"success\"} 5");
+        try (MetricsStatsSampler sampler = new MetricsStatsSampler(List.of(), 5, PARTITIONS, null, List.of("app-0"),
+                run)) {
+            sampler.writeMetadataOperations(metrics(0));
+            sampler.writeMetadataOperations(operations);
+        }
+        assertThat(Files.readAllLines(run.resolve(RunReport.METADATA_OPERATIONS_FILE)).stream()
+                .map(line -> line.substring(line.indexOf(',') + 1)))
+                .containsExactly("reads,writes,failedWrites", "0,5,0");
     }
 
     @Test

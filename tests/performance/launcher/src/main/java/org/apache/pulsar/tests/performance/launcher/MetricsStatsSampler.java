@@ -44,6 +44,8 @@ import org.apache.pulsar.tests.performance.report.RunReport;
  * they're as fresh as the admin API's stats, which lack a segment's message counters. The sampler records what the
  * requests took, in {@code topic-stats-sampling.json}, for judging their cost.
  *
+ * <p>It also samples the brokers' operations on the metadata store, into {@code metadata-operations.csv}.
+ *
  * <p>What a round couldn't read stays empty in its row: a topic that no broker has loaded, or whose broker didn't
  * answer, has an unknown backlog, not an empty one. When the brokers may split and merge the segments, each round also
  * reads the layouts. A round in which a topic's layout changed since the last one, or couldn't be read, has nothing of
@@ -72,6 +74,7 @@ final class MetricsStatsSampler implements AutoCloseable {
     private final List<String> subscriptions;
     private final Path runDirectory;
     private final BufferedWriter writer;
+    private final BufferedWriter metadataWriter;
     private final ScheduledExecutorService executor;
     private int samples;
     private int failures;
@@ -95,6 +98,9 @@ final class MetricsStatsSampler implements AutoCloseable {
         writer = Files.newBufferedWriter(runDirectory.resolve(TopicStatsSampler.FILE_NAME));
         writer.write(TopicStatsSampler.HEADER);
         writer.newLine();
+        metadataWriter = Files.newBufferedWriter(runDirectory.resolve(RunReport.METADATA_OPERATIONS_FILE));
+        metadataWriter.write(RunReport.METADATA_OPERATIONS_HEADER);
+        metadataWriter.newLine();
         executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "metrics-stats-sampler");
             thread.setDaemon(true);
@@ -111,10 +117,12 @@ final class MetricsStatsSampler implements AutoCloseable {
         try {
             BrokerMetrics metrics = new BrokerMetrics();
             long started = System.nanoTime();
+            boolean everyBroker = true;
             for (String url : brokerHttpUrls) {
                 try {
                     metrics.read(http, url);
                 } catch (IOException | RuntimeException e) {
+                    everyBroker = false;
                     failed("metrics of " + url, e);
                 }
             }
@@ -128,6 +136,10 @@ final class MetricsStatsSampler implements AutoCloseable {
                 maxMillis = Math.max(maxMillis, millis);
                 totalBytes += metrics.bytes();
                 write(metrics, changed);
+                // Without a broker, the sum of the counters would fall
+                if (everyBroker) {
+                    writeMetadataOperations(metrics);
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -189,6 +201,15 @@ final class MetricsStatsSampler implements AutoCloseable {
         }
     }
 
+    void writeMetadataOperations(BrokerMetrics metrics) throws IOException {
+        String operations = metrics.metadataOperations();
+        if (operations != null) {
+            metadataWriter.write(System.currentTimeMillis() + "," + operations);
+            metadataWriter.newLine();
+            metadataWriter.flush();
+        }
+    }
+
     // Failures are worth a line each at first, and then one in sixty
     private void failed(String what, Exception failure) {
         if (!executor.isShutdown() && (++failures <= 3 || failures % 60 == 0)) {
@@ -233,6 +254,7 @@ final class MetricsStatsSampler implements AutoCloseable {
             return;
         }
         writer.close();
+        metadataWriter.close();
         new ObjectMapper().writerWithDefaultPrettyPrinter().writeValue(
                 runDirectory.resolve(RunReport.TOPIC_STATS_SAMPLING_FILE).toFile(),
                 new Sampling(intervalSeconds, samples, failures, totalMillis / Math.max(1, samples), maxMillis,

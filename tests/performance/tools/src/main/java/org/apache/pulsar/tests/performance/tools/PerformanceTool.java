@@ -86,6 +86,10 @@ public class PerformanceTool implements Callable<Integer> {
                 throw new IllegalArgumentException(
                         "Applications that join later require the same --run-id for the producer and all consumers");
             }
+            if (scenario.applications().acknowledgmentBatch() != null && (runId == null || runId.isBlank())) {
+                throw new IllegalArgumentException("applications.acknowledgmentBatch requires --run-id, which the"
+                        + " launcher answers the check of the backlog with");
+            }
             return scenario;
         }
 
