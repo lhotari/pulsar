@@ -99,7 +99,6 @@ public class MetadataPendingAckStore implements PendingAckStore {
     /** Guarded by {@link #lock}. */
     private AutoCloseable eventSubscription;
     private volatile PendingAckHandleImpl handle;
-    private volatile ExecutorService executorService;
     private volatile boolean closed;
 
     public MetadataPendingAckStore(PersistentSubscription subscription, TxnMetadataStore txnStore) {
@@ -113,25 +112,14 @@ public class MetadataPendingAckStore implements PendingAckStore {
 
     @Override
     public void replayAsync(PendingAckHandleImpl pendingAckHandle, ExecutorService executorService) {
-        boolean closedBefore;
-        synchronized (lock) {
-            this.handle = pendingAckHandle;
-            this.executorService = executorService;
-            closedBefore = closed;
-        }
-        if (closedBefore) {
-            // closeAsync() had no handle to fail
-            failHandleOfClosedStore();
-            return;
-        }
+        this.handle = pendingAckHandle;
         AutoCloseable subscribed;
         try {
             subscribed = txnStore.subscribeSubscriptionEvents(
                     segmentName, subscriptionName, path -> triggerReconcile());
         } catch (MetadataStoreException e) {
-            if (recoveryFuture.completeExceptionally(e)) {
-                pendingAckHandle.exceptionHandleFuture(e);
-            }
+            recoveryFuture.completeExceptionally(e);
+            pendingAckHandle.exceptionHandleFuture(e);
             return;
         }
         boolean closedMeanwhile;
@@ -142,9 +130,9 @@ public class MetadataPendingAckStore implements PendingAckStore {
             }
         }
         if (closedMeanwhile) {
-            // closeAsync() ended the recovery, but there was no subscription yet for it to close
+            // closeAsync() had no subscription to close yet. The recovery goes on: it is what fails the handle's
+            // future and runs the requests that the handle has queued.
             closeQuietly(subscribed);
-            return;
         }
 
         // Scan all ack op records for this (segment, sub) and seed openTxns from the headers.
@@ -179,9 +167,6 @@ public class MetadataPendingAckStore implements PendingAckStore {
         .thenCompose(__ -> {
             List<CompletableFuture<Void>> reads = new ArrayList<>(txnIdKeys.size());
             for (String txnIdKey : txnIdKeys) {
-                if (closed) {
-                    break;
-                }
                 reads.add(txnStore.getHeader(txnIdKey).thenAccept(opt -> {
                     TxnState state = opt.map(v -> v.value().getState()).orElse(TxnState.ABORTED);
                     synchronized (lock) {
@@ -198,18 +183,14 @@ public class MetadataPendingAckStore implements PendingAckStore {
         })
         .whenComplete((__, err) -> {
             if (err != null) {
+                log.error().attr("segment", segmentName).attr("sub", subscriptionName)
+                        .exception(err).log("PendingAckStore recovery failed");
                 closeSubscriptionQuietly();
-                if (recoveryFuture.completeExceptionally(err)) {
-                    log.error().attr("segment", segmentName).attr("sub", subscriptionName)
-                            .exception(err).log("PendingAckStore recovery failed");
-                    pendingAckHandle.exceptionHandleFuture(err);
-                }
+                recoveryFuture.completeExceptionally(err);
+                pendingAckHandle.exceptionHandleFuture(err);
                 return;
             }
-            if (!recoveryFuture.complete(null)) {
-                // closeAsync() ended the recovery
-                return;
-            }
+            recoveryFuture.complete(null);
             // Mirror the legacy MLPendingAckStore completion: flip the handle to Ready and
             // complete the handle future — PersistentSubscription.addConsumer blocks on that
             // future, so skipping it hangs every subscribe on a segment topic — then drain any
@@ -360,14 +341,11 @@ public class MetadataPendingAckStore implements PendingAckStore {
      * doesn't know the txn (already applied / was never on this sub), the calls are inexpensive.
      *
      * @return a future that completes once the handle has applied the state, the one of the apply in progress if
-     *         another caller is already applying it, or a failed one if the store is closed
+     *         another caller is already applying it
      */
     private CompletableFuture<Void> applyTerminal(String txnIdKey, TxnState state) {
         CompletableFuture<Void> applied = new CompletableFuture<>();
         synchronized (lock) {
-            if (closed) {
-                return FutureUtil.failedFuture(new IllegalStateException("PendingAckStore is closed"));
-            }
             if (!openTxns.remove(txnIdKey)) {
                 return applyingTxns.getOrDefault(txnIdKey, CompletableFuture.completedFuture(null));
             }
@@ -403,14 +381,13 @@ public class MetadataPendingAckStore implements PendingAckStore {
                 applied.completeExceptionally(err);
                 return;
             }
+            applied.complete(null);
             if (h != null && h.checkIfClose()) {
-                // A closed handle can report a success without having applied anything. It never opens again, so if it
-                // isn't closed here, it wasn't when it applied the txn. Otherwise the records are left for the next
-                // owner of the subscription: applying the txn again does no harm.
-                applied.completeExceptionally(closedException());
+                // A closed handle can report success without having applied anything, so leave the records to the
+                // next owner of the subscription. A handle never leaves the closed state: if it isn't closed here, it
+                // wasn't when it handled the txn.
                 return;
             }
-            applied.complete(null);
             // Successful handle call → clean up the ack op records on disk.
             txnStore.deleteAckOpsForSegmentSubscriptionAndTxn(segmentName, subscriptionName, txnIdKey)
                     .exceptionally(cleanupErr -> {
@@ -427,40 +404,17 @@ public class MetadataPendingAckStore implements PendingAckStore {
 
     /**
      * Completes once the ack appends in progress are done; no append starts after it is called. A failed append
-     * fails the ack it was for, not the close. A recovery in progress ends, and fails the handle.
+     * fails the ack it was for, not the close.
      */
     @Override
     public CompletableFuture<Void> closeAsync() {
         CompletableFuture<?>[] inProgress;
-        boolean replayStarted;
         synchronized (lock) {
             closed = true;
-            replayStarted = handle != null;
             inProgress = appendsInProgress.toArray(new CompletableFuture<?>[0]);
         }
         closeSubscriptionQuietly();
-        if (recoveryFuture.completeExceptionally(closedException()) && replayStarted) {
-            failHandleOfClosedStore();
-        }
         return CompletableFuture.allOf(inProgress).exceptionally(__ -> null);
-    }
-
-    private static Exception closedException() {
-        return new BrokerServiceException.ServiceUnitNotReadyException("PendingAckStore is closed");
-    }
-
-    /**
-     * Fails the handle's future and the requests that it queued during the recovery, so that nobody waits for them.
-     * On the executor, since the close can be called with locks held that the callbacks of these futures also take.
-     */
-    private void failHandleOfClosedStore() {
-        PendingAckHandleImpl h = handle;
-        CleanupTask task = () -> h.exceptionHandleFuture(closedException());
-        try {
-            executorService.execute(task);
-        } catch (RejectedExecutionException e) {
-            task.run();
-        }
     }
 
     private void closeSubscriptionQuietly() {

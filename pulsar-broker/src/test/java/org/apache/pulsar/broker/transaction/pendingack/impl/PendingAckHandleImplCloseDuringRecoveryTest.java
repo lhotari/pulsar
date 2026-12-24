@@ -35,16 +35,15 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.apache.bookkeeper.mledger.PositionFactory;
-import org.apache.commons.lang3.tuple.MutablePair;
-import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.metadata.TxnHeader;
@@ -69,7 +68,8 @@ import org.testng.annotations.Test;
 
 /**
  * Closes a pending ack handle and its {@link MetadataPendingAckStore} while they recover the acknowledgments of two
- * ended transactions. A closed handle applies nothing, so the ack records have to be left for the next owner.
+ * ended transactions. A closed handle can report the end of a transaction as applied without having applied anything,
+ * so the ack records have to be left for the next owner.
  */
 @Test(groups = "broker")
 public class PendingAckHandleImplCloseDuringRecoveryTest {
@@ -89,7 +89,8 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
     /** Returned for the commit marks of the store, which are otherwise complete at once. */
     private volatile CompletableFuture<Void> commitMark;
     private CountDownLatch commitMarkRequested;
-    private CountDownLatch endRequested;
+    /** The results of the commits and aborts that the store requests from the handle. */
+    private BlockingQueue<CompletableFuture<Void>> ends;
 
     @BeforeMethod
     public void setUp() throws Exception {
@@ -99,7 +100,7 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
         pinnedExecutor = Executors.newSingleThreadExecutor(new DefaultThreadFactory("pending-ack-pinned"));
         commitMark = CompletableFuture.completedFuture(null);
         commitMarkRequested = new CountDownLatch(1);
-        endRequested = new CountDownLatch(1);
+        ends = new LinkedBlockingQueue<>();
 
         subscription = mock(PersistentSubscription.class, RETURNS_DEEP_STUBS);
         when(subscription.getTopicName()).thenReturn(SEGMENT);
@@ -135,6 +136,22 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
     @Test
     public void testCloseWhileSubscribingToEvents() throws Exception {
         createEndedTransactions(TxnState.COMMITTED);
+        closeWhileSubscribing();
+
+        assertRecordsLeft();
+        assertHandleFailed();
+    }
+
+    @Test
+    public void testSubscriptionOpenedDuringTheCloseIsClosed() throws Exception {
+        AtomicInteger openSubscriptions = closeWhileSubscribing();
+
+        assertHandleFailed();
+        assertThat(openSubscriptions).as("event subscriptions left open").hasValue(0);
+    }
+
+    /** Returns the number of event subscriptions that are open. */
+    private AtomicInteger closeWhileSubscribing() throws Exception {
         CountDownLatch subscribing = new CountDownLatch(1);
         CountDownLatch resume = new CountDownLatch(1);
         AtomicInteger openSubscriptions = new AtomicInteger();
@@ -149,11 +166,7 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
         assertThat(subscribing.await(10, TimeUnit.SECONDS)).isTrue();
         handle.closeAsync().get(10, TimeUnit.SECONDS);
         resume.countDown();
-
-        assertRecoveryFailed();
-        assertRecordsLeft();
-        assertThat(openSubscriptions).as("event subscriptions left open").hasValue(0);
-        verify(gatingStore, never()).listAcksBySegmentSubscription(any(), any(), any());
+        return openSubscriptions;
     }
 
     @Test
@@ -169,12 +182,10 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
         openHandle();
         verify(gatingStore, timeout(10_000)).listAcksBySegmentSubscription(any(), any(), any());
         handle.closeAsync().get(10, TimeUnit.SECONDS);
-        // Also if the scan never ends
-        assertRecoveryFailed();
         resume.complete(null);
 
         assertRecordsLeft();
-        verify(gatingStore, never()).getHeader(anyString());
+        assertHandleFailed();
     }
 
     @Test
@@ -182,16 +193,13 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
         createEndedTransactions(TxnState.COMMITTED);
         CompletableFuture<Void> resume = holdHeaders(TXN1, TXN2);
         openHandle();
+        verify(gatingStore, timeout(10_000)).getHeader(TxnIds.toKey(TXN1));
         verify(gatingStore, timeout(10_000)).getHeader(TxnIds.toKey(TXN2));
-        CompletableFuture<Void> queuedAck = handle.individualAcknowledgeMessage(TXN1,
-                List.of(MutablePair.of(PositionFactory.create(3, 7), 0)));
         handle.closeAsync().get(10, TimeUnit.SECONDS);
-        // Also if the reads never end
-        assertRecoveryFailed();
-        assertThatThrownBy(() -> queuedAck.get(10, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
         resume.complete(null);
 
         assertRecordsLeft();
+        assertHandleFailed();
     }
 
     @DataProvider
@@ -205,13 +213,19 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
         createEndedTransactions(outcome);
         CompletableFuture<Void> resume = holdHeaders(TXN2);
         openHandle();
-        assertThat(endRequested.await(10, TimeUnit.SECONDS)).isTrue();
+        CompletableFuture<Void> queuedEnd = ends.poll(10, TimeUnit.SECONDS);
+        assertThat(queuedEnd).isNotNull();
+        ends.add(queuedEnd);
+        // The handle's task has run and left the request pending, which it does only by queueing it
         awaitExecutor();
+        assertThat(handle.getState()).isEqualTo(PendingAckHandleState.State.Initializing);
+        assertThat(queuedEnd).isNotDone();
         handle.closeAsync().get(10, TimeUnit.SECONDS);
+        assertThat(queuedEnd).isNotDone();
         resume.complete(null);
 
-        assertRecoveryFailed();
         assertRecordsLeft();
+        assertHandleFailed();
     }
 
     /** The commits were admitted before the close, and look for the positions to acknowledge after it. */
@@ -253,14 +267,14 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
             @Override
             public CompletableFuture<Void> commitTxn(TxnID txnID, Map<String, Long> properties, long lowWaterMark) {
                 CompletableFuture<Void> future = super.commitTxn(txnID, properties, lowWaterMark);
-                endRequested.countDown();
+                ends.add(future);
                 return future;
             }
 
             @Override
             public CompletableFuture<Void> abortTxn(TxnID txnId, Consumer consumer, long lowWaterMark) {
                 CompletableFuture<Void> future = super.abortTxn(txnId, consumer, lowWaterMark);
-                endRequested.countDown();
+                ends.add(future);
                 return future;
             }
         };
@@ -283,17 +297,24 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
         }
     }
 
-    private void assertRecoveryFailed() {
-        assertThatThrownBy(() -> ackStore.recoveryFuture().get(10, TimeUnit.SECONDS))
-                .hasCauseInstanceOf(ServiceUnitNotReadyException.class);
-        assertThatThrownBy(() -> handle.pendingAckHandleFuture().get(10, TimeUnit.SECONDS))
-                .isInstanceOf(ExecutionException.class);
+    /** Waits until the handle has answered the end of both transactions, then checks that nothing was deleted. */
+    private void assertRecordsLeft() throws Exception {
+        for (int i = 0; i < 2; i++) {
+            CompletableFuture<Void> end = ends.poll(10, TimeUnit.SECONDS);
+            assertThat(end).as("end of transaction requested from the handle").isNotNull();
+            // The handle may answer with a success or a failure
+            end.handle((ignored, error) -> null).get(10, TimeUnit.SECONDS);
+        }
+        ackStore.recoveryFuture().get(10, TimeUnit.SECONDS);
+        awaitExecutor();
+        assertThat(countRecords()).as("ack records left for the next owner").isEqualTo(2);
+        verify(gatingStore, never()).deleteAckOpsForSegmentSubscriptionAndTxn(anyString(), anyString(), anyString());
     }
 
-    private void assertRecordsLeft() throws Exception {
-        awaitExecutor();
-        verify(gatingStore, never()).deleteAckOpsForSegmentSubscriptionAndTxn(anyString(), anyString(), anyString());
-        assertThat(countRecords()).as("ack records left for the next owner").isEqualTo(2);
+    /** Nobody is left waiting for a handle that was closed during its recovery. */
+    private void assertHandleFailed() {
+        assertThatThrownBy(() -> handle.pendingAckHandleFuture().get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class);
     }
 
     private int countRecords() throws Exception {
