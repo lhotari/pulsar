@@ -266,6 +266,13 @@ public class MetadataPendingAckStore implements PendingAckStore {
             appends[i] = txnStore.appendOp(txnIdKey, op);
         }
         CompletableFuture.allOf(appends).whenComplete((__, err) -> {
+            // Completed while the append still counts as in progress, so that an outcome can't be applied before the
+            // completion of the ack is queued on the handle's executor.
+            if (err != null) {
+                appended.completeExceptionally(err);
+            } else {
+                appended.complete(null);
+            }
             TxnState postponedOutcome;
             synchronized (lock) {
                 appendsInProgress.remove(appended);
@@ -276,12 +283,6 @@ public class MetadataPendingAckStore implements PendingAckStore {
                 postponedOutcome = postponedOutcomes.containsKey(txnIdKey)
                         && !appendsInProgress.containsValue(txnIdKey) ? postponedOutcomes.remove(txnIdKey) : null;
             }
-            if (err != null) {
-                appended.completeExceptionally(err);
-            } else {
-                appended.complete(null);
-            }
-            // After the ack, whose completion is queued on the handle's executor before the outcome is applied there
             if (postponedOutcome != null) {
                 applyTerminal(txnIdKey, postponedOutcome);
             }

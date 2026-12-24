@@ -467,6 +467,38 @@ public class MetadataPendingAckStoreTest {
         assertThat(ackDoneAtAbort).isTrue();
     }
 
+    /** The append is done, but the thread that completes the ack is held back while the outcome arrives. */
+    @Test
+    public void abortOfATxnWhoseAckIsBeingCompleted_isAppliedAfterIt() throws Exception {
+        TxnMetadataStore slowStore = spy(txnStore);
+        CompletableFuture<Stat> append = new CompletableFuture<>();
+        doReturn(append).when(slowStore).appendOp(any(), any());
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, slowStore, timer);
+        ackStore.replayAsync(handle, null);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        CountDownLatch completing = new CountDownLatch(1);
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        ackStore.appendCumulativeAck(txnId, PositionFactory.create(3, 5)).thenRun(() -> {
+            completing.countDown();
+            resume.join();
+        });
+
+        CompletableFuture<Void> appendDone = CompletableFuture.runAsync(() -> append.complete(null));
+        try {
+            assertThat(completing.await(5, TimeUnit.SECONDS)).isTrue();
+            abortHeader(txnId);
+            ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+            verify(handle, never()).abortTxn(any(), any(), anyLong());
+        } finally {
+            resume.complete(null);
+        }
+
+        appendDone.get(5, TimeUnit.SECONDS);
+        verify(handle).abortTxn(eq(txnId), any(), eq(0L));
+    }
+
     @Test
     public void checkOpenTxns_keepsTheTxnTrackedWhileItsOutcomeIsBeingApplied() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
