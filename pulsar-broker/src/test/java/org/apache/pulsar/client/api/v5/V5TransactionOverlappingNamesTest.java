@@ -212,6 +212,47 @@ public class V5TransactionOverlappingNamesTest extends MockedPulsarServiceBaseTe
     }
 
     @DataProvider
+    public Object[][] switchedBack() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /**
+     * Switching back can cause a rejection that doesn't happen if the setting was always off: the first event of "sub"
+     * then isn't on the existing path, where it sorts after those of "sub-0" and protects the sequence of "sub".
+     */
+    @Test(dataProvider = "switchedBack")
+    public void commitFailsAfterSwitchingBack(boolean switchedBack) throws Exception {
+        try {
+            changeSetting(SETTING, switchedBack);
+            String topic = newTopic("t-" + UUID.randomUUID());
+            @Cleanup
+            Producer<String> producer = client.newProducer(Schema.string()).topic(topic).create();
+            @Cleanup
+            QueueConsumer<String> otherConsumer = subscribe(topic, "sub-0");
+            @Cleanup
+            QueueConsumer<String> consumer = subscribe(topic, "sub");
+            send(producer, null);
+            acknowledge(List.of(consumer)).commit();
+            awaitNoBacklog(topic, "sub");
+
+            changeSetting(SETTING, false);
+            acknowledge(List.of(otherConsumer)).commit();
+            awaitNoBacklog(topic, "sub-0");
+            send(producer, null);
+            Transaction last = acknowledge(List.of(consumer));
+            if (switchedBack) {
+                assertThatThrownBy(last::commit).hasStackTraceContaining("subscription-events");
+                assertThat(backlog(topic, "sub")).isEqualTo(MESSAGES);
+            } else {
+                last.commit();
+                awaitNoBacklog(topic, "sub");
+            }
+        } finally {
+            resetSetting();
+        }
+    }
+
+    @DataProvider
     public Object[][] outcomePaths() {
         return new Object[][] {{false}, {true}};
     }
