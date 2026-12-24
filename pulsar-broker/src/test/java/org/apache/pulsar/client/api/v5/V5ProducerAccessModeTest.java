@@ -24,6 +24,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.expectThrows;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
@@ -126,6 +127,23 @@ public class V5ProducerAccessModeTest extends V5ClientBaseTest {
         Producer<String> second = secondFuture.get(10, java.util.concurrent.TimeUnit.SECONDS);
         MessageId id = second.newMessage().value("after-takeover").send();
         assertNotNull(id);
+    }
+
+    @Test
+    public void testExclusiveProducerCanBeClosedInTheCallbackOfItsCreation() throws Exception {
+        String topic = newScalableTopic(2);
+        CompletableFuture<Void> closed = v5Client.newProducer(Schema.string())
+                .topic(topic)
+                .accessMode(ProducerAccessMode.EXCLUSIVE)
+                .createAsync()
+                .thenAccept(producer -> {
+                    try {
+                        producer.close();
+                    } catch (PulsarClientException e) {
+                        throw new CompletionException(e);
+                    }
+                });
+        closed.get(10, TimeUnit.SECONDS);
     }
 
     @Test

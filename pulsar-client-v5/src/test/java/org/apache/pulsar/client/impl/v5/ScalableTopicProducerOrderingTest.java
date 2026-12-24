@@ -34,6 +34,7 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -70,6 +71,7 @@ import org.apache.pulsar.client.api.PulsarClientException.IncompatibleSchemaExce
 import org.apache.pulsar.client.api.PulsarClientException.InvalidMessageException;
 import org.apache.pulsar.client.api.PulsarClientException.NotAllowedException;
 import org.apache.pulsar.client.api.PulsarClientException.NotFoundException;
+import org.apache.pulsar.client.api.PulsarClientException.ProducerBusyException;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerFencedException;
 import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
 import org.apache.pulsar.client.api.transaction.Transaction;
@@ -120,11 +122,17 @@ public class ScalableTopicProducerOrderingTest {
     private static final String KEY_B = keyIn(0x8000, 0xffff);
 
     /** A message handed to a segment producer, with the future its result is delivered on. */
-    private record Sent(long segmentId, String key, String value, CompletableFuture<MessageId> result) {
+    private record Sent(Producer<String> producer, long segmentId, String key, String value,
+                        CompletableFuture<MessageId> result) {
     }
 
     private final List<Sent> sent = Collections.synchronizedList(new ArrayList<>());
     private final Set<Long> closedSegments = ConcurrentHashMap.newKeySet();
+    /** The segment producers that have ended, as the topic is terminated or deleted: they refuse every message. */
+    private final Map<Producer<String>, Throwable> ended = new ConcurrentHashMap<>();
+    /** The segments with a producer that the broker hasn't closed yet. */
+    private final Set<Long> attached = ConcurrentHashMap.newKeySet();
+    private String producerName;
     private volatile Thread closeThread;
     /** The segments whose producer was closed, once for each call. */
     private final List<Long> closes = Collections.synchronizedList(new ArrayList<>());
@@ -158,6 +166,9 @@ public class ScalableTopicProducerOrderingTest {
         sent.clear();
         sendTimeouts.clear();
         closedSegments.clear();
+        ended.clear();
+        attached.clear();
+        producerName = null;
         closes.clear();
         whileBuilding = null;
         afterTaken = null;
@@ -195,7 +206,11 @@ public class ScalableTopicProducerOrderingTest {
         when(external.getExecutor()).thenReturn(completionExecutor);
         when(v4.createSegmentProducerAsync(any(), any())).thenAnswer(invocation -> {
             ProducerConfigurationData conf = invocation.getArgument(0);
-            return CompletableFuture.completedFuture(segmentProducer(segmentIds.get(conf.getTopicName())));
+            long segmentId = segmentIds.get(conf.getTopicName());
+            if (attached.contains(segmentId) && conf.getProducerName() != null) {
+                return CompletableFuture.failedFuture(new ProducerBusyException("The name is in use"));
+            }
+            return CompletableFuture.completedFuture(segmentProducer(segmentId));
         });
         when(v4.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
         client = new PulsarClientV5(v4, "test", null);
@@ -550,13 +565,12 @@ public class ScalableTopicProducerOrderingTest {
         var b2 = send(KEY_B, "b2");
         assertThat(values(2)).containsExactly("b1", "b2");
         var keyless = send(null, "k");
-        assertThat(sent).anyMatch(s -> s.value().equals("k"));
-        assertThat(producer.waitingSendCount()).isEqualTo(2);
+        // If it went to segment 1, that one's producer has refused it, and it waits for the layout too.
+        boolean taken = values(2).contains("k");
+        assertThat(producer.waitingSendCount()).isEqualTo(taken ? 2 : 3);
         complete(2, null);
         assertThat(b1).isCompleted();
         assertThat(b2).isCompleted();
-        // The keyless send, if it went to segment 1, waits for the layout too.
-        complete(1, new TopicTerminatedException("terminated"));
 
         // Segment 1 splits: its keys' sends go to its children, in order.
         applyLayout(L2, L1);
@@ -1987,6 +2001,102 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    /** The broker doesn't let a new producer attach under the name of one that it hasn't closed yet. */
+    @Test
+    public void aSegmentThatIsBackGetsANewProducerAfterTheOldOneIsClosed() {
+        producerName = "producer";
+        create(L0);
+        send(KEY_A, "a");
+        complete(0, null);
+        dispatchExecutor.paused = true;
+        segmentCloseResult = new CompletableFuture<>();
+        applyLayout(L1, L0);
+        applyLayout(L0, L1);
+        var b = producer.sendInternalAsync(KEY_A, "b", null, null, null, null, null, null, null);
+        assertThat(b).isNotDone();
+        dispatchExecutor.paused = false;
+        dispatchExecutor.runAll();
+        assertThat(closes).containsExactly(0L);
+        assertThat(values(0)).containsExactly("a");
+
+        segmentCloseResult.complete(null);
+        dispatchExecutor.runAll();
+        assertThat(values(0)).containsExactly("a", "b");
+        completeAll();
+        assertThat(b).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The new producer of the segment waits for the close of the old one when the whole producer closes. */
+    @Test
+    public void closeEndsTheWaitForTheOldProducerOfASegment() {
+        producerName = "producer";
+        create(L0);
+        send(KEY_A, "a");
+        complete(0, null);
+        segmentCloseResult = new CompletableFuture<>();
+        applyLayout(L1, L0);
+        dispatchExecutor.runAll();
+        applyLayout(L0, L1);
+        var b = send(KEY_A, "b");
+        var closed = producer.closeAsync();
+        assertClosedFailure(b);
+        segmentCloseResult.complete(null);
+        dispatchExecutor.runAll();
+        assertThat(closed).isCompleted();
+        assertThat(values(0)).containsExactly("a");
+        assertThat(closes).containsExactly(0L);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** A registration that never ends refers to its message, and so to the segment that was dropped. */
+    @Test
+    public void aRegistrationThatNeverEndsDoesNotKeepOtherMessages() {
+        // A timeout would refer to the message, too.
+        create(L0, 0);
+        var kept = new WeakReference<>(new String("a"));
+        send(KEY_A, kept.get());
+        var test = new TestTransaction();
+        var registration = pendingRegistration(test, 0);
+        send(KEY_A, "b", test);
+        awaitRegistrationRequest(test, 1);
+        applyLayout(L1, L0);
+        complete(0, new TopicTerminatedException("sealed"));
+        awaitValues(1, "a", "b");
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+        Awaitility.await().until(() -> {
+            System.gc();
+            return kept.get() == null;
+        });
+        registration.complete(null);
+        dispatchExecutor.runAll();
+        assertThat(values(1)).containsExactly("a", "b");
+    }
+
+    /** The last segment's producer is created on the thread of its connection. Closing would block that. */
+    @Test(dataProvider = "booleans")
+    public void anExclusiveProducerIsCreatedOnTheThreadOfTheApplication(boolean fails) throws Exception {
+        accessMode = ProducerAccessMode.Exclusive;
+        completionExecutor = Executors.newSingleThreadExecutor(task -> new Thread(task, "application"));
+        when(external.getExecutor()).thenReturn(completionExecutor);
+        var creation = new CompletableFuture<Producer<String>>();
+        createSegment0With(() -> creation);
+        create(L0);
+        var thread = producer.eagerAttachInitialAsync().handle((__, failure) -> {
+            assertThat(failure != null).isEqualTo(fails);
+            return Thread.currentThread().getName();
+        });
+        dispatchExecutor.runAll();
+        assertThat(thread).isNotDone();
+        if (fails) {
+            creation.completeExceptionally(new ProducerFencedException("fenced"));
+        } else {
+            creation.complete(segmentProducer(0));
+        }
+        assertThat(thread).succeedsWithin(10, TimeUnit.SECONDS).isEqualTo("application");
+    }
+
     /** The queue is being worked off when its segment is dropped and comes back, and waits when it's dropped again. */
     @Test
     public void aQueueOfASegmentThatIsDroppedAgainDoesNotWaitForItsRegistration() {
@@ -2214,6 +2324,9 @@ public class ScalableTopicProducerOrderingTest {
         conf.setBlockIfQueueFull(blockIfQueueFull);
         conf.setBatchingEnabled(batching);
         conf.setAccessMode(accessMode);
+        if (producerName != null) {
+            conf.setProducerName(producerName);
+        }
         dispatchExecutor.testThread = Thread.currentThread();
         producer = new ScalableTopicProducer<>(client, Schema.string(), conf, watch, initial);
     }
@@ -2237,7 +2350,6 @@ public class ScalableTopicProducerOrderingTest {
         dispatchExecutor.runAll();
     }
 
-    /** Deliver the result of the sends pending on a segment: acknowledge them, or fail them. */
     /** The warnings that the producer logs while the action runs. */
     private static List<String> warningsDuring(Runnable action) {
         String loggerName = ScalableTopicProducer.class.getName();
@@ -2265,6 +2377,7 @@ public class ScalableTopicProducerOrderingTest {
         return warnings;
     }
 
+    /** Deliver the result of the sends pending on a segment: acknowledge them, or fail them. */
     private void complete(long segmentId, Throwable failure) {
         complete(s -> s.segmentId() == segmentId, failure);
     }
@@ -2277,6 +2390,9 @@ public class ScalableTopicProducerOrderingTest {
         List<Sent> pending;
         synchronized (sent) {
             pending = sent.stream().filter(s -> !s.result().isDone() && which.test(s)).toList();
+        }
+        if (failure instanceof TopicTerminatedException || failure instanceof AlreadyClosedException) {
+            pending.forEach(s -> ended.put(s.producer(), failure));
         }
         for (Sent s : pending) {
             if (failure == null) {
@@ -2310,6 +2426,7 @@ public class ScalableTopicProducerOrderingTest {
     @SuppressWarnings("unchecked")
     private Producer<String> segmentProducer(long segmentId) {
         closedSegments.remove(segmentId);
+        attached.add(segmentId);
         Producer<String> producer = mock(Producer.class);
         when(producer.getTopic()).thenAnswer(__ -> {
             Runnable action = afterTaken;
@@ -2348,8 +2465,9 @@ public class ScalableTopicProducerOrderingTest {
             });
             Answer<CompletableFuture<MessageId>> enqueue = invocation -> {
                 CompletableFuture<MessageId> result = new CompletableFuture<>();
-                if (closedSegments.contains(segmentId)) {
-                    result.completeExceptionally(new AlreadyClosedException("closed"));
+                Throwable end = ended.get(producer);
+                if (end != null || closedSegments.contains(segmentId)) {
+                    result.completeExceptionally(end != null ? end : new AlreadyClosedException("closed"));
                     if (txn != null) {
                         refused.add(value[0]);
                         txn.registerSendOp(result);
@@ -2360,7 +2478,7 @@ public class ScalableTopicProducerOrderingTest {
                     // As the real one, so that a commit or an abort waits for the segment producer.
                     txn.registerSendOp(result);
                 }
-                sent.add(new Sent(segmentId, key[0], value[0], result));
+                sent.add(new Sent(producer, segmentId, key[0], value[0], result));
                 return result;
             };
             // A message in a transaction must not register the topic again: sendAsync() isn't stubbed for it.
@@ -2376,7 +2494,8 @@ public class ScalableTopicProducerOrderingTest {
             closedSegments.add(segmentId);
             closeThread = Thread.currentThread();
             closes.add(segmentId);
-            return segmentCloseResult;
+            // The broker releases the name before it answers.
+            return segmentCloseResult.whenComplete((___, ____) -> attached.remove(segmentId));
         });
         return producer;
     }
