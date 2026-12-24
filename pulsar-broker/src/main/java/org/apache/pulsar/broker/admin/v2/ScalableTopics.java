@@ -1128,11 +1128,11 @@ public class ScalableTopics extends AdminResource {
             @ApiResponse(responseCode = "401",
                     description = "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission on the namespace"),
-            @ApiResponse(responseCode = "404", description = "Scalable topic or subscription doesn't exist"),
+            @ApiResponse(responseCode = "404", description = "Scalable topic doesn't exist"),
             @ApiResponse(responseCode = "412", description = "Subscription has active consumers;"
-                    + " nothing has been deleted"),
+                    + " this request hasn't deleted anything"),
             @ApiResponse(responseCode = "500", description = "Internal server error; the subscription may be"
-                    + " partly deleted, repeating the request completes the delete")})
+                    + " partly deleted. Stop its consumers and repeat the request")})
     public void deleteSubscription(
             @Suspended final AsyncResponse asyncResponse,
             @Parameter(description = "Specify the tenant", required = true)
