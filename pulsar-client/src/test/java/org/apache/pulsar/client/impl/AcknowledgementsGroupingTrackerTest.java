@@ -20,6 +20,8 @@ package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
@@ -57,6 +59,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
@@ -67,6 +70,7 @@ import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.ProtocolVersion;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
+import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -101,6 +105,14 @@ public class AcknowledgementsGroupingTrackerTest {
     @DataProvider(name = "isNeedReceipt")
     public Object[][] isNeedReceipt() {
         return new Object[][] { { Boolean.TRUE }, { Boolean.FALSE } };
+    }
+
+    // The tests share the consumer and the connection
+    @AfterMethod(alwaysRun = true)
+    public void resetSharedMocks() {
+        doReturn(false).when(consumer).isAckReceiptEnabled();
+        returnCnx.set(true);
+        failAckCommandSend.set(false);
     }
 
     @AfterClass(alwaysRun = true)
@@ -153,6 +165,141 @@ public class AcknowledgementsGroupingTrackerTest {
                     .isFalse();
             assertThat(tracker.isDuplicate(batch1)).isFalse();
         }
+    }
+
+    /** A cumulative ack that the last one includes isn't sent. It gets the result of the last one. */
+    @Test(dataProvider = "isNeedReceipt")
+    public void testReceiptOfCumulativeAckBelowLastOne(boolean accepted) {
+        try (var tracker = newTrackerWithReceipts(true)) {
+            cumulativeAck(tracker, 2);
+            CompletableFuture<Void> queued = cumulativeAck(tracker, 1);
+            clearInvocations(cnx);
+            tracker.flush();
+            verify(cnx).newAckForReceiptWithFuture(any(), anyLong(), same((TimedCompletableFuture<Void>) queued));
+            CompletableFuture<Void> inFlight = cumulativeAck(tracker, 1);
+            assertThat(queued).isNotDone();
+            assertThat(inFlight).isNotDone();
+
+            // The response of the broker to the last ack
+            if (accepted) {
+                queued.complete(null);
+            } else {
+                queued.completeExceptionally(new RuntimeException("ack failed"));
+            }
+            assertThat(List.of(inFlight, cumulativeAck(tracker, 1)))
+                    .allMatch(receipt -> receipt.isDone() && receipt.isCompletedExceptionally() != accepted);
+        }
+    }
+
+    /** The write of the last ack fails at once, and the application acknowledges a lower message in its callback. */
+    @Test
+    public void testCumulativeAckInCallbackOfFailedWrite() {
+        try (var tracker = newTrackerWithReceipts(true)) {
+            cumulativeAck(tracker, 3);
+            CompletableFuture<CompletableFuture<Void>> inCallback = new CompletableFuture<>();
+            cumulativeAck(tracker, 2).whenComplete((__, e) -> inCallback.complete(cumulativeAck(tracker, 1)));
+            failAckCommandSend.set(true);
+            tracker.flush();
+            assertThat(inCallback).isCompleted();
+            assertThat(inCallback.join()).isCompletedExceptionally();
+        }
+    }
+
+    /** A flush doesn't take the lock while the connection is lost, so a lower ack can come before the write. */
+    @Test
+    public void testCumulativeAckBetweenTakingAndWritingLastOne() {
+        AtomicReference<CompletableFuture<Void>> beforeWrite = new AtomicReference<>();
+        var chunks = consumer.unAckedChunkedMessageIdSequenceMap;
+        try (var tracker = newTrackerWithReceipts(true)) {
+            cumulativeAck(tracker, 2);
+            // The flush looks for chunks right after it has taken the last ack
+            consumer.unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>() {
+                @Override
+                public MessageIdImpl[] remove(Object key) {
+                    beforeWrite.compareAndSet(null, cumulativeAck(tracker, 1));
+                    return super.remove(key);
+                }
+            };
+            doReturn(false).doReturn(true).when(consumer).isAckReceiptEnabled();
+            failAckCommandSend.set(true);
+            tracker.flush();
+            assertThat(beforeWrite.get()).isCompletedExceptionally();
+        } finally {
+            consumer.unAckedChunkedMessageIdSequenceMap = chunks;
+        }
+    }
+
+    /** The connection is lost after the ack took the lock for receipts. */
+    @Test
+    public void testCumulativeAckBelowLastOneWhileConnectionIsLost() {
+        try (var tracker = newTrackerWithReceipts(true)) {
+            cumulativeAck(tracker, 2);
+            CompletableFuture<Void> last = cumulativeAck(tracker, 1);
+            tracker.flush();
+            last.complete(null);
+            doReturn(true).doReturn(false).when(consumer).isAckReceiptEnabled();
+            assertThat(cumulativeAck(tracker, 1)).isCompleted();
+        }
+    }
+
+    @Test
+    public void testReceiptOfListThatQueuesNothing() {
+        try (var tracker = newTrackerWithReceipts(false)) {
+            CompletableFuture<Void> other = individualAcks(tracker, new MessageIdImpl(5, 1, 0));
+            BitSet ackSet = BatchMessageIdImpl.newAckSet(2);
+            assertThat(individualAcks(tracker)).as("empty list").isCompleted();
+            assertThat(individualAcks(tracker, new BatchMessageIdImpl(5, 2, 0, 0, 2, ackSet))).as("part of a batch")
+                    .isCompleted();
+            assertThat(individualAcks(tracker, new BatchMessageIdImpl(5, 2, 0, 1, 2, ackSet))).as("rest of the batch")
+                    .isSameAs(other).isNotDone();
+        }
+    }
+
+    /** Another thread acknowledges the rest of a batch, which replaces the ack that the list has queued. */
+    @Test
+    public void testReceiptOfListWhileAnotherThreadCompletesBatch() {
+        try (var tracker = newTrackerWithReceipts(true)) {
+            BitSet ackSet = BatchMessageIdImpl.newAckSet(2);
+            BatchMessageIdImpl first = new BatchMessageIdImpl(5, 1, 0, 0, 2, ackSet);
+            BatchMessageIdImpl second = new BatchMessageIdImpl(5, 1, 0, 1, 2, ackSet);
+            AtomicReference<CompletableFuture<Void>> otherThread = new AtomicReference<>();
+            // The list is processed in order, so the ack of the first message is queued before this one is read
+            BatchMessageIdImpl otherBatch = new BatchMessageIdImpl(5, 2, 0, 0, 2, BatchMessageIdImpl.newAckSet(2)) {
+                @Override
+                public BitSet getAckSet() {
+                    if (otherThread.get() == null) {
+                        otherThread.set(CompletableFuture.supplyAsync(() -> individualAcks(tracker, second)).join());
+                    }
+                    return super.getAckSet();
+                }
+            };
+            CompletableFuture<Void> receipt = individualAcks(tracker, first, otherBatch);
+            assertEquals(tracker.getPendingIndividualAcksSize(), 1);
+            assertThat(receipt).isSameAs(otherThread.get()).isNotDone();
+            clearInvocations(cnx);
+            tracker.flush();
+            verify(cnx).newAckForReceiptWithFuture(any(), anyLong(), same((TimedCompletableFuture<Void>) receipt));
+        }
+    }
+
+    private PersistentAcknowledgmentsGroupingTracker newTrackerWithReceipts(boolean batchIndexAcks) {
+        ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
+        conf.setAcknowledgementsGroupTimeMicros(TimeUnit.HOURS.toMicros(1));
+        conf.setAckReceiptEnabled(true);
+        conf.setBatchIndexAckEnabled(batchIndexAcks);
+        doReturn(true).when(consumer).isAckReceiptEnabled();
+        return new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+    }
+
+    private static CompletableFuture<Void> cumulativeAck(PersistentAcknowledgmentsGroupingTracker tracker,
+                                                         long entryId) {
+        return tracker.addAcknowledgment(new MessageIdImpl(5, entryId, 0), AckType.Cumulative,
+                Collections.emptyMap());
+    }
+
+    private static CompletableFuture<Void> individualAcks(PersistentAcknowledgmentsGroupingTracker tracker,
+                                                          MessageId... ids) {
+        return tracker.addListAcknowledgment(List.of(ids), AckType.Individual, Collections.emptyMap());
     }
 
     @DataProvider
