@@ -493,25 +493,8 @@ public class MetadataTransactionBufferTest {
         }
         CompletableFuture<Void> release = new CompletableFuture<>();
         CompletableFuture<Void> reached = new CompletableFuture<>();
-        TxnMetadataStore held = spy(txnStore);
-        switch (heldRead) {
-            case OP_RECORDS -> doAnswer(inv -> {
-                reached.complete(null);
-                return release.thenCompose(__ -> txnStore.listWritesBySegment(SEGMENT, inv.getArgument(1)));
-            }).when(held).listWritesBySegment(any(), any());
-            case HEADER -> doAnswer(inv -> {
-                reached.complete(null);
-                return release.thenCompose(__ -> txnStore.getHeader(key));
-            }).when(held).getHeader(any());
-            case ABORTED_RECORDS -> doAnswer(inv -> {
-                reached.complete(null);
-                return release.thenCompose(__ -> txnStore.scanAbortedTxns(SEGMENT, inv.getArgument(1),
-                        inv.getArgument(2), inv.getArgument(3)));
-            }).when(held).scanAbortedTxns(any(), any(), any(), any());
-            default -> throw new IllegalArgumentException(heldRead.toString());
-        }
-
-        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, held);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic,
+                holdRecoveryRead(heldRead, key, reached, release));
         reached.get(10, TimeUnit.SECONDS);
         if (outcome == TxnState.ABORTED) {
             txnStore.putAbortedTxn(SEGMENT, key, 10, 0).get();
@@ -530,6 +513,77 @@ public class MetadataTransactionBufferTest {
         reloaded.checkIfTBRecoverCompletely().get();
         assertThat(reloaded.isTxnAborted(txnId, PositionFactory.create(10, 0))).as("after another load")
                 .isEqualTo(outcome == TxnState.ABORTED);
+    }
+
+    /**
+     * The previous owner looks up the header for an abort's event, and is closed before it gets the answer. It then
+     * stores the abort while the new owner recovers.
+     */
+    @Test(dataProvider = "recoveryReads")
+    public void abortStoredByClosedBufferDuringRecovery(RecoveryRead heldRead) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        TxnMetadataStore previousStore = spy(txnStore);
+        MetadataTransactionBuffer previous = new MetadataTransactionBuffer(topic, previousStore);
+        previous.checkIfTBRecoverCompletely().get();
+        ByteBuf entry = Unpooled.copiedBuffer("txn".getBytes());
+        Position position = previous.appendBufferToTxn(txnId, 0, entry).get();
+        entry.release();
+        CompletableFuture<Void> lookupReached = new CompletableFuture<>();
+        CompletableFuture<Void> lookupReleased = new CompletableFuture<>();
+        doAnswer(inv -> {
+            lookupReached.complete(null);
+            return lookupReleased.thenCompose(__ -> txnStore.getHeader(key));
+        }).when(previousStore).getHeader(key);
+        abortTxn(txnId);
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, TxnState.ABORTED)).get();
+        lookupReached.get(10, TimeUnit.SECONDS);
+        previous.closeAsync().get();
+
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<Void> reached = new CompletableFuture<>();
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic,
+                holdRecoveryRead(heldRead, key, reached, release));
+        reached.get(10, TimeUnit.SECONDS);
+        lookupReleased.complete(null);
+        Awaitility.await().untilAsserted(() -> {
+            List<GetResult> operations = new ArrayList<>();
+            txnStore.listOpsByTxn(key, ScanConsumer.collectInto(operations)).get();
+            assertThat(operations).isEmpty();
+        });
+        release.complete(null);
+        tb.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS);
+
+        assertThat(tb.isTxnAborted(txnId, position)).isTrue();
+    }
+
+    @DataProvider
+    public Object[][] recoveryReads() {
+        return new Object[][]{{RecoveryRead.OP_RECORDS}, {RecoveryRead.HEADER}, {RecoveryRead.ABORTED_RECORDS}};
+    }
+
+    /** A store in which one of the reads of a recovery waits. */
+    private TxnMetadataStore holdRecoveryRead(RecoveryRead heldRead, String key, CompletableFuture<Void> reached,
+                                              CompletableFuture<Void> release) {
+        TxnMetadataStore held = spy(txnStore);
+        switch (heldRead) {
+            case OP_RECORDS -> doAnswer(inv -> {
+                reached.complete(null);
+                return release.thenCompose(__ -> txnStore.listWritesBySegment(SEGMENT, inv.getArgument(1)));
+            }).when(held).listWritesBySegment(any(), any());
+            case HEADER -> doAnswer(inv -> {
+                reached.complete(null);
+                return release.thenCompose(__ -> txnStore.getHeader(key));
+            }).when(held).getHeader(any());
+            case ABORTED_RECORDS -> doAnswer(inv -> {
+                reached.complete(null);
+                return release.thenCompose(__ -> txnStore.scanAbortedTxns(SEGMENT, inv.getArgument(1),
+                        inv.getArgument(2), inv.getArgument(3)));
+            }).when(held).scanAbortedTxns(any(), any(), any(), any());
+            default -> throw new IllegalArgumentException(heldRead.toString());
+        }
+        return held;
     }
 
     @Test
