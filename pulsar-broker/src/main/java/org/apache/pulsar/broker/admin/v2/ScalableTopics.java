@@ -50,10 +50,12 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.admin.impl.TopicListResponseMemoryLimiter;
@@ -924,11 +926,8 @@ public class ScalableTopics extends AdminResource {
                             : checkNoConnectedClientsAsync(tn, optMd.get());
                     return precheck.thenCompose(__ -> resources().markScalableTopicDeletedAsync(tn))
                             .thenCompose(__ -> releaseController(tn))
-                            .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn, true))
-                            .thenApply(latest -> latest.filter(ScalableTopicMetadata::isDeleted)
-                                    .orElseThrow(() -> new RestException(Response.Status.NOT_FOUND,
-                                            "Scalable topic was deleted by another request: " + tn)))
-                            .thenCompose(marked -> getAuthorizationService().removePermissionsAsync(tn)
+                            .thenCompose(__ -> readMarkedScalableTopicAsync(tn, md -> true))
+                            .thenCompose(first -> getAuthorizationService().removePermissionsAsync(tn)
                                     // Skip -partition-N names: the policies service would delete the base topic's
                                     .thenCompose(__ -> tn.isPartitioned()
                                             ? CompletableFuture.<Void>completedFuture(null)
@@ -939,7 +938,11 @@ public class ScalableTopics extends AdminResource {
                                                                         + "scalable topic");
                                                         return null;
                                                     }))
-                                    .thenCompose(__ -> deleteSegmentTopics(tn, marked, force))
+                                    // Another delete can have finished meanwhile. The segments of a topic
+                                    // created since have the same names.
+                                    .thenCompose(__ -> readMarkedScalableTopicAsync(tn, md -> Objects.equals(
+                                            md.getIncarnationId(), first.getIncarnationId()))))
+                            .thenCompose(marked -> deleteSegmentTopics(tn, marked, force)
                                     .thenCompose(__ -> pulsar().getBrokerService().deleteSchema(tn)
                                             .exceptionally(ex -> {
                                                 log.warn().attr("topic", tn).exceptionMessage(ex)
@@ -970,6 +973,15 @@ public class ScalableTopics extends AdminResource {
                 });
     }
 
+    /** Read the record from the store, and fail if it is gone, no longer marked as deleted, or not expected. */
+    private CompletableFuture<ScalableTopicMetadata> readMarkedScalableTopicAsync(
+            TopicName tn, Predicate<ScalableTopicMetadata> expected) {
+        return resources().getScalableTopicMetadataAsync(tn, true).thenApply(latest -> latest
+                .filter(ScalableTopicMetadata::isDeleted).filter(expected)
+                .orElseThrow(() -> new RestException(Response.Status.NOT_FOUND,
+                        "Scalable topic was deleted by another request: " + tn)));
+    }
+
     /**
      * As the delete of a regular topic without force does, refuse a topic with connected producers or consumers.
      * Its segments would refuse their delete too, but by then the topic is marked as deleted.
@@ -982,13 +994,10 @@ public class ScalableTopics extends AdminResource {
             return CompletableFuture.failedFuture(e);
         }
         List<CompletableFuture<Boolean>> connected = metadata.getSegments().values().stream()
-                .map(seg -> (seg.isLegacy()
-                        ? admin.topics().getStatsAsync(seg.legacyTopicName()).thenApply(stats ->
-                                !stats.getPublishers().isEmpty() || stats.getSubscriptions().values().stream()
+                .map(seg -> admin.scalableTopics().getSegmentStatsAsync(tn.toString(), seg.segmentId())
+                        .thenApply(stats -> !stats.getProducers().isEmpty()
+                                || stats.getSubscriptions().values().stream()
                                         .anyMatch(sub -> !sub.getConsumers().isEmpty()))
-                        : admin.scalableTopics().getSegmentStatsAsync(tn.toString(), seg.segmentId()).thenApply(stats ->
-                                !stats.getProducers().isEmpty() || stats.getSubscriptions().values().stream()
-                                        .anyMatch(sub -> !sub.getConsumers().isEmpty())))
                         .exceptionallyCompose(ex -> isNotFound(ex) ? CompletableFuture.completedFuture(false)
                                 : CompletableFuture.failedFuture(ex)))
                 .toList();

@@ -20,18 +20,23 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.ServerCnx;
+import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBuffer;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBufferProvider;
@@ -166,6 +171,42 @@ public class ScalableTopicFailedSegmentDeleteTest extends V5ClientBaseTest {
                 .persistentTopicExists(TopicName.get(segment)).get()).as("the segment").isFalse();
         // The segment is gone already, and that counts as done
         admin.scalableTopics().deleteScalableTopic(topic, true);
+    }
+
+    @Test(timeOut = 90_000)
+    public void aDeleteOvertakenByAnotherOneKeepsTheSegmentsOfANewTopic() throws Exception {
+        CompletableFuture<Void> reached = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        TopicPoliciesService policies = getPulsar().getTopicPoliciesService();
+        TopicPoliciesService held = mock(TopicPoliciesService.class, delegatesTo(policies));
+        doAnswer(inv -> {
+            if (inv.getArgument(0).equals(TopicName.get(topic)) && reached.complete(null)) {
+                return release.thenCompose(__ -> policies.deleteTopicPoliciesAsync(inv.getArgument(0)));
+            }
+            return policies.deleteTopicPoliciesAsync(inv.getArgument(0));
+        }).when(held).deleteTopicPoliciesAsync(any());
+        getPulsar().setTopicPoliciesService(held);
+        try {
+            CompletableFuture<Void> overtaken = admin.scalableTopics().deleteScalableTopicAsync(topic, true);
+            reached.get(20, TimeUnit.SECONDS);
+            admin.scalableTopics().deleteScalableTopic(topic, true);
+            admin.scalableTopics().createScalableTopic(topic, 1);
+            try (Producer<String> producer = newProducer()) {
+                producer.newMessage().key("k").value("new").send();
+            }
+
+            release.complete(null);
+
+            assertThat(overtaken).failsWithin(Duration.ofSeconds(20)).withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarAdminException.NotFoundException.class);
+        } finally {
+            release.complete(null);
+            getPulsar().setTopicPoliciesService(policies);
+        }
+        assertThat(isMarkedAsDeleted()).isFalse();
+        try (QueueConsumer<String> consumer = subscribe()) {
+            assertThat(receive(consumer)).isEqualTo("new");
+        }
     }
 
     @Test(timeOut = 60_000)
