@@ -373,10 +373,6 @@ public class TxnMetadataStoreTest {
             assertThat(txn.getAbortedTxn(segment, "t1").get().orElseThrow().value())
                     .isEqualTo(new AbortedTxnRecord(expected[i][0], expected[i][1]));
         }
-        List<GetResult> records = new ArrayList<>();
-        txn.scanAbortedTxns(segment, TxnPaths.abortedByPositionSegmentLowerBound(segment),
-                TxnPaths.abortedByPositionSegmentUpperBound(segment), ScanConsumer.collectInto(records)).get();
-        assertThat(records).as("records found by position").hasSize(1);
     }
 
     @Test

@@ -148,10 +148,14 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     private final Set<String> abortedTxns = new HashSet<>();
 
     /**
-     * Txns that this buffer has aborted, until their aborted record is stored. The record of a previous owner, with a
-     * lower position, must not be pruned meanwhile.
+     * Aborted txns whose aborted record this buffer still has to store. The record of a previous owner, with a lower
+     * position, must not be pruned meanwhile. If storing it fails, the txn stays here until the segment is loaded
+     * again, which at worst keeps a record longer than needed.
      */
     private final Set<String> abortsToStore = new HashSet<>();
+
+    /** Txns whose aborted record is being pruned. An abort that is added meanwhile removes the txn from here. */
+    private final Set<String> abortsBeingPruned = new HashSet<>();
 
     /** Count of OPEN txns we discovered at recovery whose first position we don't know. */
     private int recoveryDiscoveredOpen;
@@ -460,7 +464,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 // in which the txn's data — which isn't watermark-pinned, since ABORTED entries
                 // don't set recoveryDiscovered — would read as visible. add() is idempotent with
                 // applyTerminalNow's aborted-set update.
-                abortedTxns.add(txnIdKey);
+                addAbortToStoreLocked(txnIdKey);
             }
             txns.put(txnIdKey, entry);
         }
@@ -1107,14 +1111,13 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     committedCount.increment();
                 } else if (newState == TxnState.ABORTED) {
                     abortedCount.increment();
-                    abortedTxns.add(txnIdKey);
-                    abortsToStore.add(txnIdKey);
+                    addAbortToStoreLocked(txnIdKey);
                 }
                 advancedTo = recomputeMaxReadPositionLocked();
             } else if (newState == TxnState.ABORTED) {
                 // Idempotent path — header re-confirms ABORTED. Make sure the in-memory set holds
                 // it (e.g. after an in-memory rebuild that lost the set).
-                abortedTxns.add(txnIdKey);
+                addAbortToStoreLocked(txnIdKey);
             }
             // Drop the now-terminal entry so the cache stays bounded by the open-txn count rather
             // than growing for the segment's lifetime. This is safe: recomputeMaxReadPositionLocked
@@ -1137,6 +1140,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             return CompletableFuture.completedFuture(null);
         }
         return storeOutcome(txnIdKey, newState, entry);
+    }
+
+    private void addAbortToStoreLocked(String txnIdKey) {
+        abortedTxns.add(txnIdKey);
+        abortsToStore.add(txnIdKey);
+        abortsBeingPruned.remove(txnIdKey);
     }
 
     private CompletableFuture<Void> storeOutcome(String txnIdKey, TxnState newState, TxnEntry entry) {
@@ -1167,19 +1176,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 : CompletableFuture.completedFuture(null);
 
         return persistAborted
-                .thenCompose(__ -> persistWatermarkIfAdvanced().exceptionallyCompose(err -> {
-                    if (FutureUtil.unwrapCompletionException(err)
-                            instanceof MetadataStoreException.BadVersionException) {
-                        // Another owner of the segment stored it. That one may not have applied the outcome yet, and
-                        // the coordinator announces it only as long as there are op records.
-                        return FutureUtil.failedFuture(err);
-                    }
-                    // The outcome doesn't depend on it, and the next update stores it. If the op records stayed,
-                    // nothing would delete them before the next load.
-                    log.warn().attr("segment", segmentName).attr("txnId", txnIdKey).exception(err)
-                            .log("Storing the watermark failed; the next update repeats it");
-                    return CompletableFuture.completedFuture(null);
-                }))
+                .thenCompose(__ -> persistWatermarkIfAdvanced())
                 .thenCompose(__ -> txnStore.deleteWriteOpsForSegmentAndTxn(segmentName, txnIdKey));
     }
 
@@ -1452,6 +1449,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                             return entry != null && entry.state == TxnState.OPEN
                                     || abortsToStore.contains(txn.value());
                         });
+                        toPrune.forEach(txn -> abortsBeingPruned.add(txn.value()));
                     }
                     if (toPrune.isEmpty()) {
                         return CompletableFuture.completedFuture(null);
@@ -1465,9 +1463,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     }
 
     private CompletableFuture<Void> pruneAbortedTxn(String txnIdKey, long version) {
-        return txnStore.deleteAbortedTxn(segmentName, txnIdKey, Optional.of(version)).thenRun(() -> {
+        return txnStore.deleteAbortedTxn(segmentName, txnIdKey, Optional.of(version)).whenComplete((__, ex) -> {
             synchronized (lock) {
-                abortedTxns.remove(txnIdKey);
+                // Not if the abort was added since: its record can be stored before this delete's result gets here.
+                if (abortsBeingPruned.remove(txnIdKey) && ex == null) {
+                    abortedTxns.remove(txnIdKey);
+                }
             }
         }).exceptionallyCompose(ex -> {
             // The position was raised since the scan: a later sweep checks the record again.

@@ -24,8 +24,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.after;
-import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
@@ -823,99 +821,62 @@ public class MetadataTransactionBufferTest {
         assertThat(tb.isTxnAborted(txnId, PositionFactory.create(11, 0))).isTrue();
     }
 
-    /** Nothing deletes the op records later, and the coordinator keeps the header as long as there are any. */
+    /** The txn has ended, but its op records and the previous owner's lower position were left behind. */
     @Test
-    public void opRecordsAreDeletedAlsoIfTheWatermarkIsNotStored() throws Exception {
+    public void abortedRecordIsNotPrunedWhileTheRecoveredAbortIsNotStored() throws Exception {
         TxnID txnId = new TxnID(1, 1);
         String key = TxnIds.toKey(txnId);
         createOpenHeader(txnId);
-        TxnMetadataStore spyStore = spy(txnStore);
-        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
-        tb.checkIfTBRecoverCompletely().get();
-        tb.appendBufferToTxn(txnId, 0, payload("a")).get();
+        txnStore.appendOp(key, new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        abortTxn(txnId);
+        txnStore.putAbortedTxn(SEGMENT, key, 5, 0).get();
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
         when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 1));
-        AtomicBoolean failed = new AtomicBoolean();
-        doAnswer(inv -> failed.compareAndSet(false, true)
-                ? CompletableFuture.failedFuture(new MetadataStoreException("injected"))
-                : inv.callRealMethod()).when(spyStore).casSegmentWatermark(any(), any(), any());
+        TxnMetadataStore spyStore = spy(txnStore);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(inv -> release.thenCompose(__ -> txnStore.putAbortedTxn(SEGMENT, key, inv.getArgument(2),
+                inv.getArgument(3)))).when(spyStore).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+        verify(spyStore, timeout(10_000)).putAbortedTxn(any(), any(), anyLong(), anyLong());
 
-        commitTxn(txnId);
-        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, TxnState.COMMITTED)).get();
+        tb.pruneTrimmedAbortedTxns().get();
 
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isPresent();
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 1))).isTrue();
+        release.complete(null);
         Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
-        assertThat(failed).as("watermark write failed").isTrue();
-        publish(tb, 20);
-        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getSegmentWatermark(SEGMENT).get().orElseThrow()
-                .value()).isEqualTo(new SegmentWatermark(10, 20)));
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(10, 1));
     }
 
-    /** The op records of an ended txn are deleted, but the stored watermark is still the one from before it. */
-    @Test(dataProvider = "outcomeAndOtherOpenTxn")
-    public void reloadAfterFailedWatermarkWriteSeesTheOutcome(TxnState outcome, boolean otherOpen) throws Exception {
-        TxnID txnId = new TxnID(1, 1);
-        TxnID other = new TxnID(1, 2);
-        createOpenHeader(txnId);
-        createOpenHeader(other);
-        TxnMetadataStore spyStore = spy(txnStore);
-        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
-        tb.checkIfTBRecoverCompletely().get();
-        publish(tb, 20);
-        awaitLimitAndStoredWatermark(tb, PositionFactory.create(10, 20));
-        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
-        List<CompletableFuture<Position>> appends = new ArrayList<>();
-        appendAndAwaitSubmission(tb, txnId, appends, submitted);
-        confirm(submitted.get(0), 21);
-        if (otherOpen) {
-            appendAndAwaitSubmission(tb, other, appends, submitted);
-            confirm(submitted.get(1), 22);
-        }
-        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("injected")))
-                .when(spyStore).casSegmentWatermark(any(), any(), any());
-        endAndPublishEvent(txnId, outcome);
-        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txnId)).isZero());
-        tb.closeAsync().get();
-        assertThat(storedWatermark()).isEqualTo(PositionFactory.create(10, 20));
-
-        MetadataTransactionBuffer reloaded = new MetadataTransactionBuffer(topic, txnStore);
-        reloaded.checkIfTBRecoverCompletely().get();
-
-        assertThat(reloaded.isTxnAborted(txnId, PositionFactory.create(10, 21)))
-                .isEqualTo(outcome == TxnState.ABORTED);
-        assertThat(reloaded.getMaxReadPosition())
-                .isEqualTo(otherOpen ? PositionFactory.create(10, 20) : ledger.getLastConfirmedEntry());
-        if (otherOpen) {
-            endAndPublishEvent(other, TxnState.COMMITTED);
-            awaitLimitAndStoredWatermark(reloaded, ledger.getLastConfirmedEntry());
-        }
-    }
-
-    @DataProvider
-    public Object[][] outcomeAndOtherOpenTxn() {
-        return new Object[][]{{TxnState.COMMITTED, false}, {TxnState.COMMITTED, true},
-                {TxnState.ABORTED, false}, {TxnState.ABORTED, true}};
-    }
-
-    /** Another owner has stored the watermark. It may still need the announcement of the outcome. */
+    /** The result of the delete gets to the buffer only after the txn was aborted here, and its record stored. */
     @Test
-    public void opRecordsStayIfAnotherOwnerStoredTheWatermark() throws Exception {
+    public void abortStoredBeforeTheResultOfThePruningStaysAborted() throws Exception {
         TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
         createOpenHeader(txnId);
+        txnStore.putAbortedTxn(SEGMENT, key, 5, 0).get();
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
         TxnMetadataStore spyStore = spy(txnStore);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(inv -> txnStore.deleteAbortedTxn(SEGMENT, key, inv.getArgument(2)).thenCompose(__ -> release))
+                .when(spyStore).deleteAbortedTxn(any(), any(), any());
         MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
         tb.checkIfTBRecoverCompletely().get();
-        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
-        List<CompletableFuture<Position>> appends = new ArrayList<>();
-        appendAndAwaitSubmission(tb, txnId, appends, submitted);
-        confirm(submitted.get(0), 21);
-        clearInvocations(spyStore);
-        txnStore.casSegmentWatermark(SEGMENT, new SegmentWatermark(11, 0), Optional.of(-1L)).get();
-
+        CompletableFuture<Void> pruning = tb.pruneTrimmedAbortedTxns();
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isEmpty());
+        Position position = tb.appendBufferToTxn(txnId, 0, payload("a")).get();
         endAndPublishEvent(txnId, TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+        assertThat(pruning).isNotDone();
 
-        // It reads the record again after the failed write, as its last step
-        verify(spyStore, timeout(10_000)).getSegmentWatermark(SEGMENT);
-        verify(spyStore, after(200).never()).deleteWriteOpsForSegmentAndTxn(any(), any());
-        assertThat(writeOpsOf(txnId)).isOne();
+        release.complete(null);
+        pruning.get();
+
+        assertThat(tb.isTxnAborted(txnId, position)).isTrue();
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(position.getLedgerId(), position.getEntryId()));
     }
 
     @DataProvider
