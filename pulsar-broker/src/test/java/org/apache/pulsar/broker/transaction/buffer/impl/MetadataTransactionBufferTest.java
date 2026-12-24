@@ -605,6 +605,26 @@ public class MetadataTransactionBufferTest {
                 assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 0)));
     }
 
+    @Test
+    public void nothingIsReadableUntilTheRecoveredStateIsComplete() throws Exception {
+        txnStore.casSegmentWatermark(SEGMENT, new SegmentWatermark(5, 0), Optional.of(-1L)).get();
+        TxnMetadataStore spyStore = spy(txnStore);
+        CompletableFuture<Void> scanned = new CompletableFuture<>();
+        doReturn(scanned).when(spyStore).scanAbortedTxns(any(), any(), any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+
+        // The watermark has been read once the scan starts
+        verify(spyStore, timeout(10_000)).scanAbortedTxns(any(), any(), any(), any());
+        assertThat(tb.getMaxReadPosition()).as("during the recovery").isEqualTo(PositionFactory.EARLIEST);
+        verify(topic, never()).updateLastDispatchablePosition(any());
+        scanned.complete(null);
+        tb.checkIfTBRecoverCompletely().get();
+
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 0));
+        // What the topic found below the earlier limit doesn't stay
+        verify(topic).updateLastDispatchablePosition(null);
+    }
+
     @Test(timeOut = 60_000)
     public void theTopicIsNotCalledWithTheLockHeld() throws Exception {
         // The topic takes its monitor, and reads the buffer's max read position with the monitor held. A buffer that

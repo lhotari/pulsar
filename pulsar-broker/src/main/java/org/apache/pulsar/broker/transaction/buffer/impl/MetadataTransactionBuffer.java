@@ -156,8 +156,9 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     private boolean recovered;
 
     /**
-     * Current maxReadPosition. Until recovery ends, and while recovery-discovered opens exist, it's the
-     * durable watermark, or {@link PositionFactory#EARLIEST} when there is none.
+     * Current maxReadPosition. {@link PositionFactory#EARLIEST} until recovery ends. Then, while
+     * recovery-discovered opens exist, it's the watermark that recovery found, and stays
+     * {@link PositionFactory#EARLIEST} when there was none.
      */
     private Position maxReadPosition = PositionFactory.EARLIEST;
 
@@ -273,10 +274,6 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                         synchronized (lock) {
                             watermark = opt.get().value();
                             watermarkVersion = opt.get().version();
-                            // Initialise maxReadPosition at the watermark so we don't expose anything
-                            // above it until in-memory state catches up.
-                            maxReadPosition = PositionFactory.create(
-                                    watermark.ledgerId(), watermark.entryId());
                         }
                     }
                 });
@@ -341,13 +338,18 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             return FutureUtil.waitForAll(reads);
         })
         .thenAccept(__ -> {
-            boolean advanced;
+            boolean readable;
             synchronized (lock) {
                 recovered = true;
-                advanced = recomputeMaxReadPositionLocked();
+                if (watermark != null) {
+                    maxReadPosition = PositionFactory.create(watermark.ledgerId(), watermark.entryId());
+                }
+                recomputeMaxReadPositionLocked();
+                readable = !maxReadPosition.equals(PositionFactory.EARLIEST);
             }
-            if (advanced) {
+            if (readable) {
                 maxReadPositionAdvanced();
+                resetLastDispatchablePosition();
             }
             // Terminal txns with leftover /txn/op records still need their outcome materialised and the
             // records cleaned up. That stores the watermark, so it can only start now that all open txns
