@@ -64,6 +64,7 @@ import org.apache.pulsar.broker.service.AbstractSubscription;
 import org.apache.pulsar.broker.service.AnalyzeBacklogResult;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.NotAllowedException;
+import org.apache.pulsar.broker.service.BrokerServiceException.PersistenceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServerMetadataException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionFencedException;
@@ -148,6 +149,11 @@ public class PersistentSubscription extends AbstractSubscription {
     private volatile CompletableFuture<Void> lastCursorResetFuture;
     // Guarded by this; unlike the reset fence, retirement must never reopen this subscription.
     private boolean nonDurableCursorCleanupStarted;
+    /**
+     * Set when deleting the cursor failed. The cursor can't be used anymore then, but it isn't deleted either: only a
+     * repeated delete, or loading the topic again, ends this state.
+     */
+    private volatile boolean cursorDeleteFailed;
     private volatile Boolean replicatedControlled;
     private final ServiceConfiguration config;
     /** Held by tests between the cursor delete and the delete of the txn ack records, see {@link #unsubscribe}. */
@@ -293,11 +299,22 @@ public class PersistentSubscription extends AbstractSubscription {
         }
     }
 
+    void cursorDeleteFailed() {
+        cursorDeleteFailed = true;
+    }
+
     private CompletableFuture<Void> addConsumerInternal(Consumer consumer) {
         return pendingAckHandle.pendingAckHandleFuture().thenCompose(future -> {
             synchronized (PersistentSubscription.this) {
                 if (nonDurableCursorCleanupStarted) {
                     return FutureUtil.failedFuture(new SubscriptionFencedException("Subscription is fenced"));
+                }
+                if (cursorDeleteFailed) {
+                    // The client retries a PersistenceException, and unlike for a fenced subscription, it keeps the
+                    // connection that it shares with other consumers.
+                    return FutureUtil.failedFuture(new PersistenceException("The subscription " + subName + " of "
+                            + topicName + " is partly deleted. Repeat its delete with the admin API, or unload the"
+                            + " topic to continue at the last stored position"));
                 }
                 cursor.updateLastActive();
                 if (!cursor.isActive()

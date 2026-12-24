@@ -1721,6 +1721,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     lastActive = System.nanoTime();
                     return;
                 }
+                PersistentSubscription subscription = subscriptions.get(subscriptionName);
+                if (subscription != null) {
+                    subscription.cursorDeleteFailed();
+                }
                 unsubscribeFuture.completeExceptionally(new PersistenceException(exception));
             }
         }, null);
