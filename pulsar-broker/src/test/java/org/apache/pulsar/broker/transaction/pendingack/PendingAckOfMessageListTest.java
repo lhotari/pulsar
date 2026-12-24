@@ -29,7 +29,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.BrokerTestUtil;
-import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -167,6 +167,147 @@ public class PendingAckOfMessageListTest extends TransactionTestBase {
                 .isEqualTo(commit ? List.of() : List.of("0-0", "0-1"));
     }
 
+    @DataProvider
+    public Object[][] reloads() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /** The Go client sends no batch size, and repeats its earlier acks of the batch. */
+    @Test(dataProvider = "reloads", timeOut = 60_000)
+    public void testAbortWithoutBatchSize(boolean reload) throws Exception {
+        String topic = newTopic(3, 1);
+        TxnID txn = new TxnID(0, 1_000_000);
+        acknowledge(topic, txn, 0, 0b110);
+        acknowledge(topic, txn, 0, 0b100);
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).containsExactly("0-2");
+        end(topic, txn, false);
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).containsExactly("0-0", "0-1", "0-2");
+    }
+
+    @DataProvider
+    public Object[][] endsNextToOtherClient() {
+        return new Object[][] {{true, true, false}, {true, true, true}, {true, false, false}, {true, false, true},
+                {false, true, false}, {false, true, true}, {false, false, false}, {false, false, true}};
+    }
+
+    /** One transaction has the batch size, and the other one doesn't. The first one to end aborts. */
+    @Test(dataProvider = "endsNextToOtherClient", timeOut = 60_000)
+    public void testAbortNextToTransactionWithBatchSize(boolean abortWithSize, boolean commitOther, boolean reload)
+            throws Exception {
+        String topic = newTopic(3, 1);
+        TxnID withSize = new TxnID(0, 1_000_000);
+        TxnID withoutSize = new TxnID(0, 1_000_001);
+        acknowledge(topic, withSize, 3, 0b110);
+        acknowledge(topic, withoutSize, 0, 0b101);
+        acknowledge(topic, withoutSize, 0, 0b001);
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).isEmpty();
+
+        end(topic, abortWithSize ? withSize : withoutSize, false);
+        reloadIf(reload, topic);
+        List<String> released = abortWithSize ? List.of("0-0") : List.of("0-1", "0-2");
+        assertThat(receive(topic)).isEqualTo(released);
+
+        end(topic, abortWithSize ? withoutSize : withSize, commitOther);
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).isEqualTo(commitOther ? released : List.of("0-0", "0-1", "0-2"));
+    }
+
+    /** The second transaction repeats the ack of the first one. */
+    @Test(dataProvider = "reloads", timeOut = 60_000)
+    public void testAbortOfTwoTransactionsWithoutBatchSize(boolean reload) throws Exception {
+        String topic = newTopic(3, 1);
+        TxnID first = new TxnID(0, 1_000_000);
+        TxnID second = new TxnID(0, 1_000_001);
+        acknowledge(topic, first, 0, 0b110);
+        acknowledge(topic, second, 0, 0b100);
+        end(topic, first, false);
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).containsExactly("0-2");
+        end(topic, second, false);
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).containsExactly("0-0", "0-1", "0-2");
+    }
+
+    /** The first message was acknowledged without a transaction before. That ack stays. */
+    @Test(dataProvider = "reloads", timeOut = 60_000)
+    public void testAbortWithoutBatchSizeAfterPlainAck(boolean reload) throws Exception {
+        String topic = newTopic(3, 1);
+        try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUB)
+                .subscriptionType(SubscriptionType.Shared).isAckReceiptEnabled(true)
+                .enableBatchIndexAcknowledgment(true).acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
+                .subscribe()) {
+            consumer.acknowledgeAsync(receiveAll(consumer).get(0).getMessageId()).get(10, TimeUnit.SECONDS);
+        }
+        TxnID txn = new TxnID(0, 1_000_000);
+        acknowledge(topic, txn, 0, 0b100);
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).containsExactly("0-2");
+        end(topic, txn, false);
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).containsExactly("0-1", "0-2");
+    }
+
+    @DataProvider
+    public Object[][] plainAcks() {
+        return new Object[][] {{true, true, false}, {true, true, true}, {true, false, false}, {true, false, true},
+                {false, true, false}, {false, true, true}, {false, false, false}, {false, false, true}};
+    }
+
+    /** A transaction has the whole batch, and a client acknowledges the first message without a transaction. */
+    @Test(dataProvider = "plainAcks", timeOut = 60_000)
+    public void testPlainAckOfPartOfPendingBatch(boolean receipt, boolean commit, boolean reload) throws Exception {
+        String topic = newTopic(2, 2);
+        TxnID txn = new TxnID(0, 1_000_000);
+        try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUB)
+                .subscriptionType(SubscriptionType.Shared).isAckReceiptEnabled(receipt)
+                .enableBatchIndexAcknowledgment(true).acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
+                .subscribe()) {
+            List<Message<String>> messages = receiveAll(consumer);
+            MessageIdAdv id = (MessageIdAdv) messages.get(0).getMessageId();
+            pendingAckHandle(topic).individualAcknowledgeMessage(txn, List.of(MutablePair.of(
+                    PositionFactory.create(id.getLedgerId(), id.getEntryId()), 2))).get(10, TimeUnit.SECONDS);
+
+            consumer.acknowledgeAsync(id).get(10, TimeUnit.SECONDS);
+            // The connection stays open, so nothing is delivered again
+            assertThat(receiveAll(consumer)).isEmpty();
+        }
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).containsExactly("1-0", "1-1");
+        end(topic, txn, commit);
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).isEqualTo(commit ? List.of("1-0", "1-1") : List.of("0-1", "1-0", "1-1"));
+    }
+
+    /** Acknowledges messages of the first entry. The bits of the acknowledged messages are 0. */
+    private void acknowledge(String topic, TxnID txn, int batchSize, long ackSet) throws Exception {
+        Position first = getPersistentTopic(topic).getManagedLedger().getFirstPosition();
+        pendingAckHandle(topic).individualAcknowledgeMessage(txn, List.of(MutablePair.of(
+                AckSetStateUtil.createPositionWithAckSet(first.getLedgerId(), 0, new long[] {ackSet}), batchSize)))
+                .get(10, TimeUnit.SECONDS);
+    }
+
+    private void end(String topic, TxnID txn, boolean commit) throws Exception {
+        if (commit) {
+            pendingAckHandle(topic).commitTxn(txn, Map.of(), 0).get(10, TimeUnit.SECONDS);
+        } else {
+            pendingAckHandle(topic).abortTxn(txn, null, 0).get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    private void reloadIf(boolean reload, String topic) throws Exception {
+        if (reload) {
+            admin.topics().unload(topic);
+        }
+    }
+
+    private PersistentTopic getPersistentTopic(String topic) throws Exception {
+        return (PersistentTopic) pulsarServiceList.get(0).getBrokerService().getTopic(topic, false)
+                .get(10, TimeUnit.SECONDS).orElseThrow();
+    }
+
     /** Creates a topic with the messages "entry-index". */
     private String newTopic(int batchSize, int entries) throws Exception {
         String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/message-list");
@@ -207,7 +348,6 @@ public class PendingAckOfMessageListTest extends TransactionTestBase {
     }
 
     private PendingAckHandle pendingAckHandle(String topic) throws Exception {
-        return ((PersistentSubscription) pulsarServiceList.get(0).getBrokerService().getTopic(topic, false)
-                .get(10, TimeUnit.SECONDS).orElseThrow().getSubscription(SUB)).getPendingAckHandle();
+        return getPersistentTopic(topic).getSubscription(SUB).getPendingAckHandle();
     }
 }

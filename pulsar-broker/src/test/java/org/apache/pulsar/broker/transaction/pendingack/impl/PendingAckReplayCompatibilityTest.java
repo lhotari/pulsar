@@ -152,17 +152,18 @@ public class PendingAckReplayCompatibilityTest {
     }
 
     @Test
-    public void testAckRejectedAfterAbortNextToAckWithoutBatchSize() throws Exception {
+    public void testAckAfterAbortNextToAckWithoutBatchSize() throws Exception {
         accept(TXN1, part(2, 0b10));
         accept(TXN2, part(0, 0b01));
         abort(TXN1);
-        reject(TXN3, part(2, 0b10), Y);
-        accept(TXN4, Y);
-        abort(TXN3);
+        assertThat(pending()).containsOnly(Map.entry(BATCH, "[1]"));
+        accept(TXN3, part(2, 0b10), Y);
+        reject(TXN4, Y);
+        abort(TXN4);
 
         reload();
 
-        assertThat(commit(TXN4)).containsOnlyKeys(Y.left);
+        assertThat(commit(TXN3)).containsOnlyKeys(BATCH, Y.left);
     }
 
     @Test

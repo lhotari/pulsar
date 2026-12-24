@@ -853,9 +853,10 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         // when one position is ack by transaction the batch size is for `and` operation.
         if (!individualAckPositions.containsKey(position)) {
             this.individualAckPositions.put(position, new MutablePair<>(position, 0));
-        } else {
+        } else if (getAckSetArrayOrNull(this.individualAckPositions.get(position).left) != null) {
             andAckSet(this.individualAckPositions.get(position).left, position);
         }
+        // A pending ack of the whole message covers the part, which only the cursor has to know
     }
 
     @Override
@@ -911,10 +912,14 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     }
 
     private void individualAckAbortCommon(TxnID txnID, Map<Position, MutablePair<Position, Integer>> currentTxn) {
-        for (Position position : currentTxn.keySet()) {
+        removeIndividualTransaction(txnID);
+        for (var ack : currentTxn.entrySet()) {
+            Position position = ack.getKey();
             long[] entryValueAckSet = getAckSetArrayOrNull(position);
             MutablePair<Position, Integer> merged = individualAckPositions.get(position);
-            if (entryValueAckSet != null && merged != null) {
+            if (entryValueAckSet != null && merged != null && (ack.getValue().right == 0 || merged.right == 0)) {
+                releaseAckWithoutBatchSize(position);
+            } else if (entryValueAckSet != null && merged != null) {
                 BitSetRecyclable thisBitSet =
                         BitSetRecyclable.valueOf(entryValueAckSet);
                 int batchSize = merged.right;
@@ -935,7 +940,29 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 individualAckPositions.remove(position);
             }
         }
-        removeIndividualTransaction(txnID);
+    }
+
+    /**
+     * Without the batch size, the bits of an aborted ack can't be told from those above the end of the batch. Such a
+     * client also repeats its earlier acks of the batch, so another transaction can have the same ones. Therefore, the
+     * merged ack is built again from the acks of the other transactions. The plain acks are left to the cursor, as
+     * after a reload.
+     */
+    private void releaseAckWithoutBatchSize(Position position) {
+        Map<Position, MutablePair<Position, Integer>> others = new HashMap<>();
+        for (var txnAcks : individualAckOfTransaction.values()) {
+            var ack = txnAcks.get(position);
+            if (ack != null) {
+                mergeIndividualAckPosition(others, ack);
+            }
+        }
+        // The dispatcher reads the map without the lock, so the entry is replaced in one step
+        var merged = others.get(position);
+        if (merged == null) {
+            individualAckPositions.remove(position);
+        } else {
+            individualAckPositions.put(position, merged);
+        }
     }
 
     private void removeIndividualTransaction(TxnID txnID) {
@@ -1063,7 +1090,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         if (merged == null) {
             positions.put(ack.left, copyIfPartOfBatch(ack));
         } else if (getAckSetArrayOrNull(merged.left) != null && getAckSetArrayOrNull(ack.left) != null) {
-            merged.setRight(ack.right);
+            // Some clients, such as the Go client, send no batch size
+            merged.setRight(Math.max(merged.right, ack.right));
             andAckSet(merged.left, ack.left);
         }
     }
