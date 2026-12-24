@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -1886,6 +1887,7 @@ public class MetadataTransactionBufferTest {
 
     private ManagedLedger mockManagedLedger() {
         ManagedLedger ml = mock(ManagedLedger.class);
+        when(ml.getLedgersInfo()).thenReturn(new TreeMap<>());
         when(ml.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 0));
         // asyncAddEntry: synthesize a unique increasing position, invoke addComplete.
         doAnswer(inv -> {

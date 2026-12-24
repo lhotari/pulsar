@@ -44,8 +44,10 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.mledger.PublishTrace.Stage;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -899,16 +901,16 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }
     }
 
-    /** Tracks the position of an append, or null when it failed. */
+    /**
+     * An append ended: tracks its position, or null when it failed. The txn can have been resolved since. An abort is
+     * stored once the last append ended (see {@link #applyTerminalNow}).
+     */
     private void ledgerAppendCompleted(TxnAppend append, Position position) {
         Position advancedTo;
+        CompletableFuture<Void> appendsDone = null;
         synchronized (lock) {
             TxnEntry entry = append.appendedTo;
-            // Only an OPEN, non-recovery entry tracks positions. Recovery-discovered entries pin
-            // at the watermark and shouldn't be re-keyed by later appends (we don't know the
-            // earliest position).
-            if (entry == null || entry != txns.get(append.txnIdKey) || entry.state != TxnState.OPEN
-                    || entry.recoveryDiscovered) {
+            if (entry == null) {
                 return;
             }
             if (position != null) {
@@ -916,14 +918,35 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             } else if (append.rejected) {
                 entry.appendRejected();
             } else {
-                entry.appendFailed();
+                entry.appendFailed(highestPositionOfFailedAppend());
             }
+            if (entry.appendsInLedger == 0) {
+                appendsDone = entry.appendsDone;
+            }
+            // Also when the txn was resolved meanwhile: its outcome was applied with maxReadPosition below this
+            // entry, and on a sealed segment nothing else moves it.
             advancedTo = recomputeMaxReadPositionLocked();
         }
         if (advancedTo != null) {
             maxReadPositionAdvanced(advancedTo);
             resetLastDispatchablePosition();
         }
+        if (appendsDone != null) {
+            appendsDone.complete(null);
+        }
+    }
+
+    /**
+     * An upper bound of the position that the entry of a failed append can have. The bookies may have it, and the
+     * ledger's recovery can then bring it back. The managed ledger doesn't write it again, so it isn't in a later
+     * ledger than the last one of now.
+     */
+    private Position highestPositionOfFailedAppend() {
+        Position lastConfirmed = ledger.getLastConfirmedEntry();
+        Map.Entry<Long, LedgerInfo> lastLedger = ledger.getLedgersInfo().lastEntry();
+        long ledgerId = Math.max(lastConfirmed == null ? -1 : lastConfirmed.getLedgerId(),
+                lastLedger == null ? -1 : lastLedger.getKey());
+        return ledgerId < 0 ? null : PositionFactory.create(ledgerId, Long.MAX_VALUE);
     }
 
     // ---- Reconcile (event-driven) -----------------------------------------
@@ -967,8 +990,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      */
     private void enqueueApplyTerminal(String txnIdKey, TxnState newState) {
         enqueueStateUpdate(() -> applyTerminalNow(txnIdKey, newState),
-                err -> log.warn().attr("segment", segmentName).attr("txnId", txnIdKey)
-                        .exception(err).log("Apply-terminal failed; will retry on next reconcile"));
+                err -> logFailedApply(txnIdKey, err));
+    }
+
+    private void logFailedApply(String txnIdKey, Throwable err) {
+        log.warn().attr("segment", segmentName).attr("txnId", txnIdKey).exception(err)
+                .log("Storing the outcome of a transaction failed; the next load of the segment retries it");
     }
 
     /**
@@ -988,19 +1015,24 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         lockReleased.complete(null);
     }
 
+    /**
+     * Apply the outcome in memory, then store it. An abort is stored only once the txn's appends handed to the ledger
+     * ended: the aborted record must not be pruned before the last of their entries is trimmed. Until then the txn's op
+     * records stay, so that recovery finds the abort after a crash. {@link #stateTail} doesn't wait for the appends.
+     */
     private CompletableFuture<Void> applyTerminalNow(String txnIdKey, TxnState newState) {
         // Snapshot the entry under the lock — we need its positions / recovery flag to decide
         // what to persist.
         boolean alreadyTerminal;
         Position advancedTo = null;
-        Position lastPos;
+        TxnEntry entry;
+        CompletableFuture<Void> appendsDone = null;
         synchronized (lock) {
-            TxnEntry entry = txns.get(txnIdKey);
+            entry = txns.get(txnIdKey);
             if (entry == null) {
                 return CompletableFuture.completedFuture(null);
             }
             alreadyTerminal = entry.state.isTerminal();
-            lastPos = entry.lastPosition;
             // Mark in-memory now so subsequent appendBufferToTxn for this txn fail with TxnConflict.
             if (!alreadyTerminal) {
                 entry.state = newState;
@@ -1024,18 +1056,36 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             // than growing for the segment's lifetime. This is safe: recomputeMaxReadPositionLocked
             // only consults OPEN entries, and isTxnAborted reads the separate abortedTxns set (an
             // aborted txn stays there, a committed/unknown one correctly reads as visible). The
-            // positions needed for the durable side-effects below were already captured above.
+            // appends still on their way to the ledger, and the durable side-effects below, hold the entry itself.
             txns.remove(txnIdKey);
+            if (newState == TxnState.ABORTED && entry.appendsInLedger > 0) {
+                appendsDone = new CompletableFuture<>();
+                entry.appendsDone = appendsDone;
+            }
         }
         if (advancedTo != null) {
             maxReadPositionAdvanced(advancedTo);
             resetLastDispatchablePosition();
         }
-        if (deleted) {
-            // The segment is being deleted along with its state: skip the durable side effects. Should the topic
-            // delete fail, the topic keeps serving with the outcome applied in memory, and the op records left in
-            // place let the transaction be recovered when the topic is loaded again.
+        if (appendsDone != null) {
+            appendsDone.thenRun(() -> enqueueStateUpdate(() -> storeOutcome(txnIdKey, newState, entry),
+                    err -> logFailedApply(txnIdKey, err)));
             return CompletableFuture.completedFuture(null);
+        }
+        return storeOutcome(txnIdKey, newState, entry);
+    }
+
+    private CompletableFuture<Void> storeOutcome(String txnIdKey, TxnState newState, TxnEntry entry) {
+        if (deleted || closed) {
+            // The segment is being deleted along with its state, or its next owner may be recovering already: skip
+            // the durable side effects. The op records left in place let the transaction be recovered when the topic
+            // is loaded again, also if the delete fails.
+            return CompletableFuture.completedFuture(null);
+        }
+
+        Position lastPos;
+        synchronized (lock) {
+            lastPos = entry.lastPosition;
         }
 
         // Persist aborted record if this is an abort.
@@ -1449,7 +1499,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         Position lastConfirmedBefore;
         /** Whether the ledger failed an append of the txn. It may hold the entry nevertheless. */
         boolean appendFailed;
-        /** Latest position the TB itself has seen on this segment for this txn. */
+        /** Set when the txn is aborted with {@link #appendsInLedger}; completed when the last of them ended. */
+        CompletableFuture<Void> appendsDone;
+        /**
+         * Latest position the TB itself has seen on this segment for this txn, or an upper bound of it after a
+         * failed append.
+         */
         Position lastPosition;
         /**
          * True if this entry was created by recovery from a leftover {@code /txn/op} record —
@@ -1488,16 +1543,21 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             if (firstPosition == null || position.compareTo(firstPosition) < 0) {
                 firstPosition = position;
             }
-            if (lastPosition == null || position.compareTo(lastPosition) > 0) {
-                lastPosition = position;
-            }
+            raiseLastPosition(position);
         }
 
-        void appendFailed() {
+        void appendFailed(Position highestPosition) {
             appendsInLedger--;
             // Not a proof that the entry isn't in the ledger: a recovery of the ledger, by a seal or by the next load,
             // can still find it. So lastConfirmedBefore stays until the txn ends.
             appendFailed = true;
+            raiseLastPosition(highestPosition);
+        }
+
+        private void raiseLastPosition(Position position) {
+            if (position != null && (lastPosition == null || position.compareTo(lastPosition) > 0)) {
+                lastPosition = position;
+            }
         }
     }
 }
