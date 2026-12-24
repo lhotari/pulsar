@@ -773,6 +773,54 @@ public class MetadataTransactionBufferTest {
         assertThat(tb.isTxnAborted(txnId, position)).isTrue();
     }
 
+    /** The abort is stored once the entry on its way is done, with a higher position than the previous owner's. */
+    @Test
+    public void abortedRecordIsNotPrunedWhileTheAbortWaitsForAnEntry() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        appendAndAwaitSubmission(tb, txnId, new ArrayList<>(), submitted);
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getAbortedTxnCount()).isOne());
+        txnStore.putAbortedTxn(SEGMENT, key, 5, 0).get();
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
+
+        tb.pruneTrimmedAbortedTxns().get();
+
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 21))).isTrue();
+        confirm(submitted.get(0), 21);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txnId)).isZero());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(10, 21));
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(11, 0));
+        tb.pruneTrimmedAbortedTxns().get();
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isEmpty();
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 21))).isFalse();
+    }
+
+    @Test
+    public void abortedRecordRaisedDuringTheSweepIsNotPruned() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        txnStore.putAbortedTxn(SEGMENT, key, 5, 0).get();
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
+        doAnswer(inv -> txnStore.scanAbortedTxns(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2),
+                inv.getArgument(3)).thenCompose(__ -> txnStore.putAbortedTxn(SEGMENT, key, 11, 0)))
+                .when(spyStore).scanAbortedTxns(any(), any(), any(), any());
+
+        tb.pruneTrimmedAbortedTxns().get();
+
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(11, 0));
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(11, 0))).isTrue();
+    }
+
     /** Nothing deletes the op records later, and the coordinator keeps the header as long as there are any. */
     @Test
     public void opRecordsAreDeletedAlsoIfTheWatermarkIsNotStored() throws Exception {
