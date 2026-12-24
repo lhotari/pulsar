@@ -200,6 +200,7 @@ public class BrokerServiceTest extends BrokerTestBase {
         assertTimeoutReason(context, TopicLoadingTracePoints.PRE_CREATE_COMPACTED_SUB,
                 TopicLoadFailureReason.TIMEOUT_INIT);
         assertTimeoutReason(context, TopicLoadingTracePoints.REPLICATION, TopicLoadFailureReason.TIMEOUT_INIT);
+        assertTimeoutReason(context, TopicLoadingTracePoints.TRANSACTION_BUFFER, TopicLoadFailureReason.TIMEOUT_INIT);
         assertTimeoutReason(context, TopicLoadingTracePoints.DEDUPLICATION, TopicLoadFailureReason.TIMEOUT_DEDUP);
 
         assertTimeoutReasonWithPendingInit(TopicLoadingTracePoints.NAMESPACE_POLICIES,
