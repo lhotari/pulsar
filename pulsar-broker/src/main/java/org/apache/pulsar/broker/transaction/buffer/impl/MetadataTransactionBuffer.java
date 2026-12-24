@@ -491,7 +491,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         // entry's position known without this one's would let maxReadPosition move over this entry
         CompletableFuture<Position> published = append.result.whenComplete((position, failure) -> {
                     long start = PublishTrace.now(trace);
-                    ledgerAppendCompleted(append, position);
+                    ledgerAppendCompleted(append, position, failure);
                     if (failure == null) {
                         PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_TRACK_POSITION, start);
                     }
@@ -904,7 +904,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * An append ended: tracks its position, or null when it failed. The txn can have been resolved since. An abort is
      * stored once the last append ended (see {@link #applyTerminalNow}).
      */
-    private void ledgerAppendCompleted(TxnAppend append, Position position) {
+    private void ledgerAppendCompleted(TxnAppend append, Position position, Throwable failure) {
         Position advancedTo;
         CompletableFuture<Void> appendsDone = null;
         synchronized (lock) {
@@ -918,6 +918,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 entry.appendRejected();
             } else {
                 entry.appendFailed(highestPositionOfFailedAppend());
+                entry.ledgerFenced |= failure instanceof ManagedLedgerException.ManagedLedgerFencedException;
             }
             if (entry.appendsInLedger == 0) {
                 appendsDone = entry.appendsDone;
@@ -1084,6 +1085,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
         Position lastPos;
         synchronized (lock) {
+            if (entry.ledgerFenced) {
+                // Another broker may own the segment, with later entries of the txn. The topic closes this buffer
+                // soon, but the failure gets here first: leave the outcome to the next owner, as above.
+                return CompletableFuture.completedFuture(null);
+            }
             lastPos = entry.lastPosition;
         }
 
@@ -1498,6 +1504,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         Position lastConfirmedBefore;
         /** Whether the ledger failed an append of the txn. It may hold the entry nevertheless. */
         boolean appendFailed;
+        /** Whether an append of the txn failed because the ledger was fenced. */
+        boolean ledgerFenced;
         /** Set when the txn is aborted with {@link #appendsInLedger}; completed when the last of them ended. */
         CompletableFuture<Void> appendsDone;
         /**
