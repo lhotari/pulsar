@@ -276,17 +276,48 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             return;
         }
 
-        completeOnPinnedExecutor(readyStore().thenCompose(pendingAckStore -> {
-            synchronized (PendingAckHandleImpl.this) {
-                String conflict = findIndividualAckConflict(txnID, positions);
-                if (conflict != null) {
-                    log.error(conflict);
-                    return CompletableFuture.failedFuture(new TransactionConflictException(conflict));
-                }
+        completeOnPinnedExecutor(readyStore().thenCompose(pendingAckStore ->
+                reserveIndividualAcks(pendingAckStore, txnID, positions, true).thenCompose(__ ->
+                        pendingAckStore.appendIndividualAck(txnID, positions))), completableFuture);
+    }
+
+    /**
+     * Completes on the pinned executor, so that the caller can append the record before anything else happens there.
+     */
+    private CompletableFuture<Void> reserveIndividualAcks(PendingAckStore pendingAckStore, TxnID txnID,
+                                                          List<MutablePair<Position, Integer>> positions,
+                                                          boolean applyOtherTxnsIfTerminal) {
+        String conflict;
+        List<TxnID> otherTxns = List.of();
+        synchronized (this) {
+            conflict = findIndividualAckConflict(txnID, positions);
+            if (conflict == null) {
                 handleIndividualAck(txnID, positions);
+                return CompletableFuture.completedFuture(null);
             }
-            return pendingAckStore.appendIndividualAck(txnID, positions);
-        }), completableFuture);
+            if (applyOtherTxnsIfTerminal && individualAckOfTransaction != null) {
+                otherTxns = individualAckOfTransaction.entrySet().stream()
+                        .filter(entry -> !entry.getKey().equals(txnID)
+                                && positions.stream().anyMatch(ack -> entry.getValue().containsKey(ack.left)))
+                        .map(Map.Entry::getKey).toList();
+            }
+        }
+        if (otherTxns.isEmpty()) {
+            log.error(conflict);
+            return CompletableFuture.failedFuture(new TransactionConflictException(conflict));
+        }
+        // The other transactions may already be committed or aborted, with the outcome not applied here yet: apply it
+        // first, then check again.
+        return FutureUtil.waitForAll(otherTxns.stream().map(pendingAckStore::applyIfTerminal).toList())
+                .handleAsync((__, e) -> {
+                    if (e != null) {
+                        log.warn()
+                                .attr("txnId", txnID)
+                                .exception(e)
+                                .log("Failed to apply the outcome of the transactions holding the messages");
+                    }
+                    return reserveIndividualAcks(pendingAckStore, txnID, positions, false);
+                }, internalPinnedExecutor).thenCompose(reserved -> reserved);
     }
 
     /**

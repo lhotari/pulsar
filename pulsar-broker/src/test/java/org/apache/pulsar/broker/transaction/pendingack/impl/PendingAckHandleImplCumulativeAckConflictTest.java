@@ -229,6 +229,60 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
     }
 
+    /** A client that retries after an abort acknowledges the messages that it still has. */
+    @Test
+    public void testNextTransactionIndividualAckAcceptedWhilePreviousAbortApplies() throws Exception {
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+        createOpenHeader(txn1);
+        handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(m0, 0), MutablePair.of(m1, 0)))
+                .get(10, TimeUnit.SECONDS);
+
+        endHeader(txn1, TxnState.ABORTED);
+        txnStore.publishSubscriptionEvent(SEGMENT, SUB, new TxnEvent(txn1Key, TxnState.ABORTED))
+                .get(10, TimeUnit.SECONDS);
+        assertThat(reconcileReadStarted.await(10, TimeUnit.SECONDS))
+                .as("the abort event must trigger the pending-ack reconcile").isTrue();
+
+        handle.individualAcknowledgeMessage(txn2, List.of(MutablePair.of(m0, 0), MutablePair.of(m1, 0)))
+                .get(10, TimeUnit.SECONDS);
+    }
+
+    /** The header of the other transaction is read once, and only because of the conflict. */
+    @Test
+    public void testIndividualAckOfOpenTransactionStillConflicts() throws Exception {
+        releaseReconcile.complete(null);
+        Position m0 = PositionFactory.create(3, 0);
+        Position m1 = PositionFactory.create(3, 1);
+        createOpenHeader(txn1);
+        handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(m0, 0))).get(10, TimeUnit.SECONDS);
+        handle.individualAcknowledgeMessage(txn2, List.of(MutablePair.of(m1, 0))).get(10, TimeUnit.SECONDS);
+        verify(gatingStore, never()).getHeader(anyString());
+
+        assertConflict(handle.individualAcknowledgeMessage(txn2, List.of(MutablePair.of(m0, 0))));
+
+        verify(gatingStore).getHeader(anyString());
+        verify(gatingStore).getHeader(txn1Key);
+    }
+
+    @Test
+    public void testAbortKeepsPartOfBatchThatOtherTransactionAcknowledged() throws Exception {
+        LogStore log = new LogStore();
+        replaceHandle(log);
+        log.hold = true;
+        handle.individualAcknowledgeMessage(txn1, List.of(partOfBatch(0b10)));
+        handle.individualAcknowledgeMessage(txn2, List.of(partOfBatch(0b01)));
+        CompletableFuture<Void> abort = handle.abortTxn(txn1, null, 0);
+        log.awaitHeld(3);
+
+        log.release();
+        abort.get(10, TimeUnit.SECONDS);
+
+        TxnID txn3 = new TxnID(3, 0);
+        assertConflict(handle.individualAcknowledgeMessage(txn3, List.of(partOfBatch(0b01))));
+        handle.individualAcknowledgeMessage(txn3, List.of(partOfBatch(0b10))).get(10, TimeUnit.SECONDS);
+    }
+
     @Test
     public void testCumulativeAckOfOpenTransactionStillConflicts() throws Exception {
         // No reconcile to hold in this test.
@@ -749,6 +803,11 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         public CompletableFuture<Void> closeAsync() {
             return CompletableFuture.completedFuture(null);
         }
+    }
+
+    /** An ack in a batch of two messages. The bits of the acknowledged messages are 0. */
+    private static MutablePair<Position, Integer> partOfBatch(long ackSet) {
+        return MutablePair.of(AckSetStateUtil.createPositionWithAckSet(3, 0, new long[] {ackSet}), 2);
     }
 
     private static void assertConflict(CompletableFuture<Void> ack) {
