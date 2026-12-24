@@ -2074,27 +2074,99 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(values(1)).containsExactly("a", "b");
     }
 
-    /** The last segment's producer is created on the thread of its connection. Closing would block that. */
+    /** The result of a creation arrives on the thread of a connection. A callback that waits would block that. */
     @Test(dataProvider = "booleans")
-    public void anExclusiveProducerIsCreatedOnTheThreadOfTheApplication(boolean fails) throws Exception {
-        accessMode = ProducerAccessMode.Exclusive;
+    public void aResultIsDeliveredOnTheThreadOfTheApplication(boolean fails) {
         completionExecutor = Executors.newSingleThreadExecutor(task -> new Thread(task, "application"));
         when(external.getExecutor()).thenReturn(completionExecutor);
-        var creation = new CompletableFuture<Producer<String>>();
-        createSegment0With(() -> creation);
-        create(L0);
-        var thread = producer.eagerAttachInitialAsync().handle((__, failure) -> {
+        var result = new CompletableFuture<String>();
+        var thread = client.deliverToApplication(result).handle((__, failure) -> {
             assertThat(failure != null).isEqualTo(fails);
             return Thread.currentThread().getName();
         });
-        dispatchExecutor.runAll();
         assertThat(thread).isNotDone();
         if (fails) {
-            creation.completeExceptionally(new ProducerFencedException("fenced"));
+            result.completeExceptionally(new ProducerFencedException("fenced"));
         } else {
-            creation.complete(segmentProducer(0));
+            result.complete("created");
         }
         assertThat(thread).succeedsWithin(10, TimeUnit.SECONDS).isEqualTo("application");
+    }
+
+    /** The client's shutdown drops the tasks that its executors have accepted but not started. */
+    @Test
+    public void closingTheClientDeliversTheResultsThatItsExecutorDrops() {
+        ExecutorService dropsAll = mock(ExecutorService.class);
+        when(external.getExecutor()).thenReturn(dropsAll);
+        var before = client.deliverToApplication(CompletableFuture.completedFuture("before"));
+        verify(dropsAll).execute(any());
+        assertThat(before).isNotDone();
+        client.closeAsync();
+        assertThat(before).succeedsWithin(10, TimeUnit.SECONDS).isEqualTo("before");
+        assertThat(client.deliverToApplication(CompletableFuture.completedFuture("after")))
+                .succeedsWithin(10, TimeUnit.SECONDS).isEqualTo("after");
+    }
+
+    /** The lookup of the layout ends after the client has closed the producers that it knew. */
+    @Test
+    public void aProducerThatComesAfterTheClientHasClosedIsClosed() {
+        accessMode = ProducerAccessMode.WaitForExclusive;
+        createSegment0With(CompletableFuture::new);
+        create(L0);
+        client.closeAsync();
+        assertThat(client.registerProducer(producer)).isFalse();
+        assertThat(producer.closeAsync()).isCompleted();
+        assertThat(producer.eagerAttachInitialAsync()).isCompletedExceptionally();
+    }
+
+    /** The send timeout wins the race with the answer that ends the segment's producer. */
+    @Test
+    public void aProducerThatEndsAfterTheTimeoutOfItsLastSendIsReplaced() {
+        create(L0, 1000);
+        var a = send(KEY_A, "a");
+        applyLayout(L1, L0);
+        applyLayout(L0, L1);
+        fire(sendTimeouts.get(0));
+        dispatchExecutor.runAll();
+        assertTimedOut(a);
+        assertThat(closes).isEmpty();
+        complete(0, new TopicTerminatedException("sealed"));
+        assertThat(closes).containsExactly(0L);
+
+        var b = send(KEY_A, "b");
+        assertThat(values(0)).containsExactly("a", "b");
+        completeAll();
+        assertThat(b).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The broker doesn't answer the close of the old producer: the send timeout ends the wait for the new one. */
+    @Test
+    public void aSendThatWaitsForTheCloseOfTheOldProducerTimesOut() {
+        producerName = "producer";
+        create(L0, 1000);
+        send(KEY_A, "a");
+        complete(0, null);
+        segmentCloseResult = new CompletableFuture<>();
+        applyLayout(L1, L0);
+        applyLayout(L0, L1);
+        sendTimeouts.clear();
+        var b = send(KEY_A, "b");
+        var flushed = producer.flushAsync();
+        assertThat(flushed).isNotDone();
+        fire(sendTimeouts.get(0));
+        dispatchExecutor.runAll();
+        assertTimedOut(b);
+        assertThat(flushed).isDone();
+        assertThat(memory.currentUsage()).isZero();
+
+        // The close fails, but the broker has let the producer go.
+        segmentCloseResult.completeExceptionally(new AlreadyClosedException("closed"));
+        dispatchExecutor.runAll();
+        var c = send(KEY_A, "c");
+        assertThat(values(0)).containsExactly("a", "c");
+        completeAll();
+        assertThat(c).isCompleted();
     }
 
     /** The queue is being worked off when its segment is dropped and comes back, and waits when it's dropped again. */
