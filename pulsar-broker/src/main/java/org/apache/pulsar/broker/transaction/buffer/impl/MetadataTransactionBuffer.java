@@ -31,6 +31,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -95,7 +96,10 @@ import org.apache.pulsar.metadata.api.Stat;
  * {@link #isTxnAborted} answer correctly for as long as the data is in the segment ML, even after
  * the original {@code /txn/id/<txnId>} headers have been GC'd. The aborted records carry the txn's
  * max position via a secondary index so the TB can range-delete them when the segment ML trims its
- * older data.
+ * older data. The end of a txn stores the watermark. Publishes without a txn store it at once only when
+ * there is none, and otherwise at most once per {@link #WATERMARK_WRITE_INTERVAL_MS}: it only matters when
+ * the segment is loaded again while a txn is open, whose recovery then hides the entries published since the
+ * last write until that txn ends.
  *
  * <p><b>Recovery.</b> Load the durable watermark + aborted set; scan {@code /txn/op} for this
  * segment to discover any txns still open at the time of the previous shutdown (their first
@@ -114,11 +118,18 @@ import org.apache.pulsar.metadata.api.Stat;
 @CustomLog
 public class MetadataTransactionBuffer implements TransactionBuffer {
 
+    /** How long the watermark write for publishes without a txn waits, for those that follow. */
+    @VisibleForTesting
+    static final long WATERMARK_WRITE_INTERVAL_MS = 1000;
+
     private final PersistentTopic topic;
     private final ManagedLedger ledger;
     private final TxnMetadataStore txnStore;
     private final String segmentName;
     private final TopicTransactionBuffer.MaxReadPositionCallBack maxReadPositionCallBack;
+
+    /** Null when no executor is reachable, see {@link #scheduleAbortedGc()}. */
+    private final ScheduledExecutorService executor;
 
     private volatile long recoveryEndNs;
     private final CompletableFuture<Void> recoveryFuture = new CompletableFuture<>();
@@ -169,6 +180,14 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     private CompletableFuture<Void> stateTail = CompletableFuture.completedFuture(null);
 
     /**
+     * Whether a watermark write that {@link #requestWatermarkWriteLocked} asked for is scheduled or in progress.
+     * Publishes meanwhile leave the watermark to it or to the one after it. Guarded by {@link #lock}.
+     */
+    private boolean watermarkWriteRequested;
+    /** The latest scheduled watermark write. Guarded by {@link #lock}. */
+    private ScheduledFuture<?> watermarkWriteTask;
+
+    /**
      * Publishes waiting to be handed to the managed ledger, in publish order: the entry of an
      * {@link #appendBufferToTxn} goes once its op record is written and the publishes before it were
      * handed over, unless its txn was resolved meanwhile (see {@link #appendToLedgerIfOpen}).
@@ -214,6 +233,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         this.txnStore = txnStore;
         this.segmentName = topic.getName();
         this.maxReadPositionCallBack = topic.getMaxReadPositionCallBack();
+        this.executor = brokerExecutor();
         recover();
         this.abortedGcTask = scheduleAbortedGc();
     }
@@ -224,7 +244,6 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * {@link #pruneTrimmedAbortedTxns()} directly.
      */
     private ScheduledFuture<?> scheduleAbortedGc() {
-        ScheduledExecutorService executor = brokerExecutor();
         if (executor == null) {
             return null;
         }
@@ -867,6 +886,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 entry.appendFailed();
             }
             advancedTo = recomputeMaxReadPositionLocked();
+            if (advancedTo != null) {
+                // Over entries published without a txn while this txn's first position wasn't known
+                requestWatermarkWriteLocked(false);
+            }
         }
         if (advancedTo != null) {
             maxReadPositionAdvanced(advancedTo);
@@ -1031,25 +1054,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         SegmentWatermark toWrite;
         long expectedVersion;
         synchronized (lock) {
-            Position desired = maxReadPosition;
-            // Without a durable watermark, recovery-discovered open txns hold the position below the whole
-            // segment: there is nothing to store until they resolve.
-            if (deleted || !recovered || desired == null || desired.equals(PositionFactory.EARLIEST)) {
+            if (!hasWatermarkToWriteLocked()) {
                 return CompletableFuture.completedFuture(null);
             }
-            if (watermark != null
-                    && watermark.ledgerId() == desired.getLedgerId()
-                    && watermark.entryId() == desired.getEntryId()) {
-                return CompletableFuture.completedFuture(null);
-            }
-            // Only advance forward.
-            if (watermark != null) {
-                Position existing = PositionFactory.create(watermark.ledgerId(), watermark.entryId());
-                if (desired.compareTo(existing) <= 0) {
-                    return CompletableFuture.completedFuture(null);
-                }
-            }
-            toWrite = new SegmentWatermark(desired.getLedgerId(), desired.getEntryId());
+            toWrite = new SegmentWatermark(maxReadPosition.getLedgerId(), maxReadPosition.getEntryId());
             expectedVersion = watermarkVersion;
         }
         Optional<Long> expected = Optional.of(expectedVersion);
@@ -1075,6 +1083,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                                 } else {
                                     // The record was deleted (a versioned write of a missing record fails
                                     // with BadVersion too): the next CAS creates it again.
+                                    watermark = null;
                                     watermarkVersion = -1L;
                                 }
                             }
@@ -1082,6 +1091,67 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     }
                     return FutureUtil.failedFuture(cause);
                 });
+    }
+
+    /** Whether maxReadPosition is above the durable watermark. */
+    private boolean hasWatermarkToWriteLocked() {
+        // Without a durable watermark, recovery-discovered open txns hold the position below the whole segment:
+        // there is nothing to store until they resolve.
+        if (deleted || !recovered || maxReadPosition == null || maxReadPosition.equals(PositionFactory.EARLIEST)) {
+            return false;
+        }
+        return watermark == null || maxReadPosition.compareTo(
+                PositionFactory.create(watermark.ledgerId(), watermark.entryId())) > 0;
+    }
+
+    /**
+     * Has the watermark written after {@link #WATERMARK_WRITE_INTERVAL_MS} with the position of that time, unless
+     * such a write is already on its way.
+     *
+     * @param atOnceIfMissing write it now when there is no durable watermark
+     * @return whether the caller is to call {@link #writeRequestedWatermark} once it released {@link #lock}
+     */
+    private boolean requestWatermarkWriteLocked(boolean atOnceIfMissing) {
+        if (watermarkWriteRequested || closed || !hasWatermarkToWriteLocked()) {
+            return false;
+        }
+        if (atOnceIfMissing && watermark == null) {
+            watermarkWriteRequested = true;
+            return true;
+        }
+        if (executor == null) {
+            return false;
+        }
+        try {
+            watermarkWriteTask = executor.schedule(
+                    Runnables.catchingAndLoggingThrowables(this::writeRequestedWatermark),
+                    WATERMARK_WRITE_INTERVAL_MS, TimeUnit.MILLISECONDS);
+            watermarkWriteRequested = true;
+        } catch (RejectedExecutionException e) {
+            log.debug().attr("segment", segmentName).log("No watermark write, the broker is shutting down");
+        }
+        return false;
+    }
+
+    /** Not to be called with {@link #lock} held, see {@link #enqueueStateUpdate}. */
+    private void writeRequestedWatermark() {
+        Consumer<Throwable> onFailure = err -> log.warn().attr("segment", segmentName).exception(err)
+                .log("Watermark persist failed; will retry");
+        enqueueStateUpdate(() ->
+                // Not once the topic is closed: the segment's next owner may have read the watermark by then
+                FutureUtil.supplySafely(() -> closed ? CompletableFuture.<Void>completedFuture(null)
+                                : persistWatermarkIfAdvanced())
+                        .handle((__, err) -> {
+                            if (err != null) {
+                                onFailure.accept(err);
+                            }
+                            synchronized (lock) {
+                                watermarkWriteRequested = false;
+                                // For the publishes since the write began, or after it failed
+                                requestWatermarkWriteLocked(false);
+                            }
+                            return null;
+                        }), onFailure);
     }
 
     // ---- maxReadPosition ---------------------------------------------------
@@ -1183,16 +1253,17 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             return;
         }
         Position advancedTo;
+        boolean writeWatermark;
         synchronized (lock) {
             advancedTo = recomputeMaxReadPositionLocked();
+            writeWatermark = requestWatermarkWriteLocked(true);
         }
         if (advancedTo != null) {
             maxReadPositionAdvanced(advancedTo);
         }
-        // Persist the new watermark if it advanced as a result of the non-txn append.
-        enqueueStateUpdate(this::persistWatermarkIfAdvanced,
-                err -> log.warn().attr("segment", segmentName).exception(err)
-                        .log("Watermark persist on normal publish failed; will retry"));
+        if (writeWatermark) {
+            writeRequestedWatermark();
+        }
         // Ignored by the topic when the position is above maxReadPosition, so it comes after the recomputation
         topic.updateLastDispatchablePosition(position);
     }
@@ -1207,6 +1278,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         closed = true;
         if (abortedGcTask != null) {
             abortedGcTask.cancel(false);
+        }
+        synchronized (lock) {
+            if (watermarkWriteTask != null) {
+                watermarkWriteTask.cancel(false);
+            }
         }
         closeSubscriptionQuietly();
         return CompletableFuture.completedFuture(null);
