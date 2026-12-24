@@ -159,6 +159,21 @@ public class ScenarioFilesTest {
     }
 
     @Test
+    public void theTransactionScenarioRunsOnOxiaWithTheTransactionCoordinator() {
+        ObjectNode resolved = resolve(SCENARIOS.resolve("iot-scalable-telemetry-transactions.yaml"), List.of());
+        ClusterSettings cluster = ClusterSettings.read(loader.mapper(), resolved.path("cluster"));
+        assertThat(cluster.oxiaImage()).isEqualTo(ClusterSettings.DEFAULT_OXIA_IMAGE);
+        assertThat(cluster.brokers().env()).containsEntry("transactionCoordinatorEnabled", "true");
+        JsonNode workload = loader.select(resolved, "workloads.iotTelemetry");
+        assertThat(workload.at("/applications/acknowledgmentBatch/mode").asText()).isEqualTo("transaction");
+        assertThat(workload.at("/applications/podsPerApplication").asInt())
+                .isEqualTo(workload.at("/topics/scalable/initialSegments").asInt());
+        // The other scenarios keep ZooKeeper
+        assertThat(ClusterSettings.read(loader.mapper(), resolve(SCENARIOS.resolve("iot-scalable-telemetry.yaml"),
+                List.of()).path("cluster")).oxiaImage()).isNull();
+    }
+
+    @Test
     public void theMemoryConfigurationsSetTheirOwnMemory() {
         // The configuration that a scenario extends last sets the memory, over the default of iot-telemetry-base.yaml
         String defaultMemory = brokerMemory(resolve(SCENARIOS.resolve("iot-telemetry.yaml"), List.of()));
