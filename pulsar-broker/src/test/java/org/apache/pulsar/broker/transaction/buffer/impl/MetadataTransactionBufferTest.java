@@ -39,6 +39,7 @@ import io.netty.buffer.Unpooled;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -81,6 +82,7 @@ import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -488,6 +490,65 @@ public class MetadataTransactionBufferTest {
         assertThat(tb.getOngoingTxnCount()).isOne();
         // An OPEN recovery-discovered txn is not in the aborted set.
         assertThat(tb.isTxnAborted(openTxn, PositionFactory.create(5, 0))).isFalse();
+    }
+
+    @DataProvider
+    public Object[][] recoveredTxns() {
+        return new Object[][] {{TxnState.COMMITTED, true}, {TxnState.COMMITTED, false}, {TxnState.ABORTED, true},
+                {TxnState.ABORTED, false}};
+    }
+
+    @Test(dataProvider = "recoveredTxns")
+    public void recoveryWithoutWatermark_storesNoneBeforeTheOpenTxnEnds(TxnState otherOutcome,
+                                                                        boolean openTxnFoundLast) throws Exception {
+        // Recovery finds an open txn and a terminal one whose op record is left, and no watermark, in either order.
+        // Applying the outcome of the terminal one must not store a watermark that covers the open txn's data.
+        TxnID openTxn = new TxnID(1, 1);
+        TxnID otherTxn = new TxnID(1, 2);
+        for (TxnID txn : new TxnID[] {openTxn, otherTxn}) {
+            createOpenHeader(txn);
+            txnStore.appendOp(TxnIds.toKey(txn), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        }
+        if (otherOutcome == TxnState.COMMITTED) {
+            commitTxn(otherTxn);
+        } else {
+            abortTxn(otherTxn);
+        }
+        CompletableFuture<Void> secondHeader = new CompletableFuture<>();
+        TxnMetadataStore spyStore = spy(txnStore);
+        doAnswer(inv -> secondHeader.thenCompose(__ -> txnStore.getHeader(inv.getArgument(0))))
+                .when(spyStore).getHeader(TxnIds.toKey(openTxnFoundLast ? openTxn : otherTxn));
+
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        assertThat(tb.checkIfTBRecoverCompletely()).isNotDone();
+        assertThat(tb.getMaxReadPosition()).as("during the recovery").isEqualTo(PositionFactory.EARLIEST);
+        secondHeader.complete(null);
+        tb.checkIfTBRecoverCompletely().get();
+
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.EARLIEST);
+        assertThat(tb.isTxnAborted(otherTxn, PositionFactory.create(10, 0)))
+                .isEqualTo(otherOutcome == TxnState.ABORTED);
+        // The outcome of the other txn is applied, and a plain publish doesn't store a watermark either
+        publish(tb, 1);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isEqualTo(1));
+        verify(spyStore, never()).casSegmentWatermark(any(), any(), any());
+
+        // The next load finds the same
+        MetadataTransactionBuffer reloaded = new MetadataTransactionBuffer(topic, txnStore);
+        reloaded.checkIfTBRecoverCompletely().get();
+        assertThat(reloaded.getMaxReadPosition()).isEqualTo(PositionFactory.EARLIEST);
+        commitTxn(openTxn);
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TxnIds.toKey(openTxn), TxnState.COMMITTED)).get();
+        Awaitility.await().untilAsserted(() ->
+                assertThat(reloaded.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 1)));
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getSegmentWatermark(SEGMENT).get())
+                .hasValueSatisfying(v -> assertThat(v.value()).isEqualTo(new SegmentWatermark(10, 1))));
+    }
+
+    private int writeOpsOnSegment() throws Exception {
+        List<GetResult> ops = Collections.synchronizedList(new ArrayList<>());
+        txnStore.listWritesBySegment(SEGMENT, ScanConsumer.collectInto(ops)).get();
+        return ops.size();
     }
 
     @Test

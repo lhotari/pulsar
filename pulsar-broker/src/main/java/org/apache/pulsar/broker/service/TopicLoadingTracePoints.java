@@ -41,6 +41,7 @@ public final class TopicLoadingTracePoints {
     public static final String INIT = "init";
     public static final String PRE_CREATE_COMPACTED_SUB = "pre-create-compacted-sub";
     public static final String REPLICATION = "replication";
+    public static final String TRANSACTION_BUFFER = "transaction-buffer";
     public static final String DEDUPLICATION = "deduplication";
 
     private TopicLoadingTracePoints() {

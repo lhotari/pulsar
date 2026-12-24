@@ -98,7 +98,9 @@ import org.apache.pulsar.metadata.api.Stat;
  * <p><b>Recovery.</b> Load the durable watermark + aborted set; scan {@code /txn/op} for this
  * segment to discover any txns still open at the time of the previous shutdown (their first
  * positions aren't known — the in-memory watermark stays pinned at the durable value until they
- * resolve); subscribe to the segment-event stream.
+ * resolve, or below the whole segment when there is no durable value); subscribe to the
+ * segment-event stream. Nothing is readable, and no watermark is stored, before all of those txns
+ * are known. The broker makes a segment available only once its recovery succeeded.
  *
  * <p><b>TC ordering contract.</b> There is a TOCTOU window between the header authorization read
  * and the {@code /txn/op} write: the TC may flip the header (commit or abort) in between. The op
@@ -145,8 +147,14 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     /** Version of the durable watermark record; -1 if it doesn't exist yet. */
     private long watermarkVersion = -1L;
 
-    /** Current maxReadPosition; never moves above the watermark while recovery-discovered opens exist. */
-    private Position maxReadPosition;
+    /** Whether recovery found all the txns of the segment. Guarded by {@link #lock}. */
+    private boolean recovered;
+
+    /**
+     * Current maxReadPosition. Until recovery ends, and while recovery-discovered opens exist, it's the
+     * durable watermark, or {@link PositionFactory#EARLIEST} when there is none.
+     */
+    private Position maxReadPosition = PositionFactory.EARLIEST;
 
     /**
      * Serialised chain for watermark-persist + op-record-cleanup. Each apply enqueues itself on the
@@ -189,7 +197,6 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         this.txnStore = txnStore;
         this.segmentName = topic.getName();
         this.maxReadPositionCallBack = topic.getMaxReadPositionCallBack();
-        this.maxReadPosition = ledger.getLastConfirmedEntry();
         recover();
         this.abortedGcTask = scheduleAbortedGc();
     }
@@ -320,12 +327,23 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 }));
 
         // 4. For each discovered txn, fetch its header and seed the in-memory state.
+        Map<String, TxnState> terminalTxns = new ConcurrentHashMap<>();
         opsLoad.thenCompose(__ -> {
             List<CompletableFuture<Void>> reads = new ArrayList<>();
             writeOpsByTxn.keySet().forEach(txnIdKey -> reads.add(
                     txnStore.getHeader(txnIdKey).thenAccept(opt ->
-                            applyHeaderForRecovery(txnIdKey, opt))));
+                            applyHeaderForRecovery(txnIdKey, opt, terminalTxns))));
             return FutureUtil.waitForAll(reads);
+        })
+        .thenAccept(__ -> {
+            synchronized (lock) {
+                recovered = true;
+                recomputeMaxReadPositionLocked();
+            }
+            // Terminal txns with leftover /txn/op records still need their outcome materialised and the
+            // records cleaned up. That stores the watermark, so it can only start now that all open txns
+            // are known.
+            terminalTxns.forEach(this::enqueueApplyTerminal);
         })
         .whenComplete((__, err) -> {
             if (err != null) {
@@ -334,9 +352,6 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 recoveryFuture.completeExceptionally(err);
                 return;
             }
-            synchronized (lock) {
-                recomputeMaxReadPositionLocked();
-            }
             recoveryEndNs = System.nanoTime();
             recoveryFuture.complete(null);
             // Drain any events that fired between subscribe and now.
@@ -344,7 +359,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         });
     }
 
-    private void applyHeaderForRecovery(String txnIdKey, Optional<Versioned<TxnHeader>> opt) {
+    private void applyHeaderForRecovery(String txnIdKey, Optional<Versioned<TxnHeader>> opt,
+                                        Map<String, TxnState> terminalTxns) {
         TxnState state = opt.map(v -> v.value().getState()).orElse(TxnState.ABORTED);
         synchronized (lock) {
             TxnEntry entry = new TxnEntry(state);
@@ -362,10 +378,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             }
             txns.put(txnIdKey, entry);
         }
-        // Terminal txns with leftover /txn/op records still need their outcome materialised and
-        // the records cleaned up — enqueue an apply.
         if (state.isTerminal()) {
-            enqueueApplyTerminal(txnIdKey, state);
+            terminalTxns.put(txnIdKey, state);
         }
     }
 
@@ -724,6 +738,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     }
 
     private void trackPosition(String txnIdKey, Position position) {
+        boolean advanced;
         synchronized (lock) {
             TxnEntry entry = txns.get(txnIdKey);
             // Only an OPEN, non-recovery entry tracks positions. Recovery-discovered entries pin
@@ -738,7 +753,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             if (entry.lastPosition == null || position.compareTo(entry.lastPosition) > 0) {
                 entry.lastPosition = position;
             }
-            recomputeMaxReadPositionLocked();
+            advanced = recomputeMaxReadPositionLocked();
+        }
+        if (advanced) {
+            resetLastDispatchablePosition();
         }
     }
 
@@ -797,6 +815,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         // Snapshot the entry under the lock — we need its positions / recovery flag to decide
         // what to persist.
         boolean alreadyTerminal;
+        boolean advanced = false;
         Position lastPos;
         synchronized (lock) {
             TxnEntry entry = txns.get(txnIdKey);
@@ -818,7 +837,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     abortedCount.increment();
                     abortedTxns.add(txnIdKey);
                 }
-                recomputeMaxReadPositionLocked();
+                advanced = recomputeMaxReadPositionLocked();
             } else if (newState == TxnState.ABORTED) {
                 // Idempotent path — header re-confirms ABORTED. Make sure the in-memory set holds
                 // it (e.g. after an in-memory rebuild that lost the set).
@@ -830,6 +849,9 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             // aborted txn stays there, a committed/unknown one correctly reads as visible). The
             // positions needed for the durable side-effects below were already captured above.
             txns.remove(txnIdKey);
+        }
+        if (advanced) {
+            resetLastDispatchablePosition();
         }
         if (deleted) {
             // The segment is being deleted along with its state: skip the durable side effects. Should the topic
@@ -883,7 +905,9 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         long expectedVersion;
         synchronized (lock) {
             Position desired = maxReadPosition;
-            if (deleted || desired == null) {
+            // Without a durable watermark, recovery-discovered open txns hold the position below the whole
+            // segment: there is nothing to store until they resolve.
+            if (deleted || !recovered || desired == null || desired.equals(PositionFactory.EARLIEST)) {
                 return CompletableFuture.completedFuture(null);
             }
             if (watermark != null
@@ -935,15 +959,13 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     // ---- maxReadPosition ---------------------------------------------------
 
-    private void recomputeMaxReadPositionLocked() {
+    /** Returns whether maxReadPosition moved forward. */
+    private boolean recomputeMaxReadPositionLocked() {
         Position next;
-        Position watermarkPos = (watermark == null) ? null
-                : PositionFactory.create(watermark.ledgerId(), watermark.entryId());
-
-        if (recoveryDiscoveredOpen > 0) {
-            // Pinned at the durable watermark while any recovery-discovered open txn remains:
-            // we don't know their first positions and mustn't advance past them.
-            next = watermarkPos != null ? watermarkPos : maxReadPosition;
+        if (!recovered || recoveryDiscoveredOpen > 0) {
+            // Held where recovery started while any recovery-discovered open txn remains: we don't know
+            // their first positions and mustn't advance past them.
+            next = maxReadPosition;
         } else {
             Position min = null;
             boolean anyOpen = false;
@@ -972,9 +994,20 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }
         Position prev = maxReadPosition;
         maxReadPosition = next;
-        if (next.compareTo(prev) > 0 && maxReadPositionCallBack != null) {
+        boolean advanced = next.compareTo(prev) > 0;
+        if (advanced && maxReadPositionCallBack != null) {
             maxReadPositionCallBack.maxReadPositionMovedForward(prev, next);
         }
+        return advanced;
+    }
+
+    /**
+     * Makes the topic look up its last dispatchable position again, after maxReadPosition moved over entries
+     * that were hidden. Not to be called with {@link #lock} held: the topic takes its own monitor, and then
+     * this lock to read maxReadPosition.
+     */
+    private void resetLastDispatchablePosition() {
+        topic.updateLastDispatchablePosition(null);
     }
 
     // ---- SPI surface -------------------------------------------------------
@@ -1012,7 +1045,6 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         if (isMarkerMessage) {
             return;
         }
-        topic.updateLastDispatchablePosition(position);
         synchronized (lock) {
             recomputeMaxReadPositionLocked();
             // Persist the new watermark if it advanced as a result of the non-txn append.
@@ -1023,6 +1055,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                         return null;
                     });
         }
+        // Ignored by the topic when the position is above maxReadPosition, so it comes after the recomputation
+        topic.updateLastDispatchablePosition(position);
     }
 
     @Override

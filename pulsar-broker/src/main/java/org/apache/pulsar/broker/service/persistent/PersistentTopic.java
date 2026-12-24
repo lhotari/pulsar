@@ -988,6 +988,22 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         });
     }
 
+    /**
+     * Waits until the transaction buffer of a segment topic has recovered. Before that, the buffer doesn't know which
+     * messages belong to open or aborted transactions, so the topic can't serve consumers or producers. The buffers
+     * of other topics recover while the topic is in use.
+     */
+    public CompletableFuture<Void> waitForSegmentTransactionBufferRecovery() {
+        if (!TopicName.get(topic).isSegment()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return checkIfTransactionBufferRecoverCompletely().exceptionallyCompose(ex ->
+                // Clients retry on this error, and the topic is then loaded again
+                FutureUtil.failedFuture(new BrokerServiceException.ServiceUnitNotReadyException(
+                        "Failed to recover the transaction buffer of " + topic,
+                        FutureUtil.unwrapCompletionException(ex))));
+    }
+
     @Override
     public CompletableFuture<Void> checkIfTransactionBufferRecoverCompletely() {
         return getTransactionBuffer().checkIfTBRecoverCompletely();
@@ -5174,15 +5190,14 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @Override
     public CompletableFuture<Position> getLastDispatchablePosition() {
-        if (lastDispatchablePosition != null) {
-            return CompletableFuture.completedFuture(lastDispatchablePosition);
+        // Read once: it can be reset at any time
+        Position cachedPosition = lastDispatchablePosition;
+        if (cachedPosition != null) {
+            return CompletableFuture.completedFuture(cachedPosition);
         }
-        Position lastPosition;
-        if (transactionBuffer instanceof TransactionBufferDisable) {
-            lastPosition = getLastPosition();
-        } else {
-            lastPosition = getMaxReadPosition();
-        }
+        Position maxReadPosition = getMaxReadPosition();
+        Position lastPosition = transactionBuffer instanceof TransactionBufferDisable
+                ? getLastPosition() : maxReadPosition;
         return ledger.getLastDispatchablePosition(entry -> {
             MessageMetadata md = entry.getMessageMetadata();
             if (md == null) {
@@ -5198,8 +5213,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             }
             return true;
         }, lastPosition).thenApply(position -> {
-            // Update lastDispatchablePosition to the given position
-            updateLastDispatchablePosition(position);
+            synchronized (this) {
+                // Don't keep a position found below a max read position that has moved since: the update that
+                // the transaction buffer makes after moving it may have come before this one
+                if (maxReadPosition.equals(getMaxReadPosition())) {
+                    updateLastDispatchablePosition(position);
+                }
+            }
             return position;
         });
     }

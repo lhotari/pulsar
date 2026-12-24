@@ -2831,6 +2831,9 @@ public class BrokerService implements Closeable {
                                                     persistentTopic.preCreateSubscriptionForCompactionIfNeeded()))
                                             .thenCompose(__ -> context.trace(TopicLoadingTracePoints.REPLICATION,
                                                     persistentTopic.initializeCheckReplication()))
+                                            .thenCompose(__ -> context.trace(
+                                                    TopicLoadingTracePoints.TRANSACTION_BUFFER,
+                                                    persistentTopic.waitForSegmentTransactionBufferRecovery()))
                                             .thenCompose(v -> context.trace(TopicLoadingTracePoints.DEDUPLICATION,
                                                     persistentTopic.checkDeduplicationStatus()))
                                             .thenRun(() -> {

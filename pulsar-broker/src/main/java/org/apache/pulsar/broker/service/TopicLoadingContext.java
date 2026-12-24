@@ -134,7 +134,8 @@ public class TopicLoadingContext extends LatencyTracer {
                     TopicLoadFailureReason.TIMEOUT_LOAD_TOPIC_POLICIES;
             case TopicLoadingTracePoints.OPEN_ML -> TopicLoadFailureReason.TIMEOUT_LOAD_ML;
             case TopicLoadingTracePoints.INIT, TopicLoadingTracePoints.PRE_CREATE_COMPACTED_SUB,
-                    TopicLoadingTracePoints.REPLICATION -> TopicLoadFailureReason.TIMEOUT_INIT;
+                    TopicLoadingTracePoints.REPLICATION, TopicLoadingTracePoints.TRANSACTION_BUFFER ->
+                    TopicLoadFailureReason.TIMEOUT_INIT;
             case TopicLoadingTracePoints.DEDUPLICATION -> TopicLoadFailureReason.TIMEOUT_DEDUP;
             default -> null;
         };
@@ -153,7 +154,8 @@ public class TopicLoadingContext extends LatencyTracer {
             case TopicLoadingTracePoints.TOPIC_EXISTS, TopicLoadingTracePoints.PROPERTIES ->
                     TopicLoadFailureReason.FAILED_ACCESS_METADATA_STORE;
             case TopicLoadingTracePoints.INIT, TopicLoadingTracePoints.PRE_CREATE_COMPACTED_SUB,
-                    TopicLoadingTracePoints.REPLICATION, TopicLoadingTracePoints.DEDUPLICATION ->
+                    TopicLoadingTracePoints.REPLICATION, TopicLoadingTracePoints.TRANSACTION_BUFFER,
+                    TopicLoadingTracePoints.DEDUPLICATION ->
                     TopicLoadFailureReason.FAILED_INIT;
             default -> null;
         };
