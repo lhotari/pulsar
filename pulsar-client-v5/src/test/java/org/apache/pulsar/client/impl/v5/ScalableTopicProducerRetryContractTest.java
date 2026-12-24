@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -38,6 +39,7 @@ import io.netty.util.concurrent.ScheduledFuture;
 import java.nio.ByteBuffer;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -71,6 +73,7 @@ import org.apache.pulsar.client.api.PulsarClientException.CryptoException;
 import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.PulsarClientException.TimeoutException;
+import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.auth.EncryptionKey;
 import org.apache.pulsar.client.api.v5.auth.PublicKeyProvider;
 import org.apache.pulsar.client.api.v5.schema.Schema;
@@ -297,6 +300,59 @@ public class ScalableTopicProducerRetryContractTest {
             assertThat(dispatched.result()).isCompleted();
             assertThat(harness.memory.currentUsage()).isZero();
         }
+    }
+
+    /** A recursive class: each level of nesting takes one byte, which says whether there is a next one. */
+    public static class Node {
+        public Node next;
+    }
+
+    /** The segment producer decodes the bytes to check them, and Avro reads nested records recursively. */
+    @Test(dataProvider = "transactional")
+    public void anErrorWhileTheBytesAreCheckedFailsTheSend(boolean transactional) throws Exception {
+        byte[] tooDeep = new byte[500_000];
+        Arrays.fill(tooDeep, 0, tooDeep.length - 1, (byte) 2);
+        try (var harness = new Harness(0)) {
+            configureForSegmentProducers(harness);
+            List<ConnectingProducer<?>> physical = new CopyOnWriteArrayList<>();
+            doAnswer(invocation -> {
+                var created = new ConnectingProducer<>(harness.v4, invocation.getArgument(0),
+                        invocation.<org.apache.pulsar.client.api.Schema<byte[]>>getArgument(1));
+                physical.add(created);
+                return CompletableFuture.completedFuture(created);
+            }).when(harness.v4).createSegmentProducerAsync(any(), any());
+            DagWatchClient watch = mock(DagWatchClient.class);
+            when(watch.topicName()).thenReturn(TOPIC);
+            ProducerConfigurationData conf = new ProducerConfigurationData();
+            conf.setTopicName(TOPIC.toString());
+            conf.setProducerName("readings");
+            conf.setSendTimeoutMs(0);
+            conf.setBatchingEnabled(false);
+            var producer = new ScalableTopicProducer<>(harness.client,
+                    Schema.autoProduceBytesOf(Schema.avro(Node.class)), conf, watch, harness.current);
+            var test = new TestTransaction();
+            Transaction txn = transactional ? test.txn : null;
+            var failed = producer.sendInternalAsync("key", tooDeep, null, null, null, null, null, null, txn);
+            assertThat(failed).failsWithin(10, TimeUnit.SECONDS).withThrowableThat()
+                    .havingCause().isInstanceOf(PulsarClientException.class)
+                    .withCauseInstanceOf(StackOverflowError.class);
+            assertThat(harness.memory.currentUsage()).isZero();
+
+            var next = producer.sendInternalAsync("key", new byte[] {0}, null, null, null, null, null, null, null);
+            await().untilAsserted(() -> assertThat(physical.get(0).getPendingQueueSize()).isEqualTo(1));
+            if (transactional) {
+                assertThat(test.txn.async().commit()).failsWithin(10, TimeUnit.SECONDS).withThrowableThat()
+                        .havingCause().isInstanceOf(PulsarClientException.TransactionConflictException.class);
+            }
+            assertThat(producer.closeAsync()).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(next).isCompletedExceptionally();
+            assertThat(harness.memory.currentUsage()).isZero();
+        }
+    }
+
+    @DataProvider(name = "transactional")
+    public Object[][] transactional() {
+        return new Object[][] {{false}, {true}};
     }
 
     @Test
@@ -772,6 +828,21 @@ public class ScalableTopicProducerRetryContractTest {
 
     private static ProducerImpl<String> remoteKeyProducer(Harness harness, PublicKeyProvider provider,
                                                          Consumer<MessageMetadata> onEncrypt) {
+        configureForSegmentProducers(harness);
+        ProducerConfigurationData encrypted = new ProducerConfigurationData();
+        encrypted.setTopicName(harness.current.activeSegments().get(0).attachTopicName());
+        encrypted.setProducerName("remote-key-fixture");
+        encrypted.setBatchingEnabled(false);
+        encrypted.setSendTimeoutMs(0);
+        encrypted.setMemoryLimitAdmittedUpstream(true);
+        encrypted.setEncryptionKeys(Set.of("remote-key"));
+        encrypted.setCryptoKeyReader(CryptoKeyReaderAdapter.forProducer(provider));
+        encrypted.setMessageCrypto(new RemoteKeyCrypto(onEncrypt));
+        return new ConnectingProducer<>(harness.v4, encrypted, org.apache.pulsar.client.api.Schema.STRING);
+    }
+
+    /** What a real v4 producer needs from the client to accept sends without a broker. */
+    private static void configureForSegmentProducers(Harness harness) {
         ClientConfigurationData clientConf = new ClientConfigurationData();
         clientConf.setStatsIntervalSeconds(0);
         ConnectionPool connections = mock(ConnectionPool.class);
@@ -784,16 +855,6 @@ public class ScalableTopicProducerRetryContractTest {
         when(harness.v4.getConnection(anyString(), anyInt())).thenReturn(new CompletableFuture<>());
         doReturn(keyRotation).when(eventLoops)
                 .scheduleWithFixedDelay(any(Runnable.class), anyLong(), anyLong(), any());
-        ProducerConfigurationData encrypted = new ProducerConfigurationData();
-        encrypted.setTopicName(harness.current.activeSegments().get(0).attachTopicName());
-        encrypted.setProducerName("remote-key-fixture");
-        encrypted.setBatchingEnabled(false);
-        encrypted.setSendTimeoutMs(0);
-        encrypted.setMemoryLimitAdmittedUpstream(true);
-        encrypted.setEncryptionKeys(Set.of("remote-key"));
-        encrypted.setCryptoKeyReader(CryptoKeyReaderAdapter.forProducer(provider));
-        encrypted.setMessageCrypto(new RemoteKeyCrypto(onEncrypt));
-        return new ConnectingCryptoProducer(harness.v4, encrypted);
     }
 
     private static void assertRetryExhausted(CompletableFuture<?> send, Throwable terminated) {
@@ -1086,10 +1147,10 @@ public class ScalableTopicProducerRetryContractTest {
     }
 
     /** A connecting V4 producer accepts queued sends before it has a broker connection. */
-    private static final class ConnectingCryptoProducer extends ProducerImpl<String> {
-        ConnectingCryptoProducer(PulsarClientImpl client, ProducerConfigurationData conf) {
-            super(client, conf.getTopicName(), conf, new CompletableFuture<>(), 0,
-                    org.apache.pulsar.client.api.Schema.STRING, null, Optional.empty());
+    private static final class ConnectingProducer<V> extends ProducerImpl<V> {
+        ConnectingProducer(PulsarClientImpl client, ProducerConfigurationData conf,
+                           org.apache.pulsar.client.api.Schema<V> schema) {
+            super(client, conf.getTopicName(), conf, new CompletableFuture<>(), 0, schema, null, Optional.empty());
             // The fixture stops lookup at a pending future. Model the normal Connecting state,
             // which is explicitly accepted by ProducerImpl's real send/encryption path.
             assertThat(changeToConnecting()).isTrue();

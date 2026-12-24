@@ -1163,34 +1163,36 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                     }
                     queuedSend.dispatching = true;
                     try {
+                        org.apache.pulsar.client.api.TypedMessageBuilder<T> message;
+                        try {
+                            message = buildV4Message(producer, queuedSend);
+                        } catch (Throwable e) {
+                            failHandOver(queuedSend, routedSegmentId, e);
+                            return;
+                        }
+                        // Last, as building the message can run user code and take a while.
+                        if (queuedSend.finished.get() || failIfUpToFailed(queuedSend)) {
+                            return;
+                        }
+                        if (queued.target.dropped) {
+                            onSendFailure(queuedSend, routedSegmentId,
+                                    new SegmentNotActiveException(routedSegmentId), false);
+                            return;
+                        }
+                        if (isShuttingDown()) {
+                            finish(queuedSend, null,
+                                    new PulsarClientException.AlreadyClosedException("Producer already closed"));
+                            return;
+                        }
+                        // take() claimed this dispatch. Do not serialize v4/user/crypto code
+                        // with finish: timeout must not wait for the handoff to return. If it
+                        // ends the send now, an already claimed handoff cannot be recalled.
                         CompletableFuture<org.apache.pulsar.client.api.MessageId> ackFuture;
                         try {
-                            var message = buildV4Message(producer, queuedSend);
-                            // Last, as building the message can run user code and take a while.
-                            if (queuedSend.finished.get() || failIfUpToFailed(queuedSend)) {
-                                return;
-                            }
-                            if (queued.target.dropped) {
-                                onSendFailure(queuedSend, routedSegmentId,
-                                        new SegmentNotActiveException(routedSegmentId), false);
-                                return;
-                            }
-                            // take() claimed this dispatch. Do not serialize v4/user/crypto code
-                            // with finish: timeout must not wait for the handoff to return. If it
-                            // ends the send now, an already claimed handoff cannot be recalled.
-                            ackFuture = isShuttingDown() ? null : queuedSend.registeredTxn == null
-                                    ? message.sendAsync()
+                            ackFuture = queuedSend.registeredTxn == null ? message.sendAsync()
                                     : ((TypedMessageBuilderImpl<T>) message).sendWithRegisteredTopicAsync();
-                            if (ackFuture == null) {
-                                finish(queuedSend, null,
-                                        new PulsarClientException.AlreadyClosedException("Producer already closed"));
-                                return;
-                            }
                         } catch (Throwable e) {
-                            // Only this send fails; the chain stays healthy for the sends behind it. Also for an
-                            // Error, such as one from a key/value schema, which encodes the value here: the send
-                            // was taken from the queue, so nothing else would fail it.
-                            onSendFailure(queuedSend, routedSegmentId, e, isMessageRejected(e));
+                            failHandOver(queuedSend, routedSegmentId, e);
                             return;
                         }
                         if (afterV4EnqueueHook != null) {
@@ -1259,6 +1261,15 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             failIfUpToFailed(send);
         });
         return true;
+    }
+
+    /**
+     * Fail a send whose message couldn't be built or handed to the segment's producer. An {@code Error} too, such as
+     * a stack overflow while the v4 producer checks the bytes of an {@code AUTO_PRODUCE_BYTES} schema: the send was
+     * taken from the queue, so nothing else would fail it. The segment stays usable for the sends behind it.
+     */
+    private void failHandOver(PendingSend<T> send, long segmentId, Throwable failure) {
+        onSendFailure(send, segmentId, failure, isMessageRejected(failure));
     }
 
     private boolean isUpToFailed(PendingSend<T> send) {
