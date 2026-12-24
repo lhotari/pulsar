@@ -43,6 +43,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import lombok.Getter;
 import org.apache.bookkeeper.client.api.BKException;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -89,6 +90,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
      * Each open transaction keeps its own positions, ack sets and batch sizes. The merged mask in
      * {@link #individualAckPositions} may be pruned before the transaction finishes. The position used as
      * the key holds the transaction's ack set, which is updated in place for subsequent acks of the same batch.
+     * It is a copy if it has an ack set: the record of a request is written after its acks were added here.
      * <p>
      * All mutations, including store replay on {@link #internalPinnedExecutor}, must hold the handle's
      * monitor because the cursor reset callback iterates both maps on another thread.
@@ -276,9 +278,26 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             return;
         }
 
+        List<MutablePair<Position, Integer>> acks = withoutPartsOfWholeMessages(positions);
         completeOnPinnedExecutor(readyStore().thenCompose(pendingAckStore ->
-                reserveIndividualAcks(pendingAckStore, txnID, positions, true).thenCompose(__ ->
-                        pendingAckStore.appendIndividualAck(txnID, positions))), completableFuture);
+                reserveIndividualAcks(pendingAckStore, txnID, acks, true).thenCompose(__ ->
+                        pendingAckStore.appendIndividualAck(txnID, acks))), completableFuture);
+    }
+
+    /**
+     * Removes the acks of parts of a message that the same request acknowledges as a whole, so that they are neither
+     * added to the pending acks nor recorded.
+     */
+    private static List<MutablePair<Position, Integer>> withoutPartsOfWholeMessages(
+            List<MutablePair<Position, Integer>> positions) {
+        long wholeCount = positions.stream().filter(ack -> getAckSetArrayOrNull(ack.left) == null).count();
+        if (wholeCount == 0 || wholeCount == positions.size()) {
+            return positions;
+        }
+        Set<Position> wholeMessages = positions.stream().filter(ack -> getAckSetArrayOrNull(ack.left) == null)
+                .map(MutablePair::getLeft).collect(Collectors.toSet());
+        return positions.stream().filter(ack -> getAckSetArrayOrNull(ack.left) == null
+                || !wholeMessages.contains(ack.left)).toList();
     }
 
     /**
@@ -993,31 +1012,37 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
         var txnAcks = individualAckOfTransaction.computeIfAbsent(txnID, txn -> new HashMap<>());
         for (MutablePair<Position, Integer> ack : positions) {
-            MutablePair<Position, Integer> previous = txnAcks.putIfAbsent(ack.left, ack);
-            if (previous != null && getAckSetArrayOrNull(ack.left) != null) {
+            MutablePair<Position, Integer> previous = txnAcks.get(ack.left);
+            if (previous == null) {
+                MutablePair<Position, Integer> own = copyIfPartOfBatch(ack);
+                // The commit reads the ack set from the key, so it must be the position that later acks are merged into
+                txnAcks.put(own.left, own);
+            } else if (getAckSetArrayOrNull(previous.left) != null && getAckSetArrayOrNull(ack.left) != null) {
                 andAckSet(previous.left, ack.left);
             }
             mergeIndividualAckPosition(individualAckPositions, ack);
         }
     }
 
+    /** Acks of other parts of the batch are merged into the copy, which must not change the position of a request. */
+    private static MutablePair<Position, Integer> copyIfPartOfBatch(MutablePair<Position, Integer> ack) {
+        long[] ackSet = getAckSetArrayOrNull(ack.left);
+        return ackSet == null ? ack : MutablePair.of(createPositionWithAckSet(ack.left.getLedgerId(),
+                ack.left.getEntryId(), Arrays.copyOf(ackSet, ackSet.length)), ack.right);
+    }
+
+    /**
+     * Merges an ack into the acks of all transactions. If there is an ack of the whole message and one of a part of it,
+     * the first one stays. Only records of older versions have both.
+     */
     private static void mergeIndividualAckPosition(Map<Position, MutablePair<Position, Integer>> positions,
                                                    MutablePair<Position, Integer> ack) {
-        Position position = ack.left;
-        long[] ackSet = getAckSetArrayOrNull(position);
-        if (ackSet == null) {
-            positions.putIfAbsent(position, ack);
-            return;
-        }
-        MutablePair<Position, Integer> merged = positions.get(position);
+        MutablePair<Position, Integer> merged = positions.get(ack.left);
         if (merged == null) {
-            // Merging another transaction's indexes must not change the mask this transaction commits.
-            Position copy = createPositionWithAckSet(position.getLedgerId(), position.getEntryId(),
-                    Arrays.copyOf(ackSet, ackSet.length));
-            positions.put(position, MutablePair.of(copy, ack.right));
-        } else {
+            positions.put(ack.left, copyIfPartOfBatch(ack));
+        } else if (getAckSetArrayOrNull(merged.left) != null && getAckSetArrayOrNull(ack.left) != null) {
             merged.setRight(ack.right);
-            andAckSet(merged.left, position);
+            andAckSet(merged.left, ack.left);
         }
     }
 
@@ -1069,9 +1094,10 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                     return;
                 }
 
-                if (individualAckPositions != null
-                        && individualAckPositions.containsKey(position) && isAckSetOverlap(
-                        getAckSetArrayOrNull(individualAckPositions.get(position).getLeft()), ackSetOverlap)) {
+                MutablePair<Position, Integer> pending =
+                        individualAckPositions != null ? individualAckPositions.get(position) : null;
+                long[] pendingAckSet = pending != null ? getAckSetArrayOrNull(pending.getLeft()) : null;
+                if (pending != null && (pendingAckSet == null || isAckSetOverlap(pendingAckSet, ackSetOverlap))) {
                     return;
                 }
             } else {

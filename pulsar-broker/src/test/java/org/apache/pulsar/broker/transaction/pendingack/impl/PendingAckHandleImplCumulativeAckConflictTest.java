@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
@@ -41,14 +42,12 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
 import java.util.stream.Stream;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
@@ -72,7 +71,6 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.transaction.common.exception.TransactionConflictException;
-import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -267,7 +265,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
 
     @Test
     public void testAbortKeepsPartOfBatchThatOtherTransactionAcknowledged() throws Exception {
-        LogStore log = new LogStore();
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog();
         replaceHandle(log);
         log.hold = true;
         handle.individualAcknowledgeMessage(txn1, List.of(partOfBatch(0b10)));
@@ -505,7 +503,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
     /** The coordinator can abort a transaction, after its timeout, while the record of an ack is being written. */
     @Test
     public void testAbortReleasesCumulativeAckWhoseRecordWasInProgress() throws Exception {
-        LogStore log = new LogStore();
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog();
         replaceHandle(log);
         Position m0 = PositionFactory.create(3, 0);
 
@@ -523,7 +521,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
 
     @Test
     public void testAbortReleasesIndividualAckWhoseRecordWasInProgress() throws Exception {
-        LogStore log = new LogStore();
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog();
         replaceHandle(log);
         when(subscription.getType()).thenReturn(SubType.Exclusive);
         Position m1 = PositionFactory.create(3, 1);
@@ -544,7 +542,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
 
     @Test
     public void testAckIsReservedWhileItsRecordIsWritten() throws Exception {
-        LogStore log = new LogStore();
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog();
         replaceHandle(log);
         Position m0 = PositionFactory.create(3, 0);
         Position m1 = PositionFactory.create(3, 1);
@@ -569,7 +567,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
 
     @Test
     public void testAckOfPartOfMessageThatOtherTransactionAcknowledged() throws Exception {
-        replaceHandle(new LogStore());
+        replaceHandle(new InMemoryPendingAckLog());
         handle.individualAcknowledgeMessage(txn1, List.of(MutablePair.of(PositionFactory.create(3, 1), 1)))
                 .get(10, TimeUnit.SECONDS);
 
@@ -577,10 +575,59 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
                 MutablePair.of(AckSetStateUtil.createPositionWithAckSet(3, 1, new long[] {0b10}), 2))));
     }
 
+    /** The Java client sends one position for each message of a list. The record is written after the reservation. */
+    @Test
+    public void testRecordHasTheAckSetsOfTheRequest() throws Exception {
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog();
+        replaceHandle(log);
+        MutablePair<Position, Integer> first = partOfBatch(0b10);
+        MutablePair<Position, Integer> second = partOfBatch(0b01);
+
+        handle.individualAcknowledgeMessage(txn1, List.of(first, second)).get(10, TimeUnit.SECONDS);
+
+        assertThat(AckSetStateUtil.getAckSetArrayOrNull(first.left)).containsExactly(0b10);
+        assertThat(AckSetStateUtil.getAckSetArrayOrNull(second.left)).containsExactly(0b01);
+
+        replaceHandle(log);
+        assertConflict(handle.individualAcknowledgeMessage(txn2,
+                List.of(MutablePair.of(PositionFactory.create(3, 0), 2))));
+        when(subscription.acknowledgeMessageAsync(anyList(), any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        handle.commitTxn(txn1, Map.of(), 0).get(10, TimeUnit.SECONDS);
+        verify(subscription).acknowledgeMessageAsync(argThat(positions -> positions.size() == 1
+                        && AckSetStateUtil.getAckSetArrayOrNull(positions.get(0)).length == 0),
+                eq(AckType.Individual), any());
+    }
+
+    /** Older versions wrote records of rejected acks, also for a part of a message that is pending as a whole. */
+    @Test
+    public void testReplayDropsAckOfPartOfMessageThatOtherTransactionAcknowledged() throws Exception {
+        Position m0 = PositionFactory.create(3, 0);
+        handle.handleIndividualAckRecover(txn1, List.of(MutablePair.of(m0, 2)));
+        handle.handleIndividualAckRecover(txn2, List.of(partOfBatch(0b10)));
+
+        handle.handleAbort(txn2, AckType.Individual);
+
+        assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(m0);
+        handle.handleAbort(txn1, AckType.Individual);
+        assertThat(handle.getIndividualAckPositions()).isEmpty();
+    }
+
+    /** Older versions recorded this, although they failed to apply it. */
+    @Test
+    public void testReplayOfWholeMessageAndPartInOneRecord() throws Exception {
+        Position batch = PositionFactory.create(3, 0);
+        handle.handleIndividualAckRecover(txn1, List.of(MutablePair.of(batch, 2), partOfBatch(0b10)));
+
+        assertThat(AckSetStateUtil.getAckSetArrayOrNull(handle.getPositionInPendingAck(batch))).isNull();
+        handle.handleAbort(txn1, AckType.Individual);
+        assertThat(handle.getIndividualAckPositions()).isEmpty();
+    }
+
     @Test
     public void testAcksQueuedDuringFailedReplayAreRejected() throws Exception {
         CompletableFuture<PendingAckHandleImpl> replaying = new CompletableFuture<>();
-        LogStore log = new LogStore() {
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog() {
             @Override
             public void replayAsync(PendingAckHandleImpl handle, ExecutorService executor) {
                 replaying.complete(handle);
@@ -616,7 +663,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
     /** The transaction that the rejected acks were in conflict with is aborted, so nothing of either is left. */
     @Test
     public void testRejectedAckIsNotRestored() throws Exception {
-        LogStore log = new LogStore();
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog();
         replaceHandle(log);
         when(subscription.getType()).thenReturn(SubType.Exclusive);
         Position m0 = PositionFactory.create(3, 0);
@@ -642,7 +689,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
      */
     @Test
     public void testReplayAppliesCommittedAckAfterRejectedOne() throws Exception {
-        LogStore log = new LogStore();
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog();
         replaceHandle(log);
         Position m0 = PositionFactory.create(3, 0);
         Position m2 = PositionFactory.create(3, 2);
@@ -669,7 +716,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
     /** It isn't known whether the record exists, so the acks stay reserved until the end of the transaction. */
     @Test
     public void testAbortReleasesAcksWhoseRecordsFailed() throws Exception {
-        LogStore log = new LogStore();
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog();
         replaceHandle(log);
         when(subscription.getType()).thenReturn(SubType.Exclusive);
         Position m0 = PositionFactory.create(3, 0);
@@ -700,7 +747,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
      */
     @Test
     public void testReplayReleasesRejectedAckOfAbortedTransaction() throws Exception {
-        LogStore log = new LogStore();
+        InMemoryPendingAckLog log = new InMemoryPendingAckLog();
         replaceHandle(log);
         Position m0 = PositionFactory.create(3, 0);
         Position m1 = PositionFactory.create(3, 1);
@@ -735,75 +782,6 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
     }
 
     // ---- helpers ----------------------------------------------------------
-
-    /** Replays a log of acks and marks, as the store of regular topics does, and can hold back its writes. */
-    private static class LogStore implements PendingAckStore {
-        private final List<Consumer<PendingAckHandleImpl>> records = new CopyOnWriteArrayList<>();
-        private final List<CompletableFuture<Void>> held = new CopyOnWriteArrayList<>();
-        private volatile boolean hold;
-
-        private CompletableFuture<Void> append(Consumer<PendingAckHandleImpl> replay) {
-            records.add(replay);
-            if (!hold) {
-                return CompletableFuture.completedFuture(null);
-            }
-            CompletableFuture<Void> write = new CompletableFuture<>();
-            held.add(write);
-            return write;
-        }
-
-        void awaitHeld(int count) {
-            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertThat(held).hasSize(count));
-        }
-
-        /** Completes the writes in their order. */
-        void release() {
-            hold = false;
-            held.forEach(write -> write.complete(null));
-        }
-
-        /** Fails the writes, without their records in the log. */
-        void fail(Throwable error) {
-            hold = false;
-            records.subList(records.size() - held.size(), records.size()).clear();
-            held.forEach(write -> write.completeExceptionally(error));
-        }
-
-        @Override
-        public void replayAsync(PendingAckHandleImpl handle, ExecutorService executor) {
-            executor.execute(() -> {
-                records.forEach(replay -> replay.accept(handle));
-                handle.changeToReadyState();
-                handle.completeHandleFuture();
-            });
-        }
-
-        @Override
-        public CompletableFuture<Void> appendIndividualAck(TxnID txnID,
-                                                           List<MutablePair<Position, Integer>> positions) {
-            return append(handle -> handle.handleIndividualAckRecover(txnID, positions));
-        }
-
-        @Override
-        public CompletableFuture<Void> appendCumulativeAck(TxnID txnID, Position position) {
-            return append(handle -> handle.handleCumulativeAckRecover(txnID, position));
-        }
-
-        @Override
-        public CompletableFuture<Void> appendCommitMark(TxnID txnID, AckType ackType) {
-            return append(handle -> handle.handleCommit(txnID, ackType, Map.of()));
-        }
-
-        @Override
-        public CompletableFuture<Void> appendAbortMark(TxnID txnID, AckType ackType) {
-            return append(handle -> handle.handleAbort(txnID, ackType));
-        }
-
-        @Override
-        public CompletableFuture<Void> closeAsync() {
-            return CompletableFuture.completedFuture(null);
-        }
-    }
 
     /** An ack in a batch of two messages. The bits of the acknowledged messages are 0. */
     private static MutablePair<Position, Integer> partOfBatch(long ackSet) {

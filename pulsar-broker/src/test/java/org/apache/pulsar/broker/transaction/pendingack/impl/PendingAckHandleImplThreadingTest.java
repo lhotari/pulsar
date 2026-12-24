@@ -368,7 +368,8 @@ public class PendingAckHandleImplThreadingTest {
 
     @Test(dataProvider = "replayMutations")
     public void testResetWhileReplayingIndividualAcks(PendingAckOp op) throws Exception {
-        Position first = spy(createPositionWithAckSet(5, 1, new long[]{0b10}));
+        // Without an ack set, since the handle copies a position that has one
+        Position first = spy(PositionFactory.create(5, 1));
         TxnID secondTxn = new TxnID(1, 2);
         Thread replayThread = pinnedExecutor.submit(() -> {
             handle.handleIndividualAckRecover(new TxnID(1, 1), List.of(MutablePair.of(first, 2)));
@@ -398,7 +399,7 @@ public class PendingAckHandleImplThreadingTest {
 
         handle.rebuildIndividualAckPositionsAfterReset();
         replay.get(10, TimeUnit.SECONDS);
-        assertThat(getAckSetArrayOrNull(handle.getPositionInPendingAck(first))).containsExactly(0b10L);
+        assertThat(handle.getPositionInPendingAck(first)).isSameAs(first);
         if (op == PendingAckOp.ABORT) {
             assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 1));
         } else {
