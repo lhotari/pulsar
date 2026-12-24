@@ -38,6 +38,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.Position;
@@ -338,6 +339,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
             CompletableFuture<Boolean> migrationCheck = subscription.isSubscriptionMigrated()
                     ? isClusterMigrationEnabled(brokerService.getPulsar(), topic)
                     : CompletableFuture.completedFuture(false);
+            AtomicReference<Consumer> created = new AtomicReference<>();
             migrationCheck.thenCompose(migrated -> {
                 if (migrated) {
                     // Roll back the subscribe usage count through the failure path. ServerCnx redirects the
@@ -347,6 +349,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 Consumer consumer = new Consumer(subscription, subType, topic, consumerId, priorityLevel, consumerName,
                         false, cnx, cnx.getAuthRole(), metadata, readCompacted, keySharedMeta, MessageId.latest,
                         DEFAULT_CONSUMER_EPOCH, schemaType, consumerInstanceId);
+                created.set(consumer);
                 return addConsumerToSubscription(subscription, consumer).thenRun(() -> {
                     if (!cnx.isActive()) {
                         try {
@@ -402,7 +405,10 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                             .log("Failed to subscribe");
                 }
 
-                decrementUsageCount();
+                // Its removal from the subscription may have uncounted the consumer already.
+                if (created.get() == null || created.get().releaseUsageCount()) {
+                    decrementUsageCount();
+                }
                 future.completeExceptionally(throwable);
                 return null;
             });

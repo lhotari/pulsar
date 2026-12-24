@@ -104,8 +104,8 @@ public class NonPersistentDispatcherMultipleConsumers extends AbstractDispatcher
 
     @Override
     public synchronized void removeConsumer(Consumer consumer) throws BrokerServiceException {
-        if (consumerSet.removeAll(consumer) == 1) {
-            removeConsumerFromList(consumer);
+        if (removeConsumerInstance(consumer)) {
+            removeConsumerInstanceFromList(consumer);
             log.info().attr("consumer", consumer).log("Removed consumer");
             if (consumerList.isEmpty()) {
                 if (closeFuture != null) {

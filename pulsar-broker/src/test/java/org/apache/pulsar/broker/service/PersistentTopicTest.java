@@ -118,6 +118,7 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherMultipleConsumers;
 import org.apache.pulsar.broker.service.persistent.GeoPersistentReplicator;
 import org.apache.pulsar.broker.service.persistent.PersistentDispatcherMultipleConsumers;
@@ -886,6 +887,54 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
                 .isInstanceOf(ExecutionException.class);
         assertThat(removed.get()).isEqualTo(1);
         Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
+    }
+
+    @DataProvider
+    public Object[][] replacements() {
+        return new Object[][]{{true, SubType.Exclusive}, {true, SubType.Failover}, {false, SubType.Failover},
+                {false, SubType.Shared}, {false, SubType.Key_Shared}};
+    }
+
+    /** A replacement equals the consumer it replaces: same consumer ID and client address. */
+    @Test(dataProvider = "replacements")
+    public void testLateCloseLeavesTheReplacement(boolean persistent, SubType subType) throws Exception {
+        Topic topic = persistent ? new PersistentTopic(successTopicName, ledgerMock, brokerService)
+                : new NonPersistentTopic("non-persistent://prop/ns-abc/successTopic", brokerService);
+        topic.initialize().get(30, TimeUnit.SECONDS);
+        // Keeps the subscription alive while the other consumer is away.
+        int others = subType == SubType.Exclusive ? 0 : 1;
+        if (others > 0) {
+            subscribe(topic, subType, 2);
+        }
+        Consumer consumer = subscribe(topic, subType, 1);
+        consumer.close();
+        Consumer replacement = subscribe(topic, subType, 1);
+        assertThat(replacement).isEqualTo(consumer);
+
+        try {
+            consumer.close();
+        } catch (BrokerServiceException expected) {
+            // A single-active dispatcher says that it doesn't have the consumer.
+        }
+        Subscription subscription = topic.getSubscription(successSubName);
+        assertThat(subscription.getConsumers()).anyMatch(attached -> attached == replacement);
+        if (subscription.getDispatcher() instanceof StickyKeyDispatcher dispatcher) {
+            assertThat(dispatcher.getSelector().getConsumerKeyHashRanges()).containsKey(replacement);
+        }
+        assertThat(((AbstractTopic) topic).currentUsageCount()).isEqualTo(others + 1);
+
+        replacement.close();
+        assertThat(((AbstractTopic) topic).currentUsageCount()).isEqualTo(others);
+    }
+
+    private Consumer subscribe(Topic topic, SubType subType, long consumerId) throws Exception {
+        return topic.subscribe(SubscriptionOption.builder().cnx(serverCnx)
+                .subscriptionName(successSubName).consumerId(consumerId).subType(subType)
+                .consumerName("consumer-" + consumerId).isDurable(topic instanceof PersistentTopic)
+                .metadata(Collections.emptyMap()).initialPosition(InitialPosition.Latest)
+                .subscriptionProperties(Optional.empty())
+                .keySharedMeta(new KeySharedMeta().setKeySharedMode(KeySharedMode.AUTO_SPLIT))
+                .build()).get(30, TimeUnit.SECONDS);
     }
 
     /** A start message ID of a type that the non-durable subscribe doesn't take makes it throw. */
