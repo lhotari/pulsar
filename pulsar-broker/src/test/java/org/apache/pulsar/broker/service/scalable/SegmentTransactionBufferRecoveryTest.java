@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
@@ -224,6 +225,8 @@ public class SegmentTransactionBufferRecoveryTest extends V5ClientBaseTest {
         getPulsar().setTransactionBufferProvider(origin -> origin.getName().equals(segment)
                 ? new MetadataTransactionBuffer((PersistentTopic) origin, counted)
                 : originalProvider.newTransactionBuffer(origin));
+        // The segment is loaded already, with the original provider
+        admin.namespaces().unload(getNamespace());
         long started = System.nanoTime();
         try (Producer<String> producer = client.newProducer(Schema.string()).topic(topic).create()) {
             for (int i = 0; i < messages; i++) {
@@ -238,6 +241,7 @@ public class SegmentTransactionBufferRecoveryTest extends V5ClientBaseTest {
                 .hasValueSatisfying(stored -> assertThat(PositionFactory.create(stored.value().ledgerId(),
                         stored.value().entryId())).isEqualTo(last)));
         long seconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started);
+        verify(counted, atLeastOnce()).casSegmentWatermark(any(), any(), any());
         verify(counted, atMost((int) seconds + 2)).casSegmentWatermark(any(), any(), any());
 
         Transaction open = client.newTransaction();
