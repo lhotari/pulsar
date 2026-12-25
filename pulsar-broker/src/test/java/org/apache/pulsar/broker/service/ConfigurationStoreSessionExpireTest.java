@@ -26,6 +26,7 @@ import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
@@ -65,14 +66,16 @@ public class ConfigurationStoreSessionExpireTest extends CanReconnectZKClientPul
                 MetadataStoreConfig.builder().build());
         NamespaceResources otherResources = new NamespaceResources(otherStore, 30);
 
-        changeUntilTopicTakesIt(otherResources, namespace, topic, 100);
+        // No notification of this change may be outstanding when the session expires
+        setMaxConsumers(otherResources, namespace, 100);
+        Awaitility.await().untilAsserted(() -> assertMaxConsumersBetween(topic, 100, 100));
 
         ZKMetadataStore source = (ZKMetadataStore)
                 ((DualMetadataStore) pulsar.getConfigurationMetadataStore()).getSourceStore();
         long sessionId = source.getZkSessionId();
         brokerConfigZk.expireSession(sessionId);
         Awaitility.await().atMost(Duration.ofSeconds(30)).ignoreExceptions().until(() ->
-                source.getZkSessionId() != sessionId && source.exists("/admin/policies/" + namespace).get());
+                source.getZkSessionId() != sessionId && source.get("/admin/policies/" + namespace).get().isPresent());
 
         changeUntilTopicTakesIt(otherResources, namespace, topic, 200);
     }
@@ -84,12 +87,20 @@ public class ConfigurationStoreSessionExpireTest extends CanReconnectZKClientPul
         Awaitility.await().atMost(Duration.ofSeconds(20)).pollInterval(Duration.ofSeconds(1)).untilAsserted(() -> {
             // The value of the previous attempt had a second to arrive
             int previous = value.getAndIncrement();
-            resources.setPolicies(namespace, policies -> {
-                policies.max_consumers_per_topic = previous + 1;
-                return policies;
-            });
-            assertThat(topic.getHierarchyTopicPolicies().getMaxConsumerPerTopic().get()).isBetween(
-                    firstValue + 1, previous + 1);
+            setMaxConsumers(resources, namespace, previous + 1);
+            assertMaxConsumersBetween(topic, firstValue + 1, previous + 1);
         });
+    }
+
+    private static void setMaxConsumers(NamespaceResources resources, NamespaceName namespace, int value)
+            throws MetadataStoreException {
+        resources.setPolicies(namespace, policies -> {
+            policies.max_consumers_per_topic = value;
+            return policies;
+        });
+    }
+
+    private static void assertMaxConsumersBetween(AbstractTopic topic, int first, int last) {
+        assertThat(topic.getHierarchyTopicPolicies().getMaxConsumerPerTopic().get()).isBetween(first, last);
     }
 }

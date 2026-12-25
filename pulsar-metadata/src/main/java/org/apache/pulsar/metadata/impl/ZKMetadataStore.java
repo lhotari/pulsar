@@ -95,6 +95,8 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
             throws MetadataStoreException {
         super(metadataStoreConfig);
 
+        ZooKeeper newZooKeeper = null;
+        ZKSessionWatcher newSessionWatcher = null;
         try {
             if (metadataURL.startsWith(ZK_SCHEME_IDENTIFIER)) {
                 this.zkConnectString = metadataURL.substring(ZK_SCHEME_IDENTIFIER.length());
@@ -105,25 +107,30 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
             this.rootPath = new ConnectStringParser(zkConnectString).getChrootPath();
 
             isZkManaged = true;
-            zkc = PulsarZooKeeperClient.newBuilder().connectString(zkConnectString)
+            newZooKeeper = PulsarZooKeeperClient.newBuilder().connectString(zkConnectString)
                     .connectRetryPolicy(new BoundExponentialBackoffRetryPolicy(100, 60_000, Integer.MAX_VALUE))
                     .allowReadOnlyMode(metadataStoreConfig.isAllowReadOnlyOperations())
                     .sessionTimeoutMs(metadataStoreConfig.getSessionTimeoutMillis())
                     .watchers(Collections.singleton(this::processSessionWatcher))
                     .configPath(metadataStoreConfig.getConfigFilePath())
                     .build();
+            zkc = newZooKeeper;
             if (enableSessionWatcher) {
-                sessionWatcher = new ZKSessionWatcher(zkc, this::receivedSessionEvent);
-            } else {
-                sessionWatcher = null;
+                newSessionWatcher = new ZKSessionWatcher(zkc, this::receivedSessionEvent);
             }
+            sessionWatcher = newSessionWatcher;
             zkc.addWatch("/", eventWatcher, AddWatchMode.PERSISTENT_RECURSIVE);
             initBatchStrategy();
         } catch (Throwable t) {
-            try {
-                super.close();
-            } catch (Exception e) {
-                t.addSuppressed(e);
+            // The caller doesn't get a store that it could close
+            for (AutoCloseable resource : Arrays.asList(newZooKeeper, newSessionWatcher, super::close)) {
+                try {
+                    if (resource != null) {
+                        resource.close();
+                    }
+                } catch (Exception e) {
+                    t.addSuppressed(e);
+                }
             }
             throw new MetadataStoreException(t);
         }
