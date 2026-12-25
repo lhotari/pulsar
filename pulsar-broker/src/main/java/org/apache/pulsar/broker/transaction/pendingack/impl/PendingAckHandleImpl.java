@@ -761,9 +761,10 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         if (!hasIndividualAcks(txnId)) {
             return Collections.emptyList();
         }
-        var individualAcks = individualAckOfTransaction.get(txnId);
-        individualAckAbortCommon(txnId, individualAcks);
-        return new ArrayList<>(individualAcks.keySet());
+        Set<Position> positions = individualAckOfTransaction.get(txnId).keySet();
+        removeIndividualTransaction(txnId);
+        releaseIndividualAcks(positions);
+        return new ArrayList<>(positions);
     }
 
     @Override
@@ -889,7 +890,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     protected synchronized void handleAbort(TxnID txnID, AckType ackType) {
         clearCumulativeAck(txnID);
         if (hasIndividualAcks(txnID)) {
-            individualAckAbortCommon(txnID, individualAckOfTransaction.get(txnID));
+            replayIndividualAckAbort(txnID, individualAckOfTransaction.get(txnID));
         }
     }
 
@@ -911,15 +912,15 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
-    private void individualAckAbortCommon(TxnID txnID, Map<Position, MutablePair<Position, Integer>> currentTxn) {
-        removeIndividualTransaction(txnID);
-        for (var ack : currentTxn.entrySet()) {
-            Position position = ack.getKey();
+    /**
+     * Only for the replay. The bits of an aborted ack without a batch size stay until its end, since older versions
+     * decided about the later acks with them. A rejected ack must not be restored: a commit would acknowledge it.
+     */
+    private void replayIndividualAckAbort(TxnID txnID, Map<Position, MutablePair<Position, Integer>> currentTxn) {
+        for (Position position : currentTxn.keySet()) {
             long[] entryValueAckSet = getAckSetArrayOrNull(position);
             MutablePair<Position, Integer> merged = individualAckPositions.get(position);
-            if (entryValueAckSet != null && merged != null && (ack.getValue().right == 0 || merged.right == 0)) {
-                releaseAckWithoutBatchSize(position);
-            } else if (entryValueAckSet != null && merged != null) {
+            if (entryValueAckSet != null && merged != null) {
                 BitSetRecyclable thisBitSet =
                         BitSetRecyclable.valueOf(entryValueAckSet);
                 int batchSize = merged.right;
@@ -940,28 +941,42 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 individualAckPositions.remove(position);
             }
         }
+        removeIndividualTransaction(txnID);
     }
 
     /**
-     * Without the batch size, the bits of an aborted ack can't be told from those above the end of the batch. Such a
-     * client also repeats its earlier acks of the batch, so another transaction can have the same ones. Therefore, the
-     * merged ack is built again from the acks of the other transactions. The plain acks are left to the cursor, as
-     * after a reload.
+     * Without the batch size, the bits of an aborted ack can't be told from those above the end of the batch, and
+     * another transaction can have the same ones. Therefore, the merged acks are built again from what the cursor and
+     * the other transactions have.
      */
-    private void releaseAckWithoutBatchSize(Position position) {
-        Map<Position, MutablePair<Position, Integer>> others = new HashMap<>();
+    private void releaseIndividualAcks(Set<Position> positions) {
+        // No other transaction has a message that isn't in a batch, or the same whole batch
+        List<Position> partsOfBatches = positions.stream().filter(AckSetStateUtil::hasAckSet).toList();
+        Map<Position, MutablePair<Position, Integer>> remaining = new HashMap<>();
         for (var txnAcks : individualAckOfTransaction.values()) {
-            var ack = txnAcks.get(position);
-            if (ack != null) {
-                mergeIndividualAckPosition(others, ack);
+            for (Position position : partsOfBatches) {
+                var ack = txnAcks.get(position);
+                if (ack != null) {
+                    mergeIndividualAckPosition(remaining, ack);
+                }
             }
         }
-        // The dispatcher reads the map without the lock, so the entry is replaced in one step
-        var merged = others.get(position);
-        if (merged == null) {
-            individualAckPositions.remove(position);
-        } else {
-            individualAckPositions.put(position, merged);
+        for (Position position : partsOfBatches) {
+            long[] ackSet = persistentSubscription.getCursor().getBatchPositionAckSet(position);
+            if (ackSet != null) {
+                var merged = remaining.get(position);
+                mergeIndividualAckPosition(remaining, MutablePair.of(createPositionWithAckSet(position.getLedgerId(),
+                        position.getEntryId(), ackSet), merged == null ? 0 : merged.right));
+            }
+        }
+        for (Position position : positions) {
+            // The dispatcher reads the map without the lock, so the entry is replaced in one step
+            var merged = remaining.get(position);
+            if (merged == null) {
+                individualAckPositions.remove(position);
+            } else {
+                individualAckPositions.put(position, merged);
+            }
         }
     }
 
@@ -1090,8 +1105,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         if (merged == null) {
             positions.put(ack.left, copyIfPartOfBatch(ack));
         } else if (getAckSetArrayOrNull(merged.left) != null && getAckSetArrayOrNull(ack.left) != null) {
-            // Some clients, such as the Go client, send no batch size
-            merged.setRight(Math.max(merged.right, ack.right));
+            merged.setRight(ack.right);
             andAckSet(merged.left, ack.left);
         }
     }

@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -151,19 +152,48 @@ public class PendingAckReplayCompatibilityTest {
         reload();
     }
 
+    @DataProvider
+    public Object[][] endsOfRejectedAck() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /**
+     * Older versions kept the aborted ack of transaction 1, since transaction 2 has no batch size, and therefore
+     * rejected the ack of transaction 3. Its record is still in the log, and the client can commit in spite of that.
+     */
+    @Test(dataProvider = "endsOfRejectedAck")
+    public void testAckRejectedAfterAbortNextToAckWithoutBatchSize(boolean commit) throws Exception {
+        log.appendIndividualAck(TXN1, List.of(part(2, 0b10)));
+        log.appendIndividualAck(TXN2, List.of(part(0, 0b01)));
+        log.appendAbortMark(TXN1, AckType.Individual);
+        log.appendIndividualAck(TXN3, List.of(part(2, 0b10), Y));
+        if (commit) {
+            log.appendCommitMark(TXN3, AckType.Individual);
+        } else {
+            log.appendIndividualAck(TXN4, List.of(Y));
+            log.appendAbortMark(TXN3, AckType.Individual);
+        }
+
+        load();
+
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+        if (commit) {
+            assertThat(pending()).containsOnly(Map.entry(BATCH, "[1]"));
+        } else {
+            assertThat(commit(TXN4)).containsOnlyKeys(Y.left);
+        }
+        // The aborted ack is released after the replay
+        accept(new TxnID(0, 5), part(2, 0b10));
+    }
+
     @Test
     public void testAckAfterAbortNextToAckWithoutBatchSize() throws Exception {
         accept(TXN1, part(2, 0b10));
         accept(TXN2, part(0, 0b01));
         abort(TXN1);
         assertThat(pending()).containsOnly(Map.entry(BATCH, "[1]"));
-        accept(TXN3, part(2, 0b10), Y);
-        reject(TXN4, Y);
-        abort(TXN4);
-
-        reload();
-
-        assertThat(commit(TXN3)).containsOnlyKeys(BATCH, Y.left);
+        accept(TXN3, part(2, 0b10));
+        assertThat(commit(TXN3)).containsOnlyKeys(BATCH);
     }
 
     @Test

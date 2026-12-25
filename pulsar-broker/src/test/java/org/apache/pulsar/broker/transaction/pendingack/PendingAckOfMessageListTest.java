@@ -231,18 +231,57 @@ public class PendingAckOfMessageListTest extends TransactionTestBase {
         assertThat(receive(topic)).containsExactly("0-0", "0-1", "0-2");
     }
 
-    /** The first message was acknowledged without a transaction before. That ack stays. */
-    @Test(dataProvider = "reloads", timeOut = 60_000)
-    public void testAbortWithoutBatchSizeAfterPlainAck(boolean reload) throws Exception {
+    @DataProvider
+    public Object[][] endsOfSameMessage() {
+        return new Object[][] {{true, true, false}, {true, true, true}, {true, false, false}, {true, false, true},
+                {false, true, false}, {false, true, true}, {false, false, false}, {false, false, true}};
+    }
+
+    /** The conflict isn't noticed without the batch size, so two transactions have the first message. */
+    @Test(dataProvider = "endsOfSameMessage", timeOut = 60_000)
+    public void testEndsOfTransactionsWithSameMessage(boolean commitWithSize, boolean commitOther, boolean reload)
+            throws Exception {
         String topic = newTopic(3, 1);
+        TxnID withSize = new TxnID(0, 1_000_000);
+        TxnID withoutSize = new TxnID(0, 1_000_001);
+        acknowledge(topic, withSize, 3, 0b110);
+        acknowledge(topic, withoutSize, 0, 0b110);
+
+        end(topic, withSize, commitWithSize);
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).as("the other transaction still has it").containsExactly("0-1", "0-2");
+
+        end(topic, withoutSize, commitOther);
+        reloadIf(reload, topic);
+        assertThat(receive(topic)).isEqualTo(commitWithSize || commitOther ? List.of("0-1", "0-2")
+                : List.of("0-0", "0-1", "0-2"));
+    }
+
+    @DataProvider
+    public Object[][] plainAcksOfOtherMessage() {
+        return new Object[][] {{0, true, false}, {0, true, true}, {0, false, false}, {0, false, true},
+                {3, true, false}, {3, true, true}, {3, false, false}, {3, false, true}};
+    }
+
+    /** The first message is acknowledged without a transaction, before or after the second one with it. */
+    @Test(dataProvider = "plainAcksOfOtherMessage", timeOut = 60_000)
+    public void testAbortNextToPlainAck(int batchSize, boolean plainFirst, boolean reload) throws Exception {
+        String topic = newTopic(3, 1);
+        TxnID txn = new TxnID(0, 1_000_000);
         try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUB)
                 .subscriptionType(SubscriptionType.Shared).isAckReceiptEnabled(true)
                 .enableBatchIndexAcknowledgment(true).acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
                 .subscribe()) {
-            consumer.acknowledgeAsync(receiveAll(consumer).get(0).getMessageId()).get(10, TimeUnit.SECONDS);
+            MessageId first = receiveAll(consumer).get(0).getMessageId();
+            if (plainFirst) {
+                consumer.acknowledgeAsync(first).get(10, TimeUnit.SECONDS);
+            }
+            // A client without the batch size also repeats its earlier acks
+            acknowledge(topic, txn, batchSize, plainFirst && batchSize == 0 ? 0b100 : 0b101);
+            if (!plainFirst) {
+                consumer.acknowledgeAsync(first).get(10, TimeUnit.SECONDS);
+            }
         }
-        TxnID txn = new TxnID(0, 1_000_000);
-        acknowledge(topic, txn, 0, 0b100);
         reloadIf(reload, topic);
         assertThat(receive(topic)).containsExactly("0-2");
         end(topic, txn, false);
