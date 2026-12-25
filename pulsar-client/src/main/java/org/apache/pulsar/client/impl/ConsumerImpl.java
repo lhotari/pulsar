@@ -1543,7 +1543,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             cleanupAtClose(closeFuture, null);
         } else {
             ByteBuf cmd = Commands.newCloseConsumer(consumerId, requestId, null, null);
-            cnx.sendRequestWithId(cmd, requestId).handle((v, exception) -> {
+            sendAfterQueuedWrites(cnx, cmd, requestId).handle((v, exception) -> {
                 final ChannelHandlerContext ctx = cnx.ctx();
                 boolean ignoreException = ctx == null || !ctx.channel().isActive();
                 if (ignoreException && exception != null) {
@@ -1555,6 +1555,23 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         return compositeCloseFuture;
+    }
+
+    // Sends the request after the acks that other threads have written already. On the connection's event loop, a
+    // request is written at once, but what other threads have written may still be in the event loop's queue.
+    private CompletableFuture<ProducerResponse> sendAfterQueuedWrites(ClientCnx cnx, ByteBuf cmd, long requestId) {
+        final ChannelHandlerContext ctx = cnx.ctx();
+        if (ctx != null && ctx.executor() != null && ctx.executor().inEventLoop()) {
+            CompletableFuture<ProducerResponse> response = new CompletableFuture<>();
+            try {
+                ctx.executor().execute(() ->
+                        FutureUtil.completeAfter(response, cnx.sendRequestWithId(cmd, requestId)));
+                return response;
+            } catch (RejectedExecutionException e) {
+                log.debug().exception(e).log("The event loop has shut down, sending the request without its queue");
+            }
+        }
+        return cnx.sendRequestWithId(cmd, requestId);
     }
 
     private void cleanupAtClose(CompletableFuture<Void> closeFuture, Throwable exception) {
