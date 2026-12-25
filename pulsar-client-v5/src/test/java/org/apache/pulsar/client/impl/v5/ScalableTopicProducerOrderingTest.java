@@ -2474,6 +2474,66 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(producer.closeAsync()).isCompleted();
     }
 
+    /**
+     * As above, with an exclusive producer, which attaches to the segment by itself when it is back. That fails while
+     * "c" is about to follow "b".
+     */
+    @Test
+    public void aMessageOfASegmentThatIsBackIsSentIfTheAttachmentFailsMeanwhile() {
+        accessMode = ProducerAccessMode.Exclusive;
+        create(L0, 1000);
+        send(KEY_A, "a");
+        completeAll();
+        var creation = new CompletableFuture<Producer<String>>();
+        createSegment0With(() -> creation);
+        AtomicReference<CompletableFuture<?>> c = new AtomicReference<>();
+        whileBuilding = () -> {
+            fire(sendTimeouts.get(1));
+            applyLayout(L1, L0);
+            applyLayout(L0, L1);
+            c.set(send(KEY_A, "c"));
+            producer.currentProducerHook = () -> {
+                producer.currentProducerHook = null;
+                createSegment0With(() -> CompletableFuture.completedFuture(segmentProducer(0)));
+                creation.completeExceptionally(new ProducerBusyException("injected"));
+            };
+        };
+        assertTimedOut(send(KEY_A, "b"));
+        assertThat(creation).isCompletedExceptionally();
+        awaitValues(0, "a", "c");
+        completeAll();
+        assertThat(c.get()).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
+    /** If something goes wrong with the messages behind a hand-over, they fail, and the segment stays usable. */
+    @Test
+    public void anUnexpectedFailureFailsTheMessagesBehindAHandOver() {
+        create(L1, 0);
+        send(KEY_B, "a");
+        completeAll();
+        TransactionV5 txn = spy(new TestTransaction().txn);
+        AtomicReference<CompletableFuture<?>> c = new AtomicReference<>();
+        AtomicReference<CompletableFuture<?>> d = new AtomicReference<>();
+        whileBuilding = () -> {
+            c.set(producer.sendInternalAsync(KEY_B, "c", null, null, null, null, null, null, txn));
+            d.set(send(KEY_B, "d"));
+            doThrow(new IllegalStateException("injected")).when(txn).doneRegistration(any());
+        };
+        var b = send(KEY_B, "b");
+        for (var send : List.of(c.get(), d.get())) {
+            assertThat(send).failsWithin(0, TimeUnit.SECONDS).withThrowableThat().withStackTraceContaining("injected");
+        }
+        var e = send(KEY_B, "e");
+        assertThat(values(2)).containsExactly("a", "b", "e");
+        completeAll();
+        assertThat(b).isCompleted();
+        assertThat(e).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
     @Test
     public void aRegistrationThatCannotBeStartedFailsOnlyItsMessage() {
         create(L1, 0);

@@ -190,6 +190,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     @VisibleForTesting
     volatile Consumer<AtomicReference<?>> queuedDispatchHook;
 
+    /** Test hook, called after a segment's current producer was looked at, and before it is compared. */
+    @VisibleForTesting
+    volatile Runnable currentProducerHook;
+
     /** Test hook: how many per-segment v4 producers have been created so far. */
     @VisibleForTesting
     final AtomicInteger segmentProducersCreated = new AtomicInteger();
@@ -1309,7 +1313,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             done.complete(null);
         }
         if (pending != null) {
-            drainDispatch(segmentId, pending, producer);
+            continueDispatch(segmentId, pending, producer);
         }
     }
 
@@ -1906,7 +1910,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     private boolean producerEnded(long segmentId, org.apache.pulsar.client.api.Producer<T> producer) {
         synchronized (orderLock) {
             var current = segmentProducers.get(segmentId);
-            if (current == null || current.isCompletedExceptionally() || current.getNow(null) != producer) {
+            if (!isResult(current, producer)) {
                 return false;
             }
             current.ended = true;
@@ -2206,6 +2210,19 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         });
     }
 
+    /** Drain a queue where no future takes an exception: the queue must not stay behind without a drainer. */
+    private void continueDispatch(long segmentId, PendingDispatch<T> pending,
+                                  org.apache.pulsar.client.api.Producer<T> producer) {
+        try {
+            drainDispatch(segmentId, pending, producer);
+        } catch (Throwable failure) {
+            log.error().attr("segmentId", segmentId).exception(failure)
+                    .log("Unexpected failure while going on with the messages of a segment");
+            dropChain(segmentId, pending);
+            pending.head.completeExceptionally(failure);
+        }
+    }
+
     /** Hand the waiters of a queue to the segment producer, in order, until none is left or the queue has to wait. */
     private void drainDispatch(long segmentId, PendingDispatch<T> pending,
                                org.apache.pulsar.client.api.Producer<T> producer) {
@@ -2234,7 +2251,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                         if (waiter.queued().target.dropped) {
                             // The segment doesn't have this message or those behind it: they skip it.
                             dropped = true;
-                        } else if (!isProducerOf(segmentId, producer)) {
+                        } else if (!isResult(segmentProducers.get(segmentId), producer)) {
                             // The segment was dropped and is back: this producer is closed or will be.
                             replaced = true;
                             pending.running = false;
@@ -2295,9 +2312,14 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         }
     }
 
-    private boolean isProducerOf(long segmentId, org.apache.pulsar.client.api.Producer<T> producer) {
-        var current = segmentProducers.get(segmentId);
-        return current != null && !current.isCompletedExceptionally() && current.getNow(null) == producer;
+    /** Whether the creation of a segment's current producer, null if it has none, resulted in this producer. */
+    private boolean isResult(SegmentProducerFuture<T> current, org.apache.pulsar.client.api.Producer<T> producer) {
+        // Whether it is done comes first: the creation of a new producer can fail at any time.
+        boolean created = current != null && current.isDone() && !current.isCompletedExceptionally();
+        if (currentProducerHook != null) {
+            currentProducerHook.run();
+        }
+        return created && current.getNow(null) == producer;
     }
 
     /**
@@ -2337,7 +2359,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             pending.pause = null;
         }
         try {
-            dispatchExecutor.execute(() -> drainDispatch(segmentId, pending, pause.producer));
+            dispatchExecutor.execute(() -> continueDispatch(segmentId, pending, pause.producer));
         } catch (RejectedExecutionException e) {
             pending.head.completeExceptionally(
                     new PulsarClientException.AlreadyClosedException("Producer already closed"));
