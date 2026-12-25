@@ -110,6 +110,13 @@ public class MetadataMigrationConcurrentStartTest {
         try {
             assertThat(responses).extracting(response -> response.get(60, TimeUnit.SECONDS).getStatus())
                     .containsExactlyInAnyOrder(204, 409);
+            // It depends on how far the other start is
+            Response refused = responses.stream().map(CompletableFuture::join)
+                    .filter(response -> response.getStatus() == 409).findFirst().orElseThrow();
+            assertThat(((ErrorData) refused.getEntity()).reason).containsAnyOf(
+                    "The migration state was changed at the same time",
+                    "This process is connected to the target of another migration.",
+                    "The target isn't empty");
             assertThat(sourceStore.pendingReads.getCount()).isZero();
         } finally {
             // The migration goes on after the response. Let it end before the stores are closed.
@@ -138,14 +145,15 @@ public class MetadataMigrationConcurrentStartTest {
         try (DualMetadataStore store = new DualMetadataStore(sourceStore, MetadataStoreConfig.builder().build())) {
             when(pulsar.getLocalMetadataStore()).thenReturn(store);
             // The broker takes part in a migration that fails
-            writeState(sourceStore, new MigrationState(MigrationPhase.PREPARATION, "memory:" + UUID.randomUUID()));
+            String oldTargetUrl = "memory:" + UUID.randomUUID();
+            writeState(sourceStore, new MigrationState(MigrationPhase.PREPARATION, oldTargetUrl));
             Awaitility.await().until(store::hasTargetStore);
-            writeState(sourceStore, new MigrationState(MigrationPhase.FAILED, targetUrl));
+            writeState(sourceStore, new MigrationState(MigrationPhase.FAILED, oldTargetUrl));
             assertRefused(start(pulsar, targetUrl), "The last migration failed.");
 
             failedState = sourceStore.get(MigrationState.MIGRATION_FLAG_PATH).get().orElseThrow().getValue();
             writeState(sourceStore, MigrationState.NOT_STARTED);
-            assertRefused(start(pulsar, targetUrl), "still connected to the target of an earlier migration");
+            assertRefused(start(pulsar, targetUrl), "This process is connected to the target of another migration.");
         }
 
         // After the restart, the broker finds the state FAILED

@@ -84,7 +84,9 @@ public class MigrationCoordinator implements AutoCloseable {
             2. Restart all processes that use the source metadata store, such as brokers and bookies, because they can \
             still be connected to the old target. Wait until all of them are back. \
             3. Run 'set -v <dataVersion> %1$s {"phase":"NOT_STARTED"}' with the version from before the restarts. If \
-            it's refused, the state has changed: start over with step 1. \
+            it's refused or its result is unclear, read the state again. With FAILED, start over with step 1. With \
+            NOT_STARTED, it has been set back already: make sure that all processes were restarted before that, then \
+            start the migration. With any other phase, leave the state alone. \
             Never change the state COMPLETED, and don't delete the node. The next attempt needs an empty Oxia \
             namespace."""
             .formatted(MigrationState.MIGRATION_FLAG_PATH);
@@ -243,9 +245,9 @@ public class MigrationCoordinator implements AutoCloseable {
             }
 
             if (dualStore != null && dualStore.hasTargetStore()) {
-                throw new MigrationRefusedException("This process is still connected to the target of an earlier "
-                        + "migration. Restart all processes that use the source metadata store, such as brokers and "
-                        + "bookies, before another attempt.");
+                throw new MigrationRefusedException("This process is connected to the target of another migration."
+                        + " Check the migration status. If no migration is running, restart all processes that use the"
+                        + " source metadata store, such as brokers and bookies, before another attempt.");
             }
 
             // Check the target between the read of the state and the write on its version. Another attempt that writes
