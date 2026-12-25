@@ -153,8 +153,8 @@ public class CheckpointConsumerBuilderV5PropertiesTest {
                 }
                 return Mockito.RETURNS_DEFAULTS.answer(invocation);
             });
-            when(v4Client.getConnection(anyString()))
-                    .thenReturn(CompletableFuture.completedFuture(cnx));
+            when(v4Client.getConnectionWithLookup(anyString()))
+                    .thenReturn(DagWatchClientTest.connected(cnx));
             when(v4Client.getConnectionToServiceUrl())
                     .thenReturn(CompletableFuture.completedFuture(cnx));
             ExecutorProvider externalExecutor = mock(ExecutorProvider.class);

@@ -231,7 +231,7 @@ public class BinaryProtoLookupService implements LookupService {
                                 // Connect through proxy
                                 // The proxy answers with its backend's URL in both fields.
                                 addressFuture.complete(new LookupTopicResult(responseBrokerAddress,
-                                        socketAddress, true, "pulsar+ssl".equals(uri.getScheme())));
+                                        socketAddress, true, "pulsar+ssl".equalsIgnoreCase(uri.getScheme())));
                             } else {
                                 // Normal result with direct connection to broker
                                 addressFuture.complete(

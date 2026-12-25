@@ -34,7 +34,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.ClientCnx;
-import org.apache.pulsar.client.impl.LookupTopicResult;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.ScalableConsumerSession;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
@@ -184,7 +183,10 @@ final class ScalableConsumerClient implements ScalableConsumerSession, AutoClose
 
         DagWatchClient watch = new DagWatchClient(v4Client, topicName, createIfMissing);
         watch.start()
-                .thenCompose(layout -> connectToController(watch, layout))
+                .thenCompose(layout -> closed
+                        ? CompletableFuture.failedFuture(
+                                new PulsarClientException.AlreadyClosedException("Session closed"))
+                        : connectToController(watch, layout))
                 .whenComplete((cnx, ex) -> {
                     // Close the watch session as soon as we have the controller URL —
                     // the controller pushes assignment updates directly, so we don't
@@ -238,30 +240,24 @@ final class ScalableConsumerClient implements ScalableConsumerSession, AutoClose
 
     /**
      * Connect to the controller leader that the layout names: only the leader serves a subscribe. Behind a proxy
-     * the connection goes through the proxy, and the URL's scheme follows the proxy's connections to the brokers,
-     * which only a lookup through the proxy tells.
+     * the connection goes through the proxy, and the URL's scheme follows the proxy's connections to the brokers.
      */
     private CompletableFuture<ClientCnx> connectToController(DagWatchClient watch, ClientSegmentLayout layout) {
         String plainUrl = layout.controllerBrokerUrl();
         String tlsUrl = layout.controllerBrokerUrlTls();
         boolean proxied = watch.isUsingProxy();
-        if (plainUrl == null && tlsUrl == null) {
+        String url = null;
+        if (plainUrl != null || tlsUrl != null) {
+            boolean tls = proxied ? watch.isProxyBackendTls() : v4Client.getConfiguration().isUseTls();
+            url = tls ? tlsUrl : plainUrl;
+        }
+        if (url == null || url.isEmpty()) {
             return connectToAnyBroker(proxied);
         }
-        CompletableFuture<Boolean> useTls = proxied
-                ? v4Client.getLookup().getBroker(topicName).thenApply(LookupTopicResult::isProxyBackendTls)
-                : CompletableFuture.completedFuture(v4Client.getConfiguration().isUseTls());
-        return useTls.thenCompose(tls -> {
-            String url = tls ? tlsUrl : plainUrl;
-            if (url == null || url.isEmpty()) {
-                return connectToAnyBroker(proxied);
-            }
-            URI uri = URI.create(url);
-            InetSocketAddress address = InetSocketAddress.createUnresolved(uri.getHost(), uri.getPort());
-            int key = v4Client.getCnxPool().genRandomKeyToSelectCon();
-            return proxied ? v4Client.getProxyConnection(address, key)
-                    : v4Client.getConnection(address, address, key);
-        });
+        URI uri = URI.create(url);
+        InetSocketAddress address = InetSocketAddress.createUnresolved(uri.getHost(), uri.getPort());
+        int key = v4Client.getCnxPool().genRandomKeyToSelectCon();
+        return proxied ? v4Client.getProxyConnection(address, key) : v4Client.getConnection(address, address, key);
     }
 
     /** The leader isn't elected yet, or the broker advertises no URL of the wanted kind. */

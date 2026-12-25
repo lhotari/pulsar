@@ -19,11 +19,13 @@
 package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.channel.ChannelFuture;
@@ -35,6 +37,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.DagWatchSession;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -140,7 +143,7 @@ public class ScalableConsumerClientTest {
         ClientConfigurationData conf = new ClientConfigurationData();
         conf.setUseTls(true);
         when(v4Client.getConfiguration()).thenReturn(conf);
-        when(v4Client.getConnection(TOPIC.toString())).thenReturn(CompletableFuture.completedFuture(cnx));
+        when(v4Client.getConnectionWithLookup(TOPIC.toString())).thenReturn(DagWatchClientTest.connected(cnx));
         when(v4Client.getConnectionToServiceUrl()).thenReturn(new CompletableFuture<>());
         new ScalableConsumerClient(v4Client, TOPIC, "sub", "consumer", ScalableConsumerType.STREAM).start();
 
@@ -148,6 +151,30 @@ public class ScalableConsumerClientTest {
                 TOPIC.toString());
 
         verify(v4Client).getConnectionToServiceUrl();
+    }
+
+    @Test
+    public void testClosedSessionDoesNotConnectToTheLeader() {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        ClientCnx cnx = mock(ClientCnx.class);
+        ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+        when(ctx.writeAndFlush(any())).thenReturn(mock(ChannelFuture.class));
+        when(cnx.ctx()).thenReturn(ctx);
+        when(cnx.isSupportsScalableTopics()).thenReturn(true);
+        AtomicReference<DagWatchSession> watch = new AtomicReference<>();
+        doAnswer(invocation -> {
+            watch.set(invocation.getArgument(1));
+            return null;
+        }).when(cnx).registerDagWatchSession(anyLong(), any());
+        when(v4Client.getConnectionWithLookup(TOPIC.toString())).thenReturn(DagWatchClientTest.connected(cnx));
+        var session = new ScalableConsumerClient(v4Client, TOPIC, "sub", "consumer", ScalableConsumerType.STREAM);
+        var first = session.start();
+
+        session.close();
+        watch.get().onUpdate(new ScalableTopicDAG().setEpoch(1L), TOPIC.toString());
+
+        assertThatThrownBy(first::join).hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        verify(v4Client, never()).getConnectionToServiceUrl();
     }
 
     private static ScalableConsumerClient newSession() {

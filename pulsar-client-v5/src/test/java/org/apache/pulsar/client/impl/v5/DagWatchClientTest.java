@@ -31,6 +31,7 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
+import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -40,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.ClientCnx;
+import org.apache.pulsar.client.impl.LookupTopicResult;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
@@ -100,7 +102,7 @@ public class DagWatchClientTest {
         ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
         when(ctx.writeAndFlush(any())).thenReturn(mock(ChannelFuture.class));
         when(cnx.ctx()).thenReturn(ctx);
-        when(v4Client.getConnection(TOPIC)).thenReturn(CompletableFuture.completedFuture(cnx));
+        when(v4Client.getConnectionWithLookup(TOPIC)).thenReturn(connected(cnx));
         DagWatchClient watch = watchWithLayout(v4Client);
 
         watch.connectionClosed();
@@ -166,7 +168,7 @@ public class DagWatchClientTest {
             writeOrder.add(cmd.getType());
             return mock(ChannelFuture.class);
         });
-        when(v4Client.getConnection(TOPIC)).thenReturn(CompletableFuture.completedFuture(cnx));
+        when(v4Client.getConnectionWithLookup(TOPIC)).thenReturn(connected(cnx));
         DagWatchClient watch = new DagWatchClient(v4Client, TopicName.get(TOPIC));
 
         Thread attachThread = new Thread(watch::start, "dag-watch-attach");
@@ -278,13 +280,20 @@ public class DagWatchClientTest {
     private static Throwable startFailure(ServerError error) {
         PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
         // The broker's answer is fed in by the test: the connection never opens.
-        when(v4Client.getConnection(TOPIC)).thenReturn(new CompletableFuture<>());
+        when(v4Client.getConnectionWithLookup(TOPIC)).thenReturn(new CompletableFuture<>());
         DagWatchClient watch = new DagWatchClient(v4Client, TopicName.get(TOPIC));
         CompletableFuture<ClientSegmentLayout> start = watch.start();
 
         watch.onError(error, "rejected");
 
         return catchThrowable(start::join);
+    }
+
+    /** What a connect through a lookup that names a broker itself answers. */
+    static CompletableFuture<PulsarClientImpl.ConnectionWithLookup> connected(ClientCnx cnx) {
+        var address = InetSocketAddress.createUnresolved("broker", 6650);
+        return CompletableFuture.completedFuture(new PulsarClientImpl.ConnectionWithLookup(cnx,
+                new LookupTopicResult(address, address, false)));
     }
 
     private static void awaitUninterruptibly(CountDownLatch latch) {
