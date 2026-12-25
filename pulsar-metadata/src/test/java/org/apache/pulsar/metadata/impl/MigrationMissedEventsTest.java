@@ -46,6 +46,7 @@ import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.BaseMetadataStoreTest;
 import org.apache.pulsar.metadata.TestZKServer;
 import org.apache.pulsar.metadata.api.GetResult;
+import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -149,6 +150,11 @@ public class MigrationMissedEventsTest extends BaseMetadataStoreTest {
         private volatile CompletableFuture<Void> flagReadsReleased = CompletableFuture.completedFuture(null);
         private final AtomicInteger startedFlagReads = new AtomicInteger();
         private final AtomicInteger heldFlagReads = new AtomicInteger();
+        private final AtomicInteger startedSyncs = new AtomicInteger();
+        private final AtomicInteger heldRegistrations = new AtomicInteger();
+        private volatile CompletableFuture<Void> registrationReleased = CompletableFuture.completedFuture(null);
+        private volatile CompletableFuture<Stat> lastRegistration;
+        private final CountDownLatch participantDeleted = new CountDownLatch(1);
 
         TestStore(String url) throws Exception {
             super(url, MetadataStoreConfig.builder().sessionTimeoutMillis(20_000).build(), true);
@@ -177,10 +183,31 @@ public class MigrationMissedEventsTest extends BaseMetadataStoreTest {
                     return super.storePut(path, data, version, opts)
                             .thenCompose(__ -> super.storePut(path, data, version, opts));
                 }
+                CompletableFuture<Void> released = registrationReleased;
+                if (!released.isDone()) {
+                    lastRegistration = released.thenCompose(__ -> super.storePut(path, data, version, opts));
+                    heldRegistrations.incrementAndGet();
+                    return lastRegistration;
+                }
             }
             return path.equals(slowPath)
                     ? slowWriteReleased.thenCompose(__ -> super.storePut(path, data, version, opts))
                     : super.storePut(path, data, version, opts);
+        }
+
+        @Override
+        public CompletableFuture<Void> delete(String path, Optional<Long> version) {
+            return super.delete(path, version).whenComplete((__, error) -> {
+                if (path.startsWith(MigrationState.PARTICIPANTS_PATH + "/")) {
+                    participantDeleted.countDown();
+                }
+            });
+        }
+
+        @Override
+        public CompletableFuture<Void> sync(String path) {
+            startedSyncs.incrementAndGet();
+            return super.sync(path);
         }
 
         @Override
@@ -192,10 +219,11 @@ public class MigrationMissedEventsTest extends BaseMetadataStoreTest {
             if (failFlagReads) {
                 return CompletableFuture.failedFuture(new MetadataStoreException("Injected failure"));
             }
-            if (!flagReadsReleased.isDone()) {
+            CompletableFuture<Void> released = flagReadsReleased;
+            if (!released.isDone()) {
                 heldFlagReads.incrementAndGet();
             }
-            return flagReadsReleased.thenCompose(__ -> super.get(path, opts));
+            return released.thenCompose(__ -> super.get(path, opts));
         }
     }
 
@@ -204,6 +232,8 @@ public class MigrationMissedEventsTest extends BaseMetadataStoreTest {
         private final CountDownLatch waitingForWrite = new CountDownLatch(1);
         private static final Duration SHORT_TIMEOUT = Duration.ofSeconds(2);
         private volatile boolean shortTimeout;
+        private volatile Duration targetStoreRetryDelay;
+        private final AtomicInteger scheduledTargetStoreRetries = new AtomicInteger();
 
         Process(MetadataStore source) throws MetadataStoreException {
             super(source, MetadataStoreConfig.builder().build());
@@ -217,6 +247,13 @@ public class MigrationMissedEventsTest extends BaseMetadataStoreTest {
         @Override
         Duration getSourceStoreTimeout() {
             return shortTimeout ? SHORT_TIMEOUT : super.getSourceStoreTimeout();
+        }
+
+        @Override
+        Duration getTargetStoreRetryDelay() {
+            // The next try is being scheduled
+            scheduledTargetStoreRetries.incrementAndGet();
+            return targetStoreRetryDelay == null ? super.getTargetStoreRetryDelay() : targetStoreRetryDelay;
         }
     }
 
@@ -654,7 +691,7 @@ public class MigrationMissedEventsTest extends BaseMetadataStoreTest {
         release.complete(null);
         Awaitility.await().until(() -> processSource.startedFlagReads.get() > started);
         Awaitility.await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).untilAsserted(() ->
-                assertThat(processSource.startedFlagReads.get()).isBetween(started + 1, started + 2));
+                assertThat(processSource.startedFlagReads).hasValue(started + 1));
     }
 
     /** A read that never ends doesn't prevent the later ones. */
@@ -749,5 +786,198 @@ public class MigrationMissedEventsTest extends BaseMetadataStoreTest {
         assertThat(targetClosed.getCount()).isOne();
         release.complete(null);
         assertThat(targetClosed.await(20, TimeUnit.SECONDS)).isTrue();
+    }
+
+    /** A creation of the participant that takes too long must not bring it back after the acknowledgement. */
+    @Test
+    public void testRegistrationThatEndsAfterThePreparation() throws Exception {
+        @Cleanup
+        TestZKServer zkServer = new TestZKServer();
+        @Cleanup
+        MetadataStore rawStore = new ZKMetadataStore(zkServer.getConnectionString(),
+                MetadataStoreConfig.builder().build(), false);
+        TestStore processSource = new TestStore(zkServer.getConnectionString());
+        @Cleanup
+        Process process = new Process(processSource);
+        process.shortTimeout = true;
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        processSource.registrationReleased = release;
+        rawStore.delete(MigrationState.PARTICIPANTS_PATH + "/" + participants(rawStore).get(0), Optional.empty())
+                .join();
+        // Each check gives up waiting for the same creation, and reads the phase nevertheless
+        int reads = processSource.startedFlagReads.get();
+        processSource.receivedSessionEvent(SessionEvent.Reconnected);
+        Awaitility.await().until(() -> processSource.startedFlagReads.get() >= reads + 2);
+        writePhase(rawStore, MigrationPhase.PREPARATION, "memory:" + UUID.randomUUID());
+        Awaitility.await().until(() -> process.getMigrationPhase() == MigrationPhase.PREPARATION);
+        assertThat(processSource.heldRegistrations).hasValue(1);
+        // An acknowledgement that doesn't wait for the creation has ended after this
+        boolean deletedTooEarly = processSource.participantDeleted.await(2, TimeUnit.SECONDS);
+
+        release.complete(null);
+        processSource.lastRegistration.join();
+        Awaitility.await().untilAsserted(() -> assertThat(participants(rawStore)).isEmpty());
+        assertThat(deletedTooEarly).isFalse();
+    }
+
+    /** The migration fails while the process connects to the target store after its completion. */
+    @Test
+    public void testFailureDuringTheConnectionToTheTargetStore() throws Exception {
+        @Cleanup
+        TestZKServer zkServer = new TestZKServer();
+        TestStore processSource = new TestStore(zkServer.getConnectionString());
+        @Cleanup
+        Process process = new Process(processSource);
+        String key = newKey();
+        processSource.put(key, "1".getBytes(StandardCharsets.UTF_8), Optional.empty()).join();
+        LocalMemoryMetadataStore target = new LocalMemoryMetadataStore("memory:local",
+                MetadataStoreConfig.builder().build());
+        target.put(key, "2".getBytes(StandardCharsets.UTF_8), Optional.empty()).join();
+        MetadataCache<Integer> cache = process.getMetadataCache(Integer.class);
+        CountDownLatch announced = new CountDownLatch(1);
+        process.registerCancellableSessionListener(event -> {
+            if (event == SessionEvent.SessionReestablished) {
+                announced.countDown();
+            }
+        });
+        @Cleanup
+        AutoCloseable provider = TargetProvider.use(() -> {
+            writePhase(processSource, MigrationPhase.FAILED, "missed-events-test:target");
+            Awaitility.await().until(() -> process.getMigrationPhase() == MigrationPhase.FAILED);
+            return target;
+        });
+        writePhase(processSource, MigrationPhase.COMPLETED, "missed-events-test:target");
+        assertThat(announced.await(20, TimeUnit.SECONDS)).isTrue();
+        assertThat(cache.get(key).join()).contains(1);
+    }
+
+    /** The migration fails before the process tries again to connect to the target store. */
+    @Test
+    public void testFailureBeforeTheNextConnectionToTheTargetStore() throws Exception {
+        @Cleanup
+        TestZKServer zkServer = new TestZKServer();
+        TestStore processSource = new TestStore(zkServer.getConnectionString());
+        @Cleanup
+        Process process = new Process(processSource);
+        process.targetStoreRetryDelay = Duration.ofSeconds(3);
+        AtomicInteger tries = new AtomicInteger();
+        @Cleanup
+        AutoCloseable provider = TargetProvider.use(() -> {
+            tries.incrementAndGet();
+            throw new MetadataStoreException("Injected failure");
+        });
+        writePhase(processSource, MigrationPhase.COMPLETED, "missed-events-test:target");
+        Awaitility.await().until(() -> process.scheduledTargetStoreRetries.get() == 1);
+        writePhase(processSource, MigrationPhase.FAILED, "missed-events-test:target");
+        Awaitility.await().until(() -> process.getMigrationPhase() == MigrationPhase.FAILED);
+        // Longer than the delay
+        Awaitility.await().during(Duration.ofSeconds(5)).atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(tries).hasValue(1));
+    }
+
+    /** The switch to the target store is announced once, also when the last phase is written again. */
+    @Test
+    public void testLastPhaseWrittenTwice() throws Exception {
+        @Cleanup
+        TestZKServer zkServer = new TestZKServer();
+        TestStore processSource = new TestStore(zkServer.getConnectionString());
+        @Cleanup
+        Process process = new Process(processSource);
+        AtomicInteger announcements = new AtomicInteger();
+        process.registerCancellableSessionListener(event -> {
+            if (event == SessionEvent.SessionReestablished) {
+                announcements.incrementAndGet();
+            }
+        });
+        String targetUrl = "memory:" + UUID.randomUUID();
+        writePhase(processSource, MigrationPhase.COMPLETED, targetUrl);
+        Awaitility.await().until(() -> announcements.get() == 1);
+        int reads = processSource.startedFlagReads.get();
+        writePhase(processSource, MigrationPhase.COMPLETED, targetUrl);
+        Awaitility.await().until(() -> processSource.startedFlagReads.get() > reads);
+        Awaitility.await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertThat(announcements).hasValue(1));
+    }
+
+    /** Closing the process ends a check that waits for a read, also when the next try would only follow much later. */
+    @Test
+    public void testCloseDuringARead() throws Exception {
+        @Cleanup
+        TestZKServer zkServer = new TestZKServer();
+        TestStore processSource = new TestStore(zkServer.getConnectionString());
+        @Cleanup
+        Process process = new Process(processSource);
+        // Each request ends the wait for the next try, and the following wait is longer
+        processSource.failFlagReads = true;
+        for (int i = 0; i < 12; i++) {
+            int reads = processSource.startedFlagReads.get();
+            processSource.receivedSessionEvent(SessionEvent.Reconnected);
+            Awaitility.await().until(() -> processSource.startedFlagReads.get() > reads);
+        }
+        processSource.flagReadsReleased = new CompletableFuture<>();
+        processSource.failFlagReads = false;
+        processSource.receivedSessionEvent(SessionEvent.Reconnected);
+        Awaitility.await().until(() -> processSource.heldFlagReads.get() == 1);
+
+        process.close();
+        assertThat(process.migrationStateChecker.isAlive()).isFalse();
+    }
+
+    /** Closing the process during the registration doesn't start new requests to the source store. */
+    @Test
+    public void testCloseDuringTheRegistration() throws Exception {
+        @Cleanup
+        TestZKServer zkServer = new TestZKServer();
+        TestStore processSource = new TestStore(zkServer.getConnectionString());
+        @Cleanup
+        Process process = new Process(processSource);
+        processSource.registrationReleased = new CompletableFuture<>();
+        processSource.delete(MigrationState.PARTICIPANTS_PATH + "/" + participants(processSource).get(0),
+                Optional.empty()).join();
+        processSource.receivedSessionEvent(SessionEvent.Reconnected);
+        Awaitility.await().until(() -> processSource.heldRegistrations.get() == 1);
+        int syncs = processSource.startedSyncs.get();
+
+        process.close();
+        assertThat(process.migrationStateChecker.isAlive()).isFalse();
+        assertThat(processSource.startedSyncs).hasValue(syncs);
+    }
+
+    /** The session expires while the participant is being created. The creation ends in the new session. */
+    @Test
+    public void testSessionExpiresDuringTheRegistration() throws Exception {
+        @Cleanup
+        TestZKServer zkServer = new TestZKServer();
+        @Cleanup
+        MetadataStore rawStore = new ZKMetadataStore(zkServer.getConnectionString(),
+                MetadataStoreConfig.builder().build(), false);
+        @Cleanup
+        Network network = new Network(zkServer);
+        TestStore processSource = new TestStore(network.url());
+        @Cleanup
+        Process process = new Process(processSource);
+        String participant = MigrationState.PARTICIPANTS_PATH + "/" + participants(rawStore).get(0);
+        rawStore.delete(participant, Optional.empty()).join();
+        CountDownLatch creating = new CountDownLatch(1);
+        processSource.beforeRegistration = () -> {
+            processSource.beforeRegistration = null;
+            try {
+                network.disconnect();
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            creating.countDown();
+        };
+        processSource.receivedSessionEvent(SessionEvent.Reconnected);
+        assertThat(creating.await(20, TimeUnit.SECONDS)).isTrue();
+        zkServer.expireSession(processSource.getZkSessionId());
+        network.reconnect();
+        Awaitility.await().atMost(Duration.ofSeconds(60)).ignoreExceptions().untilAsserted(() ->
+                assertThat(processSource.get(participant, Set.of()).get(5, TimeUnit.SECONDS).orElseThrow().getStat()
+                        .isCreatedBySelf()).isTrue());
+        // The later checks work again
+        writePhase(rawStore, MigrationPhase.PREPARATION, "memory:" + UUID.randomUUID());
+        Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() ->
+                assertThat(participants(rawStore)).isEmpty());
     }
 }

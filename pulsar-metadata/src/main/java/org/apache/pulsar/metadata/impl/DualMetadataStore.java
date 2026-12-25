@@ -93,10 +93,15 @@ public class DualMetadataStore implements MetadataStoreExtended {
 
     // The constructor makes the first check of the migration state, and this thread all the later ones, one after
     // the other. The queue has a single place, so the requests that arrive during a check result in one more check.
-    private final Thread migrationStateChecker;
+    @VisibleForTesting
+    final Thread migrationStateChecker;
     private final BlockingQueue<Boolean> checkRequests = new ArrayBlockingQueue<>(1);
     // The migration flag that was handled last, empty if there was none, or null before the first check
     private Optional<FlagVersion> handledFlag;
+    // The last creation of the participant node. It can still be under way after a check has given up waiting for it.
+    private volatile CompletableFuture<?> participantCreation = CompletableFuture.completedFuture(null);
+    // Whether the switch to the target store was announced. Only used by the constructor and the executor.
+    private boolean completionHandled;
     private static final Duration SOURCE_STORE_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration TARGET_STORE_RETRY_DELAY = Duration.ofSeconds(1);
 
@@ -213,6 +218,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
             checkMigrationState();
             if (migrationState.getPhase() == MigrationPhase.COMPLETED) {
                 initializeTargetStore(migrationState.getTargetUrl());
+                completionHandled = true;
             }
         } catch (Exception e) {
             synchronized (migrationLock) {
@@ -235,7 +241,8 @@ public class DualMetadataStore implements MetadataStoreExtended {
         try {
             while (!closed) {
                 checkRequests.take();
-                while (!closed && !tryCheckMigrationState()) {
+                // When close() interrupts a check, the check fails and the interrupt is gone
+                while (!closed && !tryCheckMigrationState() && !closed) {
                     // A request, for example after a reconnection, ends the wait
                     checkRequests.poll(backoff.next().toMillis(), TimeUnit.MILLISECONDS);
                 }
@@ -267,9 +274,11 @@ public class DualMetadataStore implements MetadataStoreExtended {
             registerAsParticipant();
         } finally {
             // Read the state also after a failed registration: it can stop the writes to the source store.
-            // Force ZK to sync to read the latest value.
-            await(sourceStore.sync(MigrationState.MIGRATION_FLAG_PATH));
-            handleMigrationFlag(await(sourceStore.get(MigrationState.MIGRATION_FLAG_PATH)));
+            if (!closed) {
+                // Force ZK to sync to read the latest value.
+                await(sourceStore.sync(MigrationState.MIGRATION_FLAG_PATH));
+                handleMigrationFlag(await(sourceStore.get(MigrationState.MIGRATION_FLAG_PATH)));
+            }
         }
     }
 
@@ -288,7 +297,12 @@ public class DualMetadataStore implements MetadataStoreExtended {
             }
         }
         try {
-            await(sourceStore.put(participantId, new byte[0], Optional.of(-1L), EnumSet.of(CreateOption.Ephemeral)));
+            // A retry waits for a creation that is still under way, so there is never more than one
+            if (participantCreation.isDone()) {
+                participantCreation = sourceStore.put(participantId, new byte[0], Optional.of(-1L),
+                        EnumSet.of(CreateOption.Ephemeral));
+            }
+            await(participantCreation);
         } catch (MetadataStoreException.BadVersionException e) {
             // Only this store uses the name, so the answer to an earlier try of this create was lost
             log.debug().attr("participantId", participantId).log("Participant was already created");
@@ -358,6 +372,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
         try {
             log.info("=== Starting Metadata Migration Preparation ===");
             log.info().attr("targetUrl", migrationState.getTargetUrl()).log("Target metadata store URL");
+            completionHandled = false;
 
             long startTime = System.currentTimeMillis();
             Backoff backoff = Backoff.builder()
@@ -387,6 +402,9 @@ public class DualMetadataStore implements MetadataStoreExtended {
 
             this.recreateEphemeralNodesInTarget();
 
+            // A creation that is still under way would bring the node back after it was deleted
+            participantCreation.handle((ignored, error) -> null).get();
+
             // Acknowledge preparation by deleting the participant id
             sourceStore.delete(participantId, Optional.empty()).exceptionallyCompose(error ->
                     // An expired session has already deleted it
@@ -401,6 +419,10 @@ public class DualMetadataStore implements MetadataStoreExtended {
     }
 
     private void handleMigrationComplete() {
+        // This can be a retry that was scheduled before a later change of the state
+        if (!isCompletionPending()) {
+            return;
+        }
         log.info("=== Metadata Migration Complete ===");
 
         try {
@@ -410,11 +432,16 @@ public class DualMetadataStore implements MetadataStoreExtended {
         } catch (Exception e) {
             if (!closed && migrationState.getPhase() == MigrationPhase.COMPLETED) {
                 log.error().exception(e).log("Failed to initialize target store on migration completion. Retrying.");
-                executor.schedule(this::handleMigrationComplete, TARGET_STORE_RETRY_DELAY.toMillis(),
+                executor.schedule(this::handleMigrationComplete, getTargetStoreRetryDelay().toMillis(),
                         TimeUnit.MILLISECONDS);
             }
             return;
         }
+        // Connecting to the target store can take long
+        if (!isCompletionPending()) {
+            return;
+        }
+        completionHandled = true;
 
         caches.forEach(DualMetadataCache::handleSwitchToTargetStore);
         listeners.forEach(registration -> registration.registerWithTarget(targetStore::registerCancellableListener));
@@ -422,6 +449,15 @@ public class DualMetadataStore implements MetadataStoreExtended {
                 registration.registerWithTarget(targetStore::registerCancellableSessionListener));
 
         sessionListeners.forEach(registration -> registration.accept(SessionEvent.SessionReestablished));
+    }
+
+    private boolean isCompletionPending() {
+        return !closed && !completionHandled && migrationState.getPhase() == MigrationPhase.COMPLETED;
+    }
+
+    @VisibleForTesting
+    Duration getTargetStoreRetryDelay() {
+        return TARGET_STORE_RETRY_DELAY;
     }
 
     private void handleMigrationFailed() {
