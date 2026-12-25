@@ -84,7 +84,7 @@ public class OxiaMetadataStoreProvider implements MetadataStoreProvider {
     /**
      * Create a client and wait until it's connected.
      *
-     * @param resources the client keeps trying to connect until these are closed, also after a failure of this method
+     * @param resources the threads and connections of the client, which are closed if this method fails to connect
      */
     public AsyncOxiaClient getOxiaClient(String metadataURL, SharedResources resources, Duration timeout)
             throws MetadataStoreException {
@@ -96,7 +96,9 @@ public class OxiaMetadataStoreProvider implements MetadataStoreProvider {
         try {
             return client.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
         } catch (Exception e) {
-            // It can still connect before the resources are closed
+            // The client tries to connect until the resources are closed. Close them first: closing a client that has
+            // just connected could otherwise wait for a thread that is being stopped.
+            resources.close();
             client.thenAccept(lateClient -> {
                 try {
                     lateClient.close();

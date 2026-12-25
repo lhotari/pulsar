@@ -41,7 +41,9 @@ import lombok.Cleanup;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.admin.v2.MetadataMigration;
+import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.migration.MigrationState;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.OxiaTestServer;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
@@ -102,9 +104,18 @@ public class MetadataMigrationConcurrentStartTest {
         List<CompletableFuture<Integer>> statuses = Stream.generate(() ->
                 start(pulsar, "oxia://" + server.getServiceAddress())).limit(2).toList();
 
-        assertThat(statuses).extracting(status -> status.get(60, TimeUnit.SECONDS))
-                .containsExactlyInAnyOrder(204, 409);
-        assertThat(sourceStore.pendingReads.getCount()).isZero();
+        try {
+            assertThat(statuses).extracting(status -> status.get(60, TimeUnit.SECONDS))
+                    .containsExactlyInAnyOrder(204, 409);
+            assertThat(sourceStore.pendingReads.getCount()).isZero();
+        } finally {
+            // The migration goes on after the response. Let it end before the stores are closed.
+            executor.shutdown();
+            assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+        byte[] state = sourceStore.get(MigrationState.MIGRATION_FLAG_PATH).get().orElseThrow().getValue();
+        assertThat(ObjectMapperFactory.getMapper().reader().readValue(state, MigrationState.class).getPhase())
+                .isEqualTo(MigrationPhase.COMPLETED);
     }
 
     private static CompletableFuture<Integer> start(PulsarService pulsar, String targetUrl) {

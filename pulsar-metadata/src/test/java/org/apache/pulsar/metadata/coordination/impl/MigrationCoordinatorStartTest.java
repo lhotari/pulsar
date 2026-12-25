@@ -213,6 +213,7 @@ public class MigrationCoordinatorStartTest {
         MigrationCoordinator coordinator = coordinator(client, Duration.ofMillis(500));
 
         assertThatThrownBy(coordinator::startMigration).isInstanceOf(MigrationStartTimeoutException.class);
+        verify(client).get(any(), any());
         lookup.complete(null);
         assertThatThrownBy(coordinator::startMigration).isInstanceOf(MigrationStartTimeoutException.class);
 
@@ -220,7 +221,7 @@ public class MigrationCoordinatorStartTest {
     }
 
     /** The client would try to connect forever, and the migration would start as soon as it succeeds. */
-    @Test
+    @Test(timeOut = 60000)
     public void testTargetDoesNotAnswer() throws Exception {
         try (ServerSocket silentServer = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
             silentServer.setSoTimeout(10_000);
