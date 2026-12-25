@@ -111,6 +111,7 @@ public class MigrationCoordinatorOutcomeTest {
         sourceStore = new SourceStore();
         AsyncOxiaClient oxiaClient = mock(AsyncOxiaClient.class);
         when(oxiaClient.put(any(), any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(oxiaClient.get(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
         coordinator = new MigrationCoordinator(sourceStore, TARGET_URL, Duration.ofSeconds(1), oxiaClient);
     }
 

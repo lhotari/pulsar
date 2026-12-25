@@ -28,7 +28,12 @@ import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.QueryParam;
+import jakarta.ws.rs.container.AsyncResponse;
+import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.Response;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.migration.MigrationState;
@@ -79,10 +84,13 @@ public class MetadataMigrationBase extends AdminResource {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "204", description = "Migration started successfully"),
             @ApiResponse(responseCode = "400", description = "Invalid target URL"),
-            @ApiResponse(responseCode = "409", description = "Migration already in progress"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
+            @ApiResponse(responseCode = "409", description = "Migration already in progress or completed, or the "
+                    + "target isn't empty"),
+            @ApiResponse(responseCode = "500", description = "Internal server error"),
+            @ApiResponse(responseCode = "504", description = "The migration hasn't started yet, but still can")
     })
     public void startMigration(
+            @Suspended AsyncResponse asyncResponse,
             @Parameter(description = "Target metadata store URL", required = true)
             @QueryParam("target")
             String targetUrl) {
@@ -92,63 +100,42 @@ public class MetadataMigrationBase extends AdminResource {
             throw new RestException(Response.Status.BAD_REQUEST, "Target URL is required");
         }
 
-        try {
-            // Check if metadata store is wrapped with DualMetadataStore
-            if (!(pulsar().getLocalMetadataStore() instanceof DualMetadataStore dualStore)) {
-                throw new RestException(Response.Status.BAD_REQUEST, "Metadata store is not configured for migration. "
-                        + "Please ensure you're using a supported source metadata store (e.g., ZooKeeper).");
-            }
-
-            // Reject the request if a migration is already in progress or was completed. The migration
-            // flag is always kept in the source store, so read it from there: after a completed
-            // migration the dual store would route the read to the target store.
-            var existingFlag = dualStore.getSourceStore().get(MigrationState.MIGRATION_FLAG_PATH).get();
-            if (existingFlag.isPresent()) {
-                MigrationState currentState = ObjectMapperFactory.getMapper().reader()
-                        .readValue(existingFlag.get().getValue(), MigrationState.class);
-                switch (currentState.getPhase()) {
-                    case PREPARATION, COPYING -> throw new RestException(Response.Status.CONFLICT,
-                            "Migration is already in progress (phase: " + currentState.getPhase() + ")");
-                    case COMPLETED -> throw new RestException(Response.Status.CONFLICT,
-                            "Migration has already been completed");
-                    default -> {
-                        // NOT_STARTED or FAILED: ok to start (or retry) the migration
-                    }
-                }
-            }
-
-            // Create coordinator
-            MigrationCoordinator coordinator = new MigrationCoordinator(pulsar().getLocalMetadataStore(), targetUrl);
-
-            // Start migration in background thread. The coordinator owns an Oxia client, which is closed once the
-            // migration finishes or fails.
-            try {
-                pulsar().getExecutor().submit(() -> {
-                    try (coordinator) {
-                        log.info().attr("targetUrl", targetUrl).log("Starting metadata migration");
-                        coordinator.startMigration();
-                        log.info("Metadata migration completed successfully");
-                    } catch (Exception e) {
-                        log.error().exception(e).log("Metadata migration failed");
-                    }
-                });
-            } catch (RuntimeException e) {
-                // The task was not accepted, so it won't close the coordinator
-                try {
-                    coordinator.close();
-                } catch (Exception closeException) {
-                    e.addSuppressed(closeException);
-                }
-                throw e;
-            }
-
-            log.info().attr("targetUrl", targetUrl).log("Migration initiated");
-
-        } catch (RestException e) {
-            throw e;
-        } catch (Exception e) {
-            log.error().exception(e).log("Failed to start migration");
-            throw new RestException(e);
+        // Check if metadata store is wrapped with DualMetadataStore
+        MetadataStore store = pulsar().getLocalMetadataStore();
+        if (!(store instanceof DualMetadataStore)) {
+            throw new RestException(Response.Status.BAD_REQUEST, "Metadata store is not configured for migration. "
+                    + "Please ensure you're using a supported source metadata store (e.g., ZooKeeper).");
         }
+
+        // The migration runs in a background thread. The response is sent once it has started or was refused.
+        CompletableFuture<Void> started = new CompletableFuture<>();
+        pulsar().getExecutor().execute(() -> {
+            // The coordinator owns an Oxia client, which is closed however the migration ends
+            try (MigrationCoordinator coordinator = new MigrationCoordinator(store, targetUrl)) {
+                log.info().attr("targetUrl", targetUrl).log("Starting metadata migration");
+                coordinator.startMigration(() -> started.complete(null));
+                log.info("Metadata migration completed successfully");
+            } catch (MigrationCoordinator.MigrationRefusedException e) {
+                log.warn().attr("targetUrl", targetUrl).exceptionMessage(e).log("Metadata migration refused");
+                started.completeExceptionally(new RestException(Response.Status.CONFLICT, e.getMessage()));
+            } catch (Throwable t) {
+                log.error().exception(t).log("Metadata migration failed");
+                // This has no effect if the migration had started
+                started.completeExceptionally(t);
+            }
+        });
+
+        int timeoutSeconds = config().getMetadataStoreOperationTimeoutSeconds();
+        started.orTimeout(timeoutSeconds, TimeUnit.SECONDS).whenComplete((ignored, error) -> {
+            if (error == null) {
+                log.info().attr("targetUrl", targetUrl).log("Migration initiated");
+                asyncResponse.resume(Response.noContent().build());
+            } else if (error instanceof TimeoutException) {
+                asyncResponse.resume(new RestException(Response.Status.GATEWAY_TIMEOUT, "The migration didn't start"
+                        + " within " + timeoutSeconds + " seconds. It can still start, so check its status."));
+            } else {
+                resumeAsyncResponseExceptionally(asyncResponse, error);
+            }
+        });
     }
 }
