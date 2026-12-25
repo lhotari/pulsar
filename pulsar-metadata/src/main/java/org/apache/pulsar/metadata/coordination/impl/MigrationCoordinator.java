@@ -61,6 +61,8 @@ import org.apache.pulsar.metadata.impl.oxia.OxiaMetadataStoreProvider;
 @CustomLog
 public class MigrationCoordinator implements AutoCloseable {
     private final MetadataStore sourceStore;
+    /** The store of this process if it takes part in migrations, or null. */
+    private final DualMetadataStore dualStore;
     private final String targetUrl;
     private final AsyncOxiaClient oxiaClient;
     /** The threads and connections of the client, or null if the client was passed in. */
@@ -76,12 +78,15 @@ public class MigrationCoordinator implements AutoCloseable {
     private static final Duration RECOVERY_TIMEOUT = Duration.ofSeconds(10);
 
     private static final String FAILED_BEFORE_MESSAGE = """
-            The last migration failed. Before another attempt, restart all processes that use the source metadata \
-            store, such as brokers and bookies, because they can still be connected to the target of the failed one. \
-            After that, set the migration state to NOT_STARTED in ZooKeeper: read its dataVersion with \
-            'get -s %1$s' and run 'set -v <dataVersion> %1$s {"phase":"NOT_STARTED"}'. If metadataStoreUrl contains a \
-            path, the node is below it. If the version has changed meanwhile, don't set the state, but check the \
-            migration status again. Don't delete the node. The next attempt needs an empty Oxia namespace."""
+            The last migration failed. Before another attempt: \
+            1. Read the migration state in ZooKeeper with 'get -s %1$s'. If metadataStoreUrl contains a path, the node \
+            is below it. Go on only if the phase is FAILED, and note the dataVersion. \
+            2. Restart all processes that use the source metadata store, such as brokers and bookies, because they can \
+            still be connected to the old target. Wait until all of them are back. \
+            3. Run 'set -v <dataVersion> %1$s {"phase":"NOT_STARTED"}' with the version from before the restarts. If \
+            it's refused, the state has changed: start over with step 1. \
+            Never change the state COMPLETED, and don't delete the node. The next attempt needs an empty Oxia \
+            namespace."""
             .formatted(MigrationState.MIGRATION_FLAG_PATH);
 
     /** This coordinator doesn't run the migration: it can't start in the current state, or the state has changed. */
@@ -128,8 +133,8 @@ public class MigrationCoordinator implements AutoCloseable {
                          Duration startTimeout, AsyncOxiaClient oxiaClient) throws MetadataStoreException {
         // Work on the source store directly: a DualMetadataStore rejects writes while the migration is in progress, and
         // the coordinator has to keep updating the migration state
-        this.sourceStore = sourceStore instanceof DualMetadataStore dualStore
-                ? dualStore.getSourceStore() : sourceStore;
+        this.dualStore = sourceStore instanceof DualMetadataStore store ? store : null;
+        this.sourceStore = dualStore != null ? dualStore.getSourceStore() : sourceStore;
         this.targetUrl = targetUrl;
         this.preparationTimeout = preparationTimeout;
         this.startTimeout = startTimeout;
@@ -235,6 +240,12 @@ public class MigrationCoordinator implements AutoCloseable {
                             "Migration is already in progress (phase: " + currentState.getPhase() + ")");
                     case COMPLETED -> throw new MigrationRefusedException("Migration has already been completed");
                 };
+            }
+
+            if (dualStore != null && dualStore.hasTargetStore()) {
+                throw new MigrationRefusedException("This process is still connected to the target of an earlier "
+                        + "migration. Restart all processes that use the source metadata store, such as brokers and "
+                        + "bookies, before another attempt.");
             }
 
             // Check the target between the read of the state and the write on its version. Another attempt that writes
