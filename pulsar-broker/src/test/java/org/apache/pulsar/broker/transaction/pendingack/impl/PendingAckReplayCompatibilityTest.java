@@ -400,6 +400,22 @@ public class PendingAckReplayCompatibilityTest {
         assertThat(commit(TXN3)).containsOnlyKeys(BATCH, Y.left);
     }
 
+    /**
+     * A known limit: the replay takes the ack of transaction 2 for one that was rejected because of transaction 1. The
+     * messages are delivered again, although transaction 2 commits.
+     */
+    @Test
+    public void testCumulativeAckBetweenTwoCursorResets() throws Exception {
+        log.appendCumulativeAck(TXN1, PositionFactory.create(3, 5));
+        log.appendCommitMark(TXN1, AckType.Cumulative);
+        log.saveCursorReset();
+        log.appendCumulativeAck(TXN2, PositionFactory.create(3, 3));
+        log.saveCursorReset();
+        load();
+        handle.commitTxn(TXN2, Map.of(), 0).get(10, TimeUnit.SECONDS);
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
     /** After the commit of a part of a batch, the rest of the batch can still be acknowledged. */
     @Test
     public void testPartOfBatchBeforeCursorReset() {
