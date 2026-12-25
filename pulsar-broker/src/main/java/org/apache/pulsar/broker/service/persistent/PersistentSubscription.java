@@ -1158,6 +1158,7 @@ public class PersistentSubscription extends AbstractSubscription {
     private CompletableFuture<Void> resetCursorInternal(Position finalPosition, CompletableFuture<Void> future,
                                                         boolean alreadyFenced) {
         final CompletableFuture<Void> disconnectFuture;
+        TxnAckGeneration.Reset resetOfTxnAckGeneration = txnAckGeneration.newReset();
 
         // Lock the Subscription object before locking the Dispatcher object to avoid deadlocks.
         // Publish reset admission atomically with the terminal non-durable cleanup check.
@@ -1196,7 +1197,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
                     return null;
                 })
-                .thenCompose(__ -> startResetOfTxnAckGeneration())
+                .thenCompose(__ -> startResetOfTxnAckGeneration(resetOfTxnAckGeneration))
                 .thenCompose(__ -> saveResetForPendingAcks().exceptionally(e -> {
                     Throwable cause = FutureUtil.unwrapCompletionException(e);
                     throw new CompletionException(new BrokerServiceException("The reset has changed nothing on "
@@ -1246,6 +1247,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             } catch (RuntimeException e) {
                                 // The cursor has already persisted the reset. Release the fence even if
                                 // rebuilding pending acks or resuming the dispatcher fails.
+                                resetOfTxnAckGeneration.end();
                                 failCursorReset(future, e);
                                 return;
                             }
@@ -1256,6 +1258,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                             .exception(e)
                                             .log("Failed to save the reset for the replay of pending acks");
                                 }
+                                resetOfTxnAckGeneration.end();
                                 unfenceAfterReset();
                                 future.complete(null);
                             });
@@ -1267,6 +1270,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                     .attr("finalPosition", finalPosition)
                                     .exception(exception)
                                     .log("Failed to reset subscription to position");
+                            resetOfTxnAckGeneration.end();
                             unfenceAfterReset();
                             // todo - retry on InvalidCursorPositionException
                             // or should we just ask user to retry one more time?
@@ -1281,6 +1285,7 @@ public class PersistentSubscription extends AbstractSubscription {
                         }
                     });
                 }).exceptionally((e) -> {
+                    resetOfTxnAckGeneration.end();
                     failCursorReset(future, e);
                     return null;
                 });
@@ -1291,12 +1296,12 @@ public class PersistentSubscription extends AbstractSubscription {
      * Not left to the pending ack handle: the records of a segment also have to be told from later ones if the handle
      * has failed, or while transactions are disabled.
      */
-    private CompletableFuture<Void> startResetOfTxnAckGeneration() {
+    private CompletableFuture<Void> startResetOfTxnAckGeneration(TxnAckGeneration.Reset reset) {
         if (!TopicName.get(topicName).isSegment()
                 || !config.isTransactionCoordinatorEnabled() && !txnAckGeneration.isStored()) {
             return CompletableFuture.completedFuture(null);
         }
-        return FutureUtil.supplySafely(() -> txnAckGeneration.startReset(
+        return FutureUtil.supplySafely(() -> reset.start(
                 Duration.ofSeconds(config.getMetadataStoreOperationTimeoutSeconds()))).exceptionally(e -> {
             Throwable cause = FutureUtil.unwrapCompletionException(e);
             throw new CompletionException(new BrokerServiceException("The cursor of subscription " + subName
@@ -1311,7 +1316,6 @@ public class PersistentSubscription extends AbstractSubscription {
     }
 
     private void unfenceAfterReset() {
-        txnAckGeneration.endReset();
         // A close that has started meanwhile keeps the fence, and removes it itself if it fails. No lock here: this can
         // run under the lock of the dispatcher, which has to be taken after the one of the subscription.
         if (fenceFuture == null) {

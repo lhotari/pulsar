@@ -255,8 +255,9 @@ public class MetadataPendingAckStoreTest {
         TxnAckGeneration generation = subscription.getTxnAckGeneration();
 
         CompletableFuture<Void> first = ackStore.appendIndividualAck(new TxnID(1, 1), ackOf(1, 1));
-        CompletableFuture<Void> reset = generation.startReset(Duration.ofSeconds(30));
-        assertThat(reset).as("reset while the first generation is being stored").isNotDone();
+        TxnAckGeneration.Reset reset = generation.newReset();
+        CompletableFuture<Void> started = reset.start(Duration.ofSeconds(30));
+        assertThat(started).as("reset while the first generation is being stored").isNotDone();
         if (stored) {
             storing.complete(null);
             first.get(5, TimeUnit.SECONDS);
@@ -264,14 +265,14 @@ public class MetadataPendingAckStoreTest {
             storing.completeExceptionally(new ManagedLedgerException("not stored"));
             assertThatThrownBy(() -> first.get(5, TimeUnit.SECONDS)).hasRootCauseMessage("not stored");
         }
-        reset.get(5, TimeUnit.SECONDS);
+        started.get(5, TimeUnit.SECONDS);
         ackStore.appendIndividualAck(new TxnID(1, 1), ackOf(1, 2)).get(5, TimeUnit.SECONDS);
 
         String ofReset = cursorProperties.get(TxnAckGeneration.PROPERTY);
         assertThat(ofReset).isNotNull();
         assertThat(storedAcks()).hasSize(stored ? 2 : 1).extracting(TxnOp::getGeneration).doesNotContain(ofReset);
 
-        generation.endReset();
+        reset.end();
         ackStore.appendIndividualAck(new TxnID(1, 1), ackOf(1, 3)).get(5, TimeUnit.SECONDS);
         assertThat(storedAcks()).filteredOn(ack -> ack.getEntryId() == 3).extracting(TxnOp::getGeneration)
                 .containsExactly(ofReset);

@@ -19,8 +19,10 @@
 package org.apache.pulsar.broker.transaction.pendingack;
 
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -47,10 +49,12 @@ public class TxnAckGeneration {
     private final ManagedCursor cursor;
     /** Null until it is needed, and after it couldn't be stored. Guarded by this. */
     private CompletableFuture<String> current;
-    /** Identifies the reset in progress, null if there is none. Guarded by this. */
-    private Object reset;
-    /** The one that the reset in progress has stored. Guarded by this. */
-    private CompletableFuture<String> storedByReset;
+    /** The resets in progress. Guarded by this. */
+    private final Set<Reset> resets = new HashSet<>();
+    /** The last one that a reset has stored since there are resets in progress. Guarded by this. */
+    private String storedByResets;
+    /** Whether a reset has ended without storing one since there are resets in progress. Guarded by this. */
+    private boolean resetsWithoutGeneration;
 
     public TxnAckGeneration(ManagedCursor cursor) {
         this.cursor = cursor;
@@ -66,7 +70,7 @@ public class TxnAckGeneration {
             if (current != null) {
                 return current;
             }
-            if (reset != null) {
+            if (!resets.isEmpty()) {
                 return CompletableFuture.completedFuture(null);
             }
             created = new CompletableFuture<>();
@@ -88,55 +92,91 @@ public class TxnAckGeneration {
         return created;
     }
 
-    /**
-     * Has to be called before the cursor is reset, which must not be done if this fails. If the answer of the metadata
-     * store was lost, the new generation can be stored in spite of the failure. The acks from before then don't count
-     * after a reload, and their messages are delivered again.
-     *
-     * @param timeout for the metadata store to answer, since not all of them limit that themselves
-     */
-    public CompletableFuture<Void> startReset(Duration timeout) {
-        Object started = new Object();
-        CompletableFuture<String> previous;
-        synchronized (this) {
-            reset = started;
-            storedByReset = null;
-            previous = current != null ? current : CompletableFuture.completedFuture(null);
-        }
-        // Also if the cursor has none yet: a previous owner of the topic could still store the first one. The cursor's
-        // reset alone wouldn't prevent that.
-        // A first one that is still being stored must not lose against the new one: its ack would take that over.
-        return previous.handle((__, e) -> newGeneration())
-                .thenCompose(generation -> store(generation, started, MAX_WRITES))
-                .thenAccept(generation -> {
-                    synchronized (this) {
-                        if (reset == started) {
-                            storedByReset = CompletableFuture.completedFuture(generation);
-                        }
-                    }
-                }).orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS);
+    /** Doesn't start the reset yet, see {@link Reset}. */
+    public Reset newReset() {
+        return new Reset();
     }
 
     /**
-     * Has to be called after the reset of the cursor, also if it failed: once the new generation is stored, records
-     * with the old one don't count.
+     * A reset of the cursor. Resets can overlap: the new generation is used once the last one has ended, because a
+     * reset undoes all acks from before it, also those from after an earlier reset.
      */
-    public synchronized void endReset() {
-        if (reset == null) {
-            return;
+    public final class Reset {
+        /** Guarded by the generation. */
+        private boolean stored;
+
+        private Reset() {
         }
-        reset = null;
-        if (storedByReset != null) {
-            current = storedByReset;
-        } else if (current != null && current.isDone()) {
-            // It isn't known whether the new one is stored. One that is still being stored stays: a later reset has to
-            // wait for it too.
+
+        /**
+         * Has to be called before the cursor is reset, which must not be done if this fails. If the answer of the
+         * metadata store was lost, the new generation can be stored in spite of the failure. The acks from before then
+         * don't count after a reload, and their messages are delivered again.
+         *
+         * @param timeout for the metadata store to answer, since not all of them limit that themselves
+         */
+        public CompletableFuture<Void> start(Duration timeout) {
+            CompletableFuture<String> previous;
+            synchronized (TxnAckGeneration.this) {
+                resets.add(this);
+                previous = current != null ? current : CompletableFuture.completedFuture(null);
+            }
+            // Also if the cursor has none yet: a previous owner of the topic could still store the first one. The
+            // cursor's reset alone wouldn't prevent that.
+            // A first one that is still being stored must not lose against the new one: its ack would take that over.
+            return previous.handle((__, e) -> newGeneration())
+                    .thenCompose(generation -> store(generation, this, MAX_WRITES))
+                    .thenAccept(this::stored)
+                    // On a future of its own, so that a late success still gets to stored()
+                    .copy().orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        }
+
+        private void stored(String generation) {
+            synchronized (TxnAckGeneration.this) {
+                if (resets.contains(this)) {
+                    stored = true;
+                    storedByResets = generation;
+                } else if (resets.isEmpty()) {
+                    // After the timeout, so the acks may use the one from before
+                    loadAgain();
+                }
+            }
+        }
+
+        /**
+         * Has to be called after the reset of the cursor, also if it failed: once the new generation is stored, records
+         * with the old one don't count. Does nothing if the reset wasn't started.
+         */
+        public void end() {
+            synchronized (TxnAckGeneration.this) {
+                if (!resets.remove(this)) {
+                    return;
+                }
+                resetsWithoutGeneration |= !stored;
+                if (!resets.isEmpty()) {
+                    return;
+                }
+                if (resetsWithoutGeneration) {
+                    // It isn't known which one is stored
+                    loadAgain();
+                } else {
+                    current = CompletableFuture.completedFuture(storedByResets);
+                }
+                resetsWithoutGeneration = false;
+                storedByResets = null;
+            }
+        }
+    }
+
+    private synchronized void loadAgain() {
+        // One that is still being stored stays: a later reset has to wait for it too
+        if (current != null && current.isDone()) {
             current = null;
         }
     }
 
-    private synchronized boolean isInProgress(Object ofReset) {
-        return reset == ofReset;
+    private synchronized boolean isInProgress(Reset ofReset) {
+        return resets.contains(ofReset);
     }
 
     public boolean isStored() {
@@ -154,7 +194,7 @@ public class TxnAckGeneration {
      *
      * @param ofReset the reset for which a stored generation is replaced, or null to use a stored one instead
      */
-    private CompletableFuture<String> store(String generation, Object ofReset, int remainingWrites) {
+    private CompletableFuture<String> store(String generation, Reset ofReset, int remainingWrites) {
         if (ofReset != null && !isInProgress(ofReset)) {
             // It must not replace the one of a later reset
             return FutureUtil.failedFuture(new IllegalStateException("The reset has failed with a timeout"));
