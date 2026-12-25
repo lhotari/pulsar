@@ -30,6 +30,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -41,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -64,9 +66,11 @@ import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
+import org.apache.pulsar.broker.transaction.metadata.Versioned;
 import org.apache.pulsar.broker.transaction.pendingack.TxnAckGeneration;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.util.ExecutorProvider;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -197,6 +201,7 @@ public class MetadataPendingAckStoreTest {
 
     @Test
     public void appendedCumulativeAck_needsNoGeneration() throws Exception {
+        createOpenHeader(new TxnID(1, 1));
         MetadataPendingAckStore ackStore = replayedStore();
 
         ackStore.appendCumulativeAck(new TxnID(1, 1),
@@ -209,6 +214,7 @@ public class MetadataPendingAckStoreTest {
 
     @Test
     public void appendedAcks_useTheGenerationThatTheCursorHas() throws Exception {
+        createOpenHeader(new TxnID(1, 1));
         cursorProperties.put(TxnAckGeneration.PROPERTY, "stored-before");
         MetadataPendingAckStore ackStore = replayedStore();
 
@@ -220,6 +226,7 @@ public class MetadataPendingAckStoreTest {
 
     @Test
     public void appendedAcks_waitForTheGeneration() throws Exception {
+        createOpenHeader(new TxnID(1, 1));
         CompletableFuture<Void> storing = new CompletableFuture<>();
         doReturn(storing).when(cursor).putCursorProperty(any(), any());
         MetadataPendingAckStore ackStore = replayedStore();
@@ -248,6 +255,7 @@ public class MetadataPendingAckStoreTest {
 
     @Test(dataProvider = "firstGenerationStored")
     public void appendedAcks_duringResetDoNotNameItsGeneration(boolean stored) throws Exception {
+        createOpenHeader(new TxnID(1, 1));
         CompletableFuture<Void> storing = new CompletableFuture<>();
         doAnswer(invocation -> storing.thenCompose(__ -> storeCursorProperty(invocation)))
                 .doAnswer(this::storeCursorProperty).when(cursor).putCursorProperty(any(), any());
@@ -280,6 +288,7 @@ public class MetadataPendingAckStoreTest {
 
     @Test
     public void appendedAck_failsWithoutTheGenerationAndTheNextOneTriesAgain() throws Exception {
+        createOpenHeader(new TxnID(1, 1));
         doReturn(CompletableFuture.failedFuture(new ManagedLedgerException("not stored")))
                 .doAnswer(this::storeCursorProperty).when(cursor).putCursorProperty(any(), any());
         MetadataPendingAckStore ackStore = replayedStore();
@@ -292,6 +301,48 @@ public class MetadataPendingAckStoreTest {
         ackStore.appendIndividualAck(new TxnID(1, 1), ackOf(1, 2)).get(5, TimeUnit.SECONDS);
         assertThat(storedAcks()).extracting(TxnOp::getGeneration)
                 .containsExactly(cursorProperties.get(TxnAckGeneration.PROPERTY));
+    }
+
+    @DataProvider
+    public Object[][] headerExists() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /**
+     * At the end of the load, the store looks up the open txns once more. An ack can come before that. The other tests
+     * need a header for their txns because of this.
+     */
+    @Test(dataProvider = "headerExists")
+    public void lookupAtTheEndOfTheLoad_abortsOnlyTxnsWithoutHeader(boolean headerExists) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        if (headerExists) {
+            createOpenHeader(txnId);
+        }
+        TxnMetadataStore slowStore = spy(txnStore);
+        CompletableFuture<Optional<Versioned<TxnHeader>>> lookup = new CompletableFuture<>();
+        doReturn(lookup).when(slowStore).getHeader(TxnIds.toKey(txnId));
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, slowStore, timer);
+        CompletableFuture<Void> ack = new CompletableFuture<>();
+        // The load gives its last step to the handle's executor right before the lookup
+        ExecutorService executor = mock(ExecutorService.class);
+        doAnswer(__ -> {
+            FutureUtil.completeAfter(ack, ackStore.appendIndividualAck(txnId, ackOf(1, 1)));
+            return null;
+        }).when(executor).execute(any());
+
+        ackStore.replayAsync(handle, executor);
+        ack.get(5, TimeUnit.SECONDS);
+        Awaitility.await().until(() -> lookup.getNumberOfDependents() > 0);
+        assertThat(storedAcks()).hasSize(1);
+        lookup.complete(txnStore.getHeader(TxnIds.toKey(txnId)).get(5, TimeUnit.SECONDS));
+
+        if (headerExists) {
+            verify(handle, never()).abortTxn(any(), any(), anyLong());
+            assertThat(storedAcks()).hasSize(1);
+        } else {
+            verify(handle, timeout(5_000)).abortTxn(eq(txnId), any(), anyLong());
+            Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).isEmpty());
+        }
     }
 
     @Test
