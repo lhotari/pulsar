@@ -105,6 +105,7 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
         subscription = mock(PersistentSubscription.class, RETURNS_DEEP_STUBS);
         when(subscription.getTopicName()).thenReturn(SEGMENT);
         when(subscription.getName()).thenReturn(SUB);
+        when(subscription.getCursor().isDurable()).thenReturn(true);
         ackStore = new MetadataPendingAckStore(subscription, gatingStore) {
             @Override
             public CompletableFuture<Void> appendCommitMark(TxnID txnID, AckType ackType) {
@@ -231,6 +232,21 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
     /** The commits were admitted before the close, and look for the positions to acknowledge after it. */
     @Test
     public void testCloseWhileACommitIsApplied() throws Exception {
+        closeWhileCommitsAreApplied();
+
+        assertRecordsLeft();
+    }
+
+    /** Nobody takes over a non-durable subscription, or deletes its records later. */
+    @Test
+    public void testRecordsOfANonDurableSubscriptionAreDeletedAfterAClose() throws Exception {
+        when(subscription.getCursor().isDurable()).thenReturn(false);
+        closeWhileCommitsAreApplied();
+
+        Awaitility.await().untilAsserted(() -> assertThat(countRecords()).isZero());
+    }
+
+    private void closeWhileCommitsAreApplied() throws Exception {
         createEndedTransactions(TxnState.COMMITTED);
         commitMark = new CompletableFuture<>();
         openHandle();
@@ -238,8 +254,6 @@ public class PendingAckHandleImplCloseDuringRecoveryTest {
         assertThat(commitMarkRequested.await(10, TimeUnit.SECONDS)).isTrue();
         handle.closeAsync().get(10, TimeUnit.SECONDS);
         commitMark.complete(null);
-
-        assertRecordsLeft();
     }
 
     /** The control: without a close, the records are deleted. */

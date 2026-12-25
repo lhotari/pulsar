@@ -382,10 +382,10 @@ public class MetadataPendingAckStore implements PendingAckStore {
                 return;
             }
             applied.complete(null);
-            if (h != null && h.checkIfClose()) {
+            if (h != null && h.checkIfClose() && subscription.getCursor().isDurable()) {
                 // A closed handle can report success without having applied anything, so leave the records to the
                 // next owner of the subscription. A handle never leaves the closed state: if it isn't closed here, it
-                // wasn't when it handled the txn.
+                // wasn't when it handled the txn. A non-durable subscription has no next owner.
                 return;
             }
             // Successful handle call → clean up the ack op records on disk.
