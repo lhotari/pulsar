@@ -30,9 +30,11 @@ import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import static org.testng.AssertJUnit.assertEquals;
+import static org.testng.AssertJUnit.assertFalse;
 import static org.testng.AssertJUnit.assertNotNull;
 import io.netty.buffer.ByteBuf;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -45,6 +47,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import lombok.Cleanup;
@@ -80,8 +83,10 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Reader;
+import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.common.events.EventType;
@@ -91,6 +96,8 @@ import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
 import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
 import org.mockito.ArgumentCaptor;
@@ -125,6 +132,14 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
     public void setSegmentSize() {
         this.pulsarService.getConfig().setTransactionBufferSnapshotSegmentSize(8 + PROCESSOR_TOPIC.length()
                 + SEGMENT_SIZE * 3);
+        this.pulsarService.getConfig().setTransactionBufferSnapshotMaxTransactionCount(2);
+        this.pulsarService.getConfig().setTransactionBufferSnapshotMinTimeInMillis(2000);
+    }
+
+    /** For topics loaded after this. They still store their first snapshot, and one with each segment. */
+    private void disablePeriodicSnapshots() {
+        this.pulsarService.getConfig().setTransactionBufferSnapshotMaxTransactionCount(Integer.MAX_VALUE);
+        this.pulsarService.getConfig().setTransactionBufferSnapshotMinTimeInMillis(Integer.MAX_VALUE);
     }
 
     @Override
@@ -640,6 +655,383 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
         @SuppressWarnings("unchecked")
         CompletableFuture<Long> compactionFuture = (CompletableFuture<Long>) field.get(snapshotTopic);
         org.awaitility.Awaitility.await().untilAsserted(() -> assertTrue(compactionFuture.isDone()));
+    }
+
+    @DataProvider
+    public Object[][] booleans() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "booleans")
+    public void testSegmentedSnapshotStaysInUse(boolean withSingleSnapshot) throws Exception {
+        String topicName = newTopicInNewNamespace();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+        OpenTransaction open = sendWithSegmentedSnapshot(topicName, producer);
+        try {
+            this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(false);
+            if (withSingleSnapshot) {
+                // As a broker has written it that didn't find the segmented one, and the transactions neither
+                PersistentTopic topic = getPersistentTopic(topicName);
+                AbortedTxnProcessor single = new SingleSnapshotAbortedTxnProcessorImpl(topic);
+                single.takeAbortedTxnsSnapshot(topic.getManagedLedger().getLastConfirmedEntry()).get();
+                single.closeAsync().get();
+            }
+            admin.topics().unload(topicName);
+            TransactionBufferStats stats = loadAndGetStats(topicName);
+            assertEquals(stats.snapshotType, AbortedTxnProcessor.SnapshotType.Segment.toString());
+            assertEquals(stats.ongoingTxnSize, 1);
+
+            @Cleanup
+            Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName).subscriptionName("sub")
+                    .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe();
+            assertEquals(new String(consumer.receive(10, TimeUnit.SECONDS).getData()), "before");
+            assertNotReadable(topicName, open.messageId());
+            open.txn().commit().get();
+            // The messages stay in order, so the aborted one isn't delivered
+            assertEquals(new String(consumer.receive(10, TimeUnit.SECONDS).getData()), "open");
+            assertEquals(new String(consumer.receive(10, TimeUnit.SECONDS).getData()), "after");
+        } finally {
+            this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+        }
+    }
+
+    @Test
+    public void testSingleSnapshotWithoutSegmentedOne() throws Exception {
+        this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(false);
+        try {
+            String topicName = newTopicInNewNamespace();
+            @Cleanup
+            Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+            Transaction txn = newTransaction();
+            producer.newMessage(txn).value("open".getBytes()).send();
+            admin.topics().unload(topicName);
+
+            TransactionBufferStats stats = loadAndGetStats(topicName);
+            assertEquals(stats.snapshotType, AbortedTxnProcessor.SnapshotType.Single.toString());
+            assertEquals(stats.ongoingTxnSize, 1);
+            assertFalse(hasSegmentedSnapshotProperty(topicName));
+            txn.commit().get();
+        } finally {
+            this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+        }
+    }
+
+    /** The snapshot is from a broker that didn't store the property. */
+    @Test
+    public void testPropertyIsStoredWhenTopicWithSnapshotIsLoaded() throws Exception {
+        // An index written after the load would store the property, too
+        disablePeriodicSnapshots();
+        String topicName = newTopicInNewNamespace();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+        OpenTransaction open = sendWithSegmentedSnapshot(topicName, producer);
+        removeSegmentedSnapshotProperty(topicName);
+        admin.topics().unload(topicName);
+        loadAndGetStats(topicName);
+        assertTrue(hasSegmentedSnapshotProperty(topicName));
+
+        this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(false);
+        try {
+            admin.topics().unload(topicName);
+            TransactionBufferStats stats = loadAndGetStats(topicName);
+            assertEquals(stats.snapshotType, AbortedTxnProcessor.SnapshotType.Segment.toString());
+            assertEquals(stats.ongoingTxnSize, 1);
+            assertNotReadable(topicName, open.messageId());
+            open.txn().commit().get();
+            assertEquals(receive(topicName, "sub", 3), List.of("before", "open", "after"));
+        } finally {
+            this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+        }
+    }
+
+    /** The topic isn't ready before the property is stored. */
+    @Test
+    public void testLoadFailsIfPropertyCannotBeStored() throws Exception {
+        disablePeriodicSnapshots();
+        String topicName = newTopicInNewNamespace();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+        OpenTransaction open = sendWithSegmentedSnapshot(topicName, producer);
+        removeSegmentedSnapshotProperty(topicName);
+        // Otherwise, the producer loads the topic again
+        producer.close();
+        admin.topics().unload(topicName);
+        failPropertyUpdateOfNextLoad(topicName);
+        assertThatThrownBy(() -> loadAndGetStats(topicName))
+                .hasRootCauseInstanceOf(KeeperException.OperationTimeoutException.class);
+
+        Awaitility.await().ignoreExceptions().untilAsserted(() ->
+                assertEquals(loadAndGetStats(topicName).ongoingTxnSize, 1));
+        assertTrue(hasSegmentedSnapshotProperty(topicName));
+        assertNotReadable(topicName, open.messageId());
+        open.txn().commit().get();
+        assertEquals(receive(topicName, "sub", 3), List.of("before", "open", "after"));
+    }
+
+    /** The coordinator gets an error that it tries again, so the transaction doesn't stay open on the topic. */
+    @Test
+    public void testCommitSucceedsAfterLoadThatCannotStoreProperty() throws Exception {
+        disablePeriodicSnapshots();
+        String topicName = newTopicInNewNamespace();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+        OpenTransaction open = sendWithSegmentedSnapshot(topicName, producer);
+        removeSegmentedSnapshotProperty(topicName);
+        // Only the commit loads the topic
+        producer.close();
+        admin.topics().unload(topicName);
+        AtomicInteger updates = failPropertyUpdateOfNextLoad(topicName);
+        open.txn().commit().get(30, TimeUnit.SECONDS);
+
+        assertThat(updates.get()).as("the property's first update has failed").isGreaterThanOrEqualTo(2);
+        assertTrue(hasSegmentedSnapshotProperty(topicName));
+        assertEquals(loadAndGetStats(topicName).ongoingTxnSize, 0);
+        assertEquals(receive(topicName, "sub", 3), List.of("before", "open", "after"));
+    }
+
+    /** Returns the number of the updates of the topic's managed ledger up to the one that fails. */
+    private AtomicInteger failPropertyUpdateOfNextLoad(String topicName) {
+        String path = "/managed-ledgers/" + TopicName.get(topicName).getPersistenceNamingEncoding();
+        AtomicInteger updates = new AtomicInteger();
+        // The load stores its new ledger first, and then the property
+        pulsarTestContexts.get(0).getMockZooKeeper().failConditional(KeeperException.Code.OPERATIONTIMEOUT,
+                (op, updatedPath) -> op == MockZooKeeper.Op.SET && updatedPath.equals(path)
+                        && updates.incrementAndGet() == 2);
+        return updates;
+    }
+
+    /** The topic is ready without an index, so the property has to be there before its first segment. */
+    @Test
+    public void testPropertyIsStoredWhenTopicWithSingleSnapshotIsLoaded() throws Exception {
+        disablePeriodicSnapshots();
+        this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(false);
+        try {
+            String topicName = newTopicInNewNamespace();
+            @Cleanup
+            Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+            Transaction open = newTransaction();
+            producer.newMessage(open).value("open".getBytes()).send();
+            assertFalse(hasSegmentedSnapshotProperty(topicName));
+
+            this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+            admin.topics().unload(topicName);
+            TransactionBufferStats stats = loadAndGetStats(topicName);
+            assertEquals(stats.snapshotType, AbortedTxnProcessor.SnapshotType.Segment.toString());
+            assertEquals(stats.ongoingTxnSize, 1);
+            assertTrue(hasSegmentedSnapshotProperty(topicName));
+            assertNull(readLatestIndex(topicName));
+
+            // It stays segmented, and recovers from its single snapshot
+            this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(false);
+            admin.topics().unload(topicName);
+            stats = loadAndGetStats(topicName);
+            assertEquals(stats.snapshotType, AbortedTxnProcessor.SnapshotType.Segment.toString());
+            assertEquals(stats.ongoingTxnSize, 1);
+            open.commit().get();
+            assertEquals(receive(topicName, "sub", 1), List.of("open"));
+        } finally {
+            this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+        }
+    }
+
+    @Test
+    public void testNoPropertyWithoutTransactions() throws Exception {
+        String topicName = newTopicInNewNamespace();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+        producer.send("plain".getBytes());
+        admin.topics().unload(topicName);
+        assertEquals(loadAndGetStats(topicName).state, "NoSnapshot");
+        assertFalse(hasSegmentedSnapshotProperty(topicName));
+    }
+
+    /**
+     * A known limit: segmented snapshots were disabled before a broker that stores the property has loaded the topic.
+     * Nothing tells then that the topic has a segmented snapshot, and its transactions aren't found.
+     */
+    @Test
+    public void testTransactionsAreNotFoundIfPropertyWasNeverStored() throws Exception {
+        disablePeriodicSnapshots();
+        String topicName = newTopicInNewNamespace();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+        sendWithSegmentedSnapshot(topicName, producer);
+        removeSegmentedSnapshotProperty(topicName);
+        this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(false);
+        try {
+            admin.topics().unload(topicName);
+            TransactionBufferStats stats = loadAndGetStats(topicName);
+            assertEquals(stats.snapshotType, AbortedTxnProcessor.SnapshotType.Single.toString());
+            assertEquals(stats.ongoingTxnSize, 0);
+            assertEquals(receive(topicName, "sub", 4), List.of("before", "aborted", "open", "after"));
+        } finally {
+            this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+        }
+    }
+
+    /** The property is stored before the index, so a crash can leave a topic with the property and without an index. */
+    @Test(dataProvider = "booleans")
+    public void testPropertyWithoutSegmentedSnapshot(boolean withSingleSnapshot) throws Exception {
+        this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(false);
+        try {
+            String topicName = newTopicInNewNamespace();
+            @Cleanup
+            Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+            producer.send("before".getBytes());
+            Transaction open = newTransaction();
+            MessageId openMessageId = null;
+            if (withSingleSnapshot) {
+                openMessageId = producer.newMessage(open).value("open".getBytes()).send();
+            }
+            admin.topics().updateProperties(topicName,
+                    Map.of(SnapshotSegmentAbortedTxnProcessorImpl.SEGMENTED_SNAPSHOT_PROPERTY_NAME, "true"));
+            admin.topics().unload(topicName);
+
+            TransactionBufferStats stats = loadAndGetStats(topicName);
+            assertEquals(stats.snapshotType, AbortedTxnProcessor.SnapshotType.Segment.toString());
+            assertEquals(stats.state, withSingleSnapshot ? "Ready" : "NoSnapshot");
+            assertEquals(stats.ongoingTxnSize, withSingleSnapshot ? 1 : 0);
+            if (!withSingleSnapshot) {
+                openMessageId = producer.newMessage(open).value("open".getBytes()).send();
+            }
+            producer.send("after".getBytes());
+            assertNotReadable(topicName, openMessageId);
+            admin.topics().unload(topicName);
+            assertEquals(loadAndGetStats(topicName).ongoingTxnSize, 1);
+            open.commit().get();
+            assertEquals(receive(topicName, "after-commit", 3), List.of("before", "open", "after"));
+        } finally {
+            this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+        }
+    }
+
+    private boolean hasSegmentedSnapshotProperty(String topicName) throws Exception {
+        return admin.topics().getProperties(topicName)
+                .containsKey(SnapshotSegmentAbortedTxnProcessorImpl.SEGMENTED_SNAPSHOT_PROPERTY_NAME);
+    }
+
+    private void removeSegmentedSnapshotProperty(String topicName) throws Exception {
+        assertTrue(hasSegmentedSnapshotProperty(topicName));
+        admin.topics().removeProperties(topicName,
+                SnapshotSegmentAbortedTxnProcessorImpl.SEGMENTED_SNAPSHOT_PROPERTY_NAME);
+        assertFalse(hasSegmentedSnapshotProperty(topicName));
+    }
+
+    @DataProvider
+    public Object[][] leftoverIndexes() {
+        return new Object[][] {{true, false}, {true, true}, {false, false}, {false, true}};
+    }
+
+    /**
+     * The deletion of a topic can leave the index of its snapshot behind. A new topic of the same name
+     * finds it if segmented snapshots are enabled.
+     */
+    @Test(dataProvider = "leftoverIndexes")
+    public void testLeftoverIndexOfDeletedTopic(boolean segmentedEnabled, boolean segmentsGone) throws Exception {
+        String topicName = newTopicInNewNamespace();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create()) {
+            for (int i = 0; i < SEGMENT_SIZE * 2; i++) {
+                Transaction aborted = newTransaction();
+                producer.newMessage(aborted).value("old".getBytes()).send();
+                aborted.abort().get();
+            }
+        }
+        Awaitility.await().untilAsserted(() -> {
+            TransactionBufferSnapshotIndexes index = readLatestIndex(topicName);
+            assertNotNull(index);
+            assertEquals(index.getIndexList().size(), 2);
+        });
+        TransactionBufferSnapshotIndexes leftover = readLatestIndex(topicName);
+        if (segmentsGone) {
+            // As after the compaction of the topic with the segments
+            leftover.getIndexList().forEach(index -> index.setSegmentLedgerID(Long.MAX_VALUE / 2));
+        }
+        admin.topics().delete(topicName, true);
+        ReferenceCountedWriter<TransactionBufferSnapshotIndexes> writer =
+                pulsarService.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotIndexService()
+                        .getReferenceWriter(TopicName.get(topicName).getNamespaceObject());
+        writer.getFuture().get(10, TimeUnit.SECONDS).writeAsync(topicName, leftover).get(10, TimeUnit.SECONDS);
+        writer.release();
+
+        this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(segmentedEnabled);
+        try {
+            admin.topics().createNonPartitionedTopic(topicName);
+            TransactionBufferStats stats = loadAndGetStats(topicName);
+            assertEquals(stats.snapshotType, (segmentedEnabled ? AbortedTxnProcessor.SnapshotType.Segment
+                    : AbortedTxnProcessor.SnapshotType.Single).toString());
+            assertEquals(stats.ongoingTxnSize, 0);
+            Transaction open = newTransaction();
+            @Cleanup
+            Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+            producer.send("plain".getBytes());
+            Transaction committed = newTransaction();
+            producer.newMessage(committed).value("committed".getBytes()).send();
+            committed.commit().get();
+            Transaction aborted = newTransaction();
+            producer.newMessage(aborted).value("aborted".getBytes()).send();
+            aborted.abort().get();
+            MessageId openMessageId = producer.newMessage(open).value("open".getBytes()).send();
+            producer.send("after".getBytes());
+            assertNotReadable(topicName, openMessageId);
+
+            // Finds the leftover again, or the first snapshot of the new topic
+            admin.topics().unload(topicName);
+            assertEquals(loadAndGetStats(topicName).ongoingTxnSize, 1);
+            assertNotReadable(topicName, openMessageId);
+            open.commit().get();
+            assertEquals(receive(topicName, "after-commit", 4), List.of("plain", "committed", "open", "after"));
+        } finally {
+            this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
+        }
+    }
+
+    /** The first messages. They are delivered in order, so a missing one between them wasn't delivered. */
+    private List<String> receive(String topicName, String subscription, int count) throws Exception {
+        List<String> values = new ArrayList<>();
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName).subscriptionName(subscription)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe()) {
+            for (int i = 0; i < count; i++) {
+                Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+                assertNotNull(message);
+                values.add(new String(message.getData()));
+            }
+        }
+        return values;
+    }
+
+    /** Consumers only get messages up to the max read position. */
+    private void assertNotReadable(String topicName, MessageId messageId) {
+        MessageIdImpl id = (MessageIdImpl) messageId;
+        assertThat(getPersistentTopic(topicName).getMaxReadPosition())
+                .isLessThan(PositionFactory.create(id.getLedgerId(), id.getEntryId()));
+    }
+
+    private record OpenTransaction(Transaction txn, MessageId messageId) {
+    }
+
+    /** Sends a message before, in an aborted, in an open and after both transactions. Returns the open one. */
+    private OpenTransaction sendWithSegmentedSnapshot(String topicName, Producer<byte[]> producer) throws Exception {
+        assertTrue(getSnapshotAbortedTxnProcessor(topicName) instanceof SnapshotSegmentAbortedTxnProcessorImpl);
+        producer.send("before".getBytes());
+        Transaction aborted = newTransaction();
+        producer.newMessage(aborted).value("aborted".getBytes()).send();
+        aborted.abort().get();
+        Transaction open = newTransaction();
+        MessageId messageId = producer.newMessage(open).value("open".getBytes()).send();
+        producer.send("after".getBytes());
+        return new OpenTransaction(open, messageId);
+    }
+
+    private Transaction newTransaction() throws Exception {
+        return pulsarClient.newTransaction().withTransactionTimeout(5, TimeUnit.MINUTES).build().get();
+    }
+
+    private TransactionBufferStats loadAndGetStats(String topicName) throws Exception {
+        PersistentTopic topic = (PersistentTopic) pulsarService.getBrokerService().getTopic(topicName, false)
+                .get(10, TimeUnit.SECONDS).orElseThrow();
+        topic.getTransactionBuffer().checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS);
+        return topic.getTransactionBuffer().getStats(false, false);
     }
 
     /**
