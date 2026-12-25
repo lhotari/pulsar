@@ -933,11 +933,12 @@ public class AcknowledgementsGroupingTrackerTest {
         doReturn(false).when(closingConsumer).isAckReceiptEnabled();
         tracker.close();
 
+        // The consumer closes the tracker under its lock. Waiting for the receipt itself could run the callback here
+        assertThat(callbackThread).succeedsWithin(10, TimeUnit.SECONDS)
+                .as("callbacks must not run on the closing thread")
+                .isNotSameAs(Thread.currentThread());
         assertFailsWithAlreadyClosed(individual);
         assertFailsWithAlreadyClosed(cumulative);
-        // The consumer closes the tracker under its lock
-        assertThat(callbackThread.join()).as("callbacks must not run on the closing thread")
-                .isNotSameAs(Thread.currentThread());
 
         // An ack that passed the consumer's state check before the close
         doReturn(cnx).when(closingConsumer).getClientCnx();
