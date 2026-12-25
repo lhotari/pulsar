@@ -643,6 +643,15 @@ public class DualMetadataStore implements MetadataStoreExtended {
     }
 
     @Override
+    public CompletableFuture<Void> deleteSequenceRange(String prefix, long startInclusive, long endExclusive,
+                                                       Set<Option> opts) {
+        // Not on the target store either: the caller's number can be from the source store, where the sequence has
+        // other numbers. In the target store it could be above the latest record, and all of them would be deleted.
+        // A broker that is configured with the target store doesn't use this class.
+        return CompletableFuture.completedFuture(null);
+    }
+
+    @Override
     public Runnable registerCancellableListener(Consumer<Notification> listener) {
         return registerCancellableListener(listener, listeners, sourceStore::registerCancellableListener,
                 targetListener -> targetStore.registerCancellableListener(targetListener));

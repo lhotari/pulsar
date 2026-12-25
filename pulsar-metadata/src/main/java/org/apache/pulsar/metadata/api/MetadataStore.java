@@ -494,6 +494,37 @@ public interface MetadataStore extends AutoCloseable {
     }
 
     /**
+     * Delete the records of a sequence with a number in a range, in one operation. The sequence is one written via
+     * {@link Option.SequenceKeysDeltas} with a single delta, of which only the latest records are of interest.
+     *
+     * <p>Optional: a store that doesn't support it does nothing, which is the default. The call can block, for example
+     * while too many requests of the store are pending, so don't make it on a thread that completes them.
+     *
+     * <p>The caller has to make sure that
+     * <ul>
+     *   <li>{@code endExclusive} is not above the number of the latest record. A sequence without records can start
+     *       again from its first number. The number has to be from this store.</li>
+     *   <li>no other path starts with {@code prefix} and a {@code -}, except for the records of this sequence: every
+     *       record between the first and the last key is deleted.</li>
+     * </ul>
+     *
+     * <p>Listeners don't get a {@link NotificationType#Deleted} for each record, only one
+     * {@link NotificationType#ChildrenChanged} for each of the parents of the sequence. As with the other operations,
+     * there is none for {@code /}.
+     *
+     * @param prefix         the path that the records of the sequence were put to
+     * @param startInclusive the first number to delete, 0 or higher
+     * @param endExclusive   the first number to keep
+     * @param opts           the set of {@link Option options} for this operation, which must have the
+     *                       {@link Option.PartitionKey} that the records were put with
+     * @return a future that completes when the records are deleted
+     */
+    default CompletableFuture<Void> deleteSequenceRange(String prefix, long startInclusive, long endExclusive,
+                                                        Set<Option> opts) {
+        return CompletableFuture.completedFuture(null);
+    }
+
+    /**
      * Returns the default metadata cache config.
      *
      * @return default metadata cache config

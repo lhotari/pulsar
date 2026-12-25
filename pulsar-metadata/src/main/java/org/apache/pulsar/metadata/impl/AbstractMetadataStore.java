@@ -1090,11 +1090,24 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
      * 2. starts with '/'
      * 3. not ends with '/', except root path "/"
      */
-   static boolean isValidPath(String path) {
+    protected static boolean isValidPath(String path) {
         return "/".equals(path)
                 || StringUtils.isNotBlank(path)
                 && path.startsWith("/")
                 && !path.endsWith("/");
+    }
+
+    /**
+     * Drops the deleted paths from the caches, all of them children of one path. A value that is being read is dropped
+     * too, as it can be from before the delete.
+     */
+    protected void invalidateChildRange(String startInclusive, String endExclusive) {
+        Predicate<String> deleted = path -> path.compareTo(startInclusive) >= 0 && path.compareTo(endExclusive) < 0;
+        existsCache.asMap().keySet().removeIf(deleted);
+        childrenCache.asMap().keySet().removeIf(deleted);
+        String parent = parent(startInclusive);
+        childrenCache.synchronous().invalidate(parent != null ? parent : "/");
+        metadataCaches.forEach(c -> c.invalidateIf(deleted));
     }
 
     protected void notifyParentChildrenChanged(String path) {

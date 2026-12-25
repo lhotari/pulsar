@@ -40,14 +40,18 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -218,6 +222,71 @@ public class MetadataTransactionBufferTest {
         assertThat(tb.getOngoingTxnCount()).isZero();
         assertThat(tb.isTxnAborted(aborted, abortedPos)).isTrue();
         assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
+    }
+
+    @DataProvider
+    public Object[][] participants() {
+        return new Object[][] {{"unloaded"}, {"slow"}};
+    }
+
+    /**
+     * The coordinator deletes old events: the one of this outcome is gone when the participant is loaded again, or
+     * when a slow subscription delivers the next event. Any later event does, and a loaded participant needs none.
+     */
+    @Test(dataProvider = "participants")
+    public void outcomeWhoseEventWasDeleted_isApplied(String participant) throws Exception {
+        Map<String, Consumer<String>> listeners = new ConcurrentHashMap<>();
+        MetadataStore withheld = spy(store);
+        doAnswer(invocation -> {
+            listeners.put(invocation.getArgument(0), invocation.getArgument(1));
+            return (AutoCloseable) () -> { };
+        }).when(withheld).subscribeSequence(any(), any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, new TxnMetadataStore(withheld));
+        tb.checkIfTBRecoverCompletely().get();
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        Position position = tb.appendBufferToTxn(txnId, 0, payload("a")).get();
+        if (participant.equals("unloaded")) {
+            tb.closeAsync().get(10, TimeUnit.SECONDS);
+        }
+
+        abortTxn(txnId);
+        TxnMetadataStore coordinator = new TxnMetadataStore(store, () -> true);
+        for (int i = 1; i <= 4; i++) {
+            // The later ones are of other transactions
+            coordinator.publishSegmentEvent(SEGMENT,
+                    new TxnEvent(TxnIds.toKey(new TxnID(1, i)), TxnState.ABORTED)).get();
+        }
+        String parent = TxnPaths.segmentOutcomesParent(SEGMENT);
+        String latest = deleteOlderEvents(parent);
+
+        MetadataTransactionBuffer current = tb;
+        if (participant.equals("unloaded")) {
+            current = new MetadataTransactionBuffer(topic, new TxnMetadataStore(withheld));
+            current.checkIfTBRecoverCompletely().get();
+        } else {
+            assertThat(tb.getOngoingTxnCount()).isOne();
+            listeners.get(parent).accept(latest);
+        }
+
+        MetadataTransactionBuffer loaded = current;
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(loaded.isTxnAborted(txnId, position)).isTrue();
+            assertThat(loaded.getOngoingTxnCount()).isZero();
+            assertThat(loaded.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
+        });
+    }
+
+    /** Deletes all events of the participant but the latest, whose path is returned. */
+    private String deleteOlderEvents(String parent) throws Exception {
+        String directory = parent.substring(0, parent.lastIndexOf('/'));
+        List<String> events = store.getChildren(directory).get().stream().map(name -> directory + "/" + name)
+                .filter(path -> path.startsWith(parent + "-")).sorted().toList();
+        assertThat(events).hasSize(4);
+        for (String event : events.subList(0, 3)) {
+            store.delete(event, Optional.empty()).get();
+        }
+        return events.get(3);
     }
 
     private void signal(TxnID txnId, TxnState state, List<Boolean> toOutcomes) throws Exception {
