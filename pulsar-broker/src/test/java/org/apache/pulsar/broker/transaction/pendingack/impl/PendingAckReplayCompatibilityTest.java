@@ -366,6 +366,40 @@ public class PendingAckReplayCompatibilityTest {
         accept(TXN2, part(3, 0b101));
     }
 
+    @DataProvider
+    public Object[][] logsWithCursorReset() {
+        // Whether the cursor keeps batch index acks, and whether the log has an entry after the reset
+        return new Object[][] {{true, true}, {true, false}, {false, true}, {false, false}};
+    }
+
+    /** As in the broker that did the reset, only the acks of the open transactions are left. */
+    @Test(dataProvider = "logsWithCursorReset")
+    public void testPartsOfBatchAfterCursorReset(boolean batchIndexAcks, boolean laterEntry) throws Exception {
+        log.appendIndividualAck(TXN1, List.of(part(0, 0b101)));
+        log.appendCommitMark(TXN1, AckType.Individual);
+        log.appendIndividualAck(TXN2, List.of(part(3, 0b110)));
+        log.saveCursorReset();
+        if (laterEntry) {
+            log.appendIndividualAck(TXN3, List.of(Y));
+        }
+        cursorKeepsBatchIndexAcks(batchIndexAcks);
+        load();
+        assertThat(pending().get(BATCH)).isEqualTo("[6]");
+    }
+
+    /** The reset releases what is left of aborted and committed acks without a batch size, before the later acks. */
+    @Test
+    public void testAckOfWholeBatchAfterCursorReset() throws Exception {
+        log.appendIndividualAck(TXN1, List.of(part(0, 0b101)));
+        log.appendCommitMark(TXN1, AckType.Individual);
+        log.appendIndividualAck(TXN2, List.of(part(0, 0b110)));
+        log.appendAbortMark(TXN2, AckType.Individual);
+        log.saveCursorReset();
+        log.appendIndividualAck(TXN3, List.of(MutablePair.of(BATCH, 3), Y));
+        load();
+        assertThat(commit(TXN3)).containsOnlyKeys(BATCH, Y.left);
+    }
+
     /** After the commit of a part of a batch, the rest of the batch can still be acknowledged. */
     @Test
     public void testPartOfBatchBeforeCursorReset() {
