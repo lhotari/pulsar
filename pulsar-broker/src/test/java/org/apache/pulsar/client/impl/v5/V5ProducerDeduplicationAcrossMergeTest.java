@@ -21,19 +21,24 @@ package org.apache.pulsar.client.impl.v5;
 import static org.assertj.core.api.Assertions.assertThat;
 import io.netty.channel.Channel;
 import java.time.Duration;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.Producer;
 import org.apache.pulsar.client.api.v5.PulsarClient;
+import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
@@ -80,6 +85,79 @@ public class V5ProducerDeduplicationAcrossMergeTest extends V5ProducerDeduplicat
             f.assertStoredOnce(pending.sends());
             assertThat(firstSendOfA).isCompletedExceptionally();
         }
+    }
+
+    /**
+     * A blocking send of 8 waits behind 7, which is being built, and is interrupted. The application waits for the
+     * result of 7 before it sends 8 again: the blocking send can throw before the future of 7 shows a failure. 7 has
+     * to fail with 8, and not only when it has been built, or the application would wait for as long as that takes.
+     */
+    @Test
+    public void testExplicitSequenceIdFailsTogetherWithAHigherOne() throws Exception {
+        try (Fixture f = new Fixture(Duration.ofSeconds(30))) {
+            String key = keysPerActiveSegment(f.topic).get(0);
+            var producer = (ScalableTopicProducer<Long>) f.producer;
+            var call7 = new CompletableFuture<CompletableFuture<MessageId>>();
+            // The new send of 8, or null if 7 has failed
+            var sentAgain = new CompletableFuture<CompletableFuture<MessageId>>();
+            // Read when the message is built.
+            Map<String, String> properties = new AbstractMap<>() {
+                @Override
+                public Set<Entry<String, String>> entrySet() {
+                    if (!sentAgain.isDone()) {
+                        try {
+                            interruptBlockingSend(f.producer, key, 8);
+                            boolean failed = awaitFailure(call7.get(30, TimeUnit.SECONDS));
+                            sentAgain.complete(failed ? null : f.send(key, 8));
+                        } catch (Throwable e) {
+                            // The producer would take it for a message that can't be built.
+                            sentAgain.completeExceptionally(e);
+                        }
+                    }
+                    return Map.of("name", "value").entrySet();
+                }
+            };
+            var first7 = producer.sendInternalAsync(key, 7L, properties, null, 7L, null, null, null, null);
+            call7.complete(first7);
+            var again8 = sentAgain.get(60, TimeUnit.SECONDS);
+            f.awaitDone(again8 == null ? Map.of(7L, first7) : Map.of(7L, first7, 8L, again8));
+            assertThat(first7).isCompletedExceptionally();
+
+            Map<Long, CompletableFuture<MessageId>> sends = new TreeMap<>();
+            sends.put(7L, f.send(key, 7));
+            sends.put(8L, again8 == null ? f.send(key, 8) : again8);
+            f.awaitDone(sends);
+            f.assertStoredOnce(sends);
+            assertThat(again8).as("7 failed only after 8 was sent again").isNull();
+        }
+    }
+
+    /** Wait for the failure of a send; false if it has no result after a while, or succeeds. */
+    private static boolean awaitFailure(CompletableFuture<MessageId> send) throws Exception {
+        try {
+            send.get(5, TimeUnit.SECONDS);
+            return false;
+        } catch (TimeoutException e) {
+            return false;
+        } catch (ExecutionException e) {
+            return true;
+        }
+    }
+
+    private static void interruptBlockingSend(Producer<Long> producer, String key, long sequenceId) {
+        var failure = new CompletableFuture<Throwable>();
+        Thread sender = new Thread(() -> {
+            try {
+                producer.newMessage().key(key).value(sequenceId).sequenceId(sequenceId).send();
+                failure.complete(null);
+            } catch (Throwable e) {
+                failure.complete(e);
+            }
+        });
+        sender.start();
+        Awaitility.await().until(() -> ((ScalableTopicProducer<Long>) producer).queuedDispatchCount() == 1);
+        sender.interrupt();
+        assertThat(failure).succeedsWithin(10, TimeUnit.SECONDS).isInstanceOf(PulsarClientException.class);
     }
 
     /** Segment B's connection recovers after the merge: it answers the pending send, which it didn't store. */
