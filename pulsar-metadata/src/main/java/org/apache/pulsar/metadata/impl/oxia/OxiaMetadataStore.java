@@ -51,6 +51,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import lombok.CustomLog;
 import lombok.NonNull;
@@ -103,11 +104,55 @@ public class OxiaMetadataStore extends AbstractMetadataStore {
             MetadataStoreConfig metadataStoreConfig,
             boolean enableSessionWatcher)
             throws Exception {
+        this(identity -> newClientBuilder(serviceAddress, namespace, metadataStoreConfig, identity),
+                metadataStoreConfig);
+    }
+
+    @VisibleForTesting
+    OxiaMetadataStore(Function<String, OxiaClientBuilder> clientBuilderForIdentity,
+                      MetadataStoreConfig metadataStoreConfig) throws Exception {
         super("oxia-metadata", Objects.requireNonNull(metadataStoreConfig).getOpenTelemetry(),
                 metadataStoreConfig.getNodeSizeStats(), metadataStoreConfig.getNumSerDesThreads());
 
         synchronizer = Optional.ofNullable(metadataStoreConfig.getSynchronizer());
         identity = UUID.randomUUID().toString();
+        CompletableFuture<AsyncOxiaClient> clientFuture = null;
+        try {
+            OxiaClientBuilder oxiaClientBuilder = clientBuilderForIdentity.apply(identity);
+            clientFuture = oxiaClientBuilder.asyncClient();
+            client = clientFuture.get();
+            // The one the client was built with, which the config file can set
+            requestTimeout = ((OxiaClientBuilderImpl) oxiaClientBuilder).getClientConfig().requestTimeout();
+            init();
+        } catch (Throwable t) {
+            closeAfterFailedStart(clientFuture, t);
+            throw t;
+        }
+    }
+
+    /** Nobody else can close the threads that the superclass has started, and the client. */
+    private void closeAfterFailedStart(CompletableFuture<AsyncOxiaClient> clientFuture, Throwable failure) {
+        isClosed.set(true);
+        if (clientFuture != null) {
+            // The wait for the client can be interrupted, so the client can also arrive later. This uses another
+            // thread, because close() must not run in a thread of the client.
+            clientFuture.thenAcceptAsync(arrivedClient -> {
+                try {
+                    arrivedClient.close();
+                } catch (Exception e) {
+                    log.warn().exception(e).log("Failed to close the Oxia client after a failed start");
+                }
+            });
+        }
+        try {
+            super.close();
+        } catch (Exception e) {
+            failure.addSuppressed(e);
+        }
+    }
+
+    private static OxiaClientBuilder newClientBuilder(String serviceAddress, String namespace,
+                                                      MetadataStoreConfig metadataStoreConfig, String identity) {
         OxiaClientBuilder oxiaClientBuilder = OxiaClientBuilder
                 .create(serviceAddress)
                 .clientIdentifier(identity)
@@ -117,16 +162,14 @@ public class OxiaMetadataStore extends AbstractMetadataStore {
         if (StringUtils.isNotBlank(metadataStoreConfig.getConfigFilePath())) {
             oxiaClientBuilder.loadConfig(metadataStoreConfig.getConfigFilePath());
         }
-        client = oxiaClientBuilder.asyncClient().get();
-        // The one the client was built with, which the config file can set
-        requestTimeout = ((OxiaClientBuilderImpl) oxiaClientBuilder).getClientConfig().requestTimeout();
-        init();
+        return oxiaClientBuilder;
     }
 
     private void init() {
-        updateMetadataEventSynchronizer(synchronizer.orElse(null));
-
         client.notifications(this::notificationCallback);
+
+        // The last step, since a store can't be unregistered from the synchronizer when its start fails
+        updateMetadataEventSynchronizer(synchronizer.orElse(null));
     }
 
     private void notificationCallback(Notification notification) {
