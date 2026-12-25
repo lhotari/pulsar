@@ -3878,6 +3878,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             @ApiResponse(responseCode = "404", description = "Namespace or topic does not exist"),
             @ApiResponse(responseCode = "405", description = "Termination of a partitioned topic is not allowed"),
             @ApiResponse(responseCode = "406", description = "Need to provide a persistent topic name"),
+            @ApiResponse(responseCode = "409", description = "A transaction is open on the topic"),
             @ApiResponse(responseCode = "412", description = "Topic name is not valid"),
             @ApiResponse(responseCode = "500", description = "Internal server error"),
             @ApiResponse(responseCode = "503", description = "Failed to validate global cluster configuration")})
@@ -3918,6 +3919,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Namespace or topic does not exist"),
             @ApiResponse(responseCode = "405", description = "Termination of a non-partitioned topic is not allowed"),
+            @ApiResponse(responseCode = "409", description = "A transaction is open on the topic"),
             @ApiResponse(responseCode = "412", description = "Topic name is not valid"),
             @ApiResponse(responseCode = "500", description = "Internal server error"),
             @ApiResponse(responseCode = "503", description = "Failed to validate global cluster configuration")})

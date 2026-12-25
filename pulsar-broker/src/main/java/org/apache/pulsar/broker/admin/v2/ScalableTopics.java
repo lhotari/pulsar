@@ -52,6 +52,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.admin.AdminResource;
@@ -66,6 +68,7 @@ import org.apache.pulsar.broker.service.scalable.SegmentTopicStatsBuilder;
 import org.apache.pulsar.broker.topiclistlimit.TopicListing;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AuthAction;
@@ -95,6 +98,9 @@ import org.glassfish.jersey.uri.UriComponent;
 @Produces(MediaType.APPLICATION_JSON)
 @Tag(name = "scalable topic", description = "Scalable topic admin APIs")
 public class ScalableTopics extends AdminResource {
+
+    /** The states of a transaction buffer in which it knows its open transactions, after a successful recovery. */
+    private static final Set<String> RECOVERED_TRANSACTION_BUFFER_STATES = Set.of("Ready", "NoSnapshot");
 
     private ScalableTopicResources resources() {
         return pulsar().getPulsarResources().getScalableTopicResources();
@@ -293,7 +299,8 @@ public class ScalableTopics extends AdminResource {
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Topic doesn't exist"),
             @ApiResponse(responseCode = "409", description = "Already a scalable topic, being created as one, or "
-                    + "legacy v4 clients are still connected and force was not set"),
+                    + "legacy v4 clients are still connected and force was not set, or a transaction is open on the "
+                    + "topic"),
             @ApiResponse(responseCode = "500", description = "Internal server error")})
     public void migrateToScalable(
             @Suspended final AsyncResponse asyncResponse,
@@ -349,6 +356,7 @@ public class ScalableTopics extends AdminResource {
      *   <li>reject if scalable metadata already exists;</li>
      *   <li>resolve the source topic's existence + partition count;</li>
      *   <li>unless {@code force}, reject if any legacy v4 client is still connected;</li>
+     *   <li>reject if a transaction is open on the topic: it couldn't be ended after the termination;</li>
      *   <li>build the migrated layout (sealed legacy parents + active children);</li>
      *   <li>create the new child segment topics;</li>
      *   <li>grant on the scalable topic the permissions granted on the regular topic, so the
@@ -365,12 +373,16 @@ public class ScalableTopics extends AdminResource {
         return resources().runWithCreationLock(scalableName,
                         lock -> createMigratedScalableTopicAsync(scalableName, persistentBase, force, lock))
                 .thenCompose(partitions -> terminateLegacyTopicsAsync(persistentBase, partitions)
-                        .whenComplete((__, ex) -> {
-                            if (ex != null) {
-                                // The topic is scalable now. Its controller retries the termination, so make
-                                // sure that there is one, also if no consumer or admin request creates it.
-                                createControllerAfterFailedMigration(scalableName);
-                            }
+                        .exceptionallyCompose(ex -> {
+                            // The topic is scalable now. Its controller retries the termination, so make
+                            // sure that there is one, also if no consumer or admin request creates it.
+                            createControllerAfterFailedMigration(scalableName);
+                            Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                            boolean refused = cause instanceof PulsarAdminException.ConflictException;
+                            return CompletableFuture.failedFuture(!refused ? ex : new RestException(
+                                    Response.Status.CONFLICT, "The topic has been migrated, but its old topic isn't "
+                                            + "terminated yet. The broker tries it again until it succeeds. Cause: "
+                                            + cause.getMessage()));
                         }));
     }
 
@@ -411,7 +423,8 @@ public class ScalableTopics extends AdminResource {
             CompletableFuture<Void> precheck = force
                     ? CompletableFuture.completedFuture(null)
                     : checkNoLegacyConnectionsAsync(persistentBase, partitions);
-            return precheck.thenApply(__ -> partitions);
+            return precheck.thenCompose(__ -> checkNoOpenTransactionsAsync(persistentBase, partitions))
+                    .thenApply(__ -> partitions);
         }).thenCompose(partitions -> {
             ScalableTopicMetadata metadata =
                     ScalableTopicController.createMigratedMetadata(persistentBase, partitions,
@@ -469,6 +482,60 @@ public class ScalableTopics extends AdminResource {
                                 + "; disconnect them (or all clients are V5) before migrating, "
                                 + "or retry with force=true");
             }
+        });
+    }
+
+    /**
+     * Reject the migration if a transaction is open on the source topic. This is only to reject it before anything has
+     * changed: a transaction that opens later is found by the termination of the topic, which is then repeated.
+     */
+    private CompletableFuture<Void> checkNoOpenTransactionsAsync(TopicName persistentBase, int partitions) {
+        if (!pulsar().getConfiguration().isTransactionCoordinatorEnabled()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        final PulsarAdmin admin;
+        try {
+            admin = pulsar().getAdminClient();
+        } catch (Exception e) {
+            return CompletableFuture.failedFuture(e);
+        }
+        // Each partition is asked on its own: the statistics of a partitioned topic leave out those that fail
+        List<CompletableFuture<Long>> openTransactions = new ArrayList<>();
+        CompletableFuture<Void> checked = new CompletableFuture<Void>()
+                .orTimeout(pulsar().getConfiguration().getMetadataStoreOperationTimeoutSeconds(), TimeUnit.SECONDS);
+        for (int i = 0; i < Math.max(partitions, 1); i++) {
+            String topic = (partitions > 0 ? persistentBase.getPartition(i) : persistentBase).toString();
+            // The statistics of the transaction buffer don't load the topic, those of the topic do
+            openTransactions.add(admin.topics().getStatsAsync(topic)
+                    .thenCompose(__ -> countOpenTransactionsAsync(admin, topic, checked)));
+        }
+        FutureUtil.completeAfter(checked, FutureUtil.waitForAll(openTransactions).thenAccept(__ -> {
+            long open = openTransactions.stream().mapToLong(CompletableFuture::join).sum();
+            if (open > 0) {
+                throw new RestException(Response.Status.CONFLICT, open + " transaction(s) open on " + persistentBase
+                        + "; commit or abort them, or wait until they time out, before migrating (also with "
+                        + "force=true)");
+            }
+        }));
+        return checked.exceptionally(ex -> {
+            throw FutureUtil.unwrapCompletionException(ex) instanceof TimeoutException
+                    ? new RestException(Response.Status.SERVICE_UNAVAILABLE, "The open transactions of "
+                            + persistentBase + " aren't known yet, for example since a transaction buffer is still "
+                            + "recovering; try again")
+                    : FutureUtil.wrapToCompletionException(ex);
+        });
+    }
+
+    /** Asks again while the transaction buffer recovers, as it does after a load of the topic. */
+    private static CompletableFuture<Long> countOpenTransactionsAsync(PulsarAdmin admin, String topic,
+                                                                      CompletableFuture<Void> checked) {
+        return admin.transactions().getTransactionBufferStatsAsync(topic).thenCompose(stats -> {
+            // Without statistics, the topic has no transactions
+            if (stats == null || RECOVERED_TRANSACTION_BUFFER_STATES.contains(stats.state) || checked.isDone()) {
+                return CompletableFuture.completedFuture(stats == null ? 0L : stats.ongoingTxnSize);
+            }
+            return CompletableFuture.runAsync(() -> { }, CompletableFuture.delayedExecutor(100, TimeUnit.MILLISECONDS))
+                    .thenCompose(__ -> countOpenTransactionsAsync(admin, topic, checked));
         });
     }
 
