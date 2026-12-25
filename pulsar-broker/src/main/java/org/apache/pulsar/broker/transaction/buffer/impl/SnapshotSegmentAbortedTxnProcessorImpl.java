@@ -896,7 +896,8 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                             final String topicName;
                             final String key;
                             try {
-                                topicName = message.getValue().getTopicName();
+                                // Deleted segments have no value, also those that this loop has just deleted
+                                topicName = message.getValue() == null ? null : message.getValue().getTopicName();
                                 key = message.getKey();
                             } finally {
                                 message.release();
