@@ -54,6 +54,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -81,8 +82,10 @@ import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.transaction.buffer.impl.InMemTransactionBufferProvider;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
+import org.apache.pulsar.broker.transaction.pendingack.TxnAckGeneration;
 import org.apache.pulsar.broker.transaction.pendingack.impl.InMemoryPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
+import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleDisabled;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
 import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -923,6 +926,47 @@ public class PersistentSubscriptionTest {
     }
 
     /** The replay would apply old commits after the reset otherwise. */
+    /**
+     * The acks from before a reset are told from later ones by the generation, which has to change also if the pending
+     * ack handle isn't there.
+     */
+    @Test
+    public void testResetCursorOfSegmentStoresNewTxnAckGeneration() {
+        AtomicReference<AsyncCallbacks.ResetCursorCallback> resetCallback = new AtomicReference<>();
+        doAnswer(invocation -> {
+            resetCallback.set(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+        Map<String, String> properties = new ConcurrentHashMap<>(Map.of(TxnAckGeneration.PROPERTY, "before"));
+        doReturn(properties).when(cursorMock).getCursorProperties();
+        ManagedLedgerException failure = new ManagedLedgerException("not stored");
+        doReturn(CompletableFuture.failedFuture(failure)).doAnswer(invocation -> {
+            properties.put(invocation.getArgument(0), invocation.getArgument(1));
+            return CompletableFuture.completedFuture(null);
+        }).when(cursorMock).putCursorProperty(any(), any());
+        PersistentTopic segment = spy(topic);
+        doReturn("segment://prop/ns-abc/topic/0000-ffff-0").when(segment).getName();
+        pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+        PersistentSubscription subscription = new PersistentSubscription(segment, subName, cursorMock, false);
+        assertThat(subscription.getPendingAckHandle()).isInstanceOf(PendingAckHandleDisabled.class);
+        Position target = PositionFactory.create(1, 20);
+
+        assertThatThrownBy(() -> subscription.resetCursor(target).get(5, TimeUnit.SECONDS)).hasRootCause(failure);
+        assertThat(resetCallback).hasNullValue();
+        assertThat(properties).containsEntry(TxnAckGeneration.PROPERTY, "before");
+
+        CompletableFuture<Void> reset = subscription.resetCursor(target);
+        Awaitility.await().untilAsserted(() -> assertThat(resetCallback).doesNotHaveNullValue());
+        String stored = properties.get(TxnAckGeneration.PROPERTY);
+        assertThat(stored).isNotEqualTo("before");
+        // An ack that gets in before the cursor is reset must not name the new generation
+        assertThat(subscription.getTxnAckGeneration().getOrCreate()).isCompletedWithValue(null);
+
+        resetCallback.get().resetComplete(null);
+        assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(subscription.getTxnAckGeneration().getOrCreate()).isCompletedWithValue(stored);
+    }
+
     @Test
     public void testResetCursorWaitsForLoadingPendingAckLog() {
         doAnswer(invocation -> {

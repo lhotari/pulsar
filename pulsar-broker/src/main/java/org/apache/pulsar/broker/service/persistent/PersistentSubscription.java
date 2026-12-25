@@ -81,6 +81,7 @@ import org.apache.pulsar.broker.service.plugin.FilterContext;
 import org.apache.pulsar.broker.stats.OpenTelemetryMessageFinderStats.FindReason;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
+import org.apache.pulsar.broker.transaction.pendingack.TxnAckGeneration;
 import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleDisabled;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
@@ -139,6 +140,9 @@ public class PersistentSubscription extends AbstractSubscription {
     private volatile ReplicatedSubscriptionSnapshotCache replicatedSubscriptionSnapshotCache;
     @Getter
     private final PendingAckHandle pendingAckHandle;
+    /** Only used on segments, whose acks are stored as records in the metadata store. */
+    @Getter
+    private final TxnAckGeneration txnAckGeneration;
     private volatile CompletableFuture<Void> fenceFuture;
     private volatile CompletableFuture<Void> inProgressResetCursorFuture;
     private volatile CompletableFuture<Void> inProgressBacklogClearFuture;
@@ -194,6 +198,7 @@ public class PersistentSubscription extends AbstractSubscription {
                 .attr("subscription", subName)
                 .build();
         this.expiryMonitor = new PersistentMessageExpiryMonitor(topic, subscriptionName, cursor, this);
+        this.txnAckGeneration = new TxnAckGeneration(cursor);
         if (replicated != null) {
             this.setReplicated(replicated);
         }
@@ -1191,6 +1196,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
                     return null;
                 })
+                .thenCompose(__ -> startResetOfTxnAckGeneration())
                 .thenCompose(__ -> saveResetForPendingAcks().exceptionally(e -> {
                     Throwable cause = FutureUtil.unwrapCompletionException(e);
                     throw new CompletionException(new BrokerServiceException("The reset has changed nothing on "
@@ -1281,12 +1287,31 @@ public class PersistentSubscription extends AbstractSubscription {
         return future;
     }
 
+    /**
+     * Not left to the pending ack handle: the records of a segment also have to be told from later ones if the handle
+     * has failed, or while transactions are disabled.
+     */
+    private CompletableFuture<Void> startResetOfTxnAckGeneration() {
+        if (!TopicName.get(topicName).isSegment()
+                || !config.isTransactionCoordinatorEnabled() && !txnAckGeneration.isStored()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return FutureUtil.supplySafely(() -> txnAckGeneration.startReset(
+                Duration.ofSeconds(config.getMetadataStoreOperationTimeoutSeconds()))).exceptionally(e -> {
+            Throwable cause = FutureUtil.unwrapCompletionException(e);
+            throw new CompletionException(new BrokerServiceException("The cursor of subscription " + subName
+                    + " hasn't been reset, because the reset couldn't be saved for the transactional acks: " + cause,
+                    cause));
+        });
+    }
+
     private CompletableFuture<Void> saveResetForPendingAcks() {
         return FutureUtil.supplySafely(() -> pendingAckHandle.saveCursorReset(
                 Duration.ofSeconds(config.getMetadataStoreOperationTimeoutSeconds())));
     }
 
     private void unfenceAfterReset() {
+        txnAckGeneration.endReset();
         // A close that has started meanwhile keeps the fence, and removes it itself if it fails. No lock here: this can
         // run under the lock of the dispatcher, which has to be taken after the one of the subscription.
         if (fenceFuture == null) {
@@ -2025,7 +2050,13 @@ public class PersistentSubscription extends AbstractSubscription {
 
     @Override
     public Map<String, String> getSubscriptionProperties() {
-        return cursor.getCursorProperties();
+        Map<String, String> properties = cursor.getCursorProperties();
+        if (properties == null || !properties.containsKey(TxnAckGeneration.PROPERTY)) {
+            return properties;
+        }
+        // updateSubscriptionProperties() keeps it, and refuses to set it: properties that were read can be written back
+        return properties.entrySet().stream().filter(property -> !TxnAckGeneration.PROPERTY.equals(property.getKey()))
+                .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
     }
 
     public Position getPositionInPendingAck(Position position) {

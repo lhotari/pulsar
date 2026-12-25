@@ -1,0 +1,270 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pulsar.broker.transaction.pendingack;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.mockito.invocation.InvocationOnMock;
+import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.Test;
+
+@Test(groups = "broker")
+public class TxnAckGenerationTest {
+
+    private static final Duration TIMEOUT = Duration.ofSeconds(30);
+
+    private ManagedCursor cursor;
+    private Map<String, String> properties;
+    private TxnAckGeneration generation;
+
+    @BeforeMethod
+    public void setUp() {
+        cursor = mock(ManagedCursor.class);
+        properties = new ConcurrentHashMap<>();
+        when(cursor.getCursorProperties()).thenReturn(properties);
+        doAnswer(this::store).when(cursor).putCursorProperty(any(), any());
+        generation = new TxnAckGeneration(cursor);
+    }
+
+    @Test
+    public void testStoredOnceAndUsedAgainByNextOwner() {
+        assertThat(generation.isStored()).isFalse();
+
+        String first = generation.getOrCreate().join();
+
+        assertThat(first).matches("[0-9a-f]{16}").isEqualTo(stored());
+        assertThat(generation.isStored()).isTrue();
+        assertThat(generation.getOrCreate()).isCompletedWithValue(first);
+        assertThat(new TxnAckGeneration(cursor).getOrCreate()).isCompletedWithValue(first);
+        verify(cursor, times(1)).putCursorProperty(any(), any());
+    }
+
+    @Test
+    public void testStoredAgainAfterConflictWithOtherWriteOfCursor() {
+        doReturn(conflict()).doReturn(conflict()).doAnswer(this::store).when(cursor).putCursorProperty(any(), any());
+
+        assertThat(generation.getOrCreate()).isCompletedWithValueMatching(value -> value.equals(stored()));
+    }
+
+    @Test
+    public void testUsesGenerationOfOtherOwnerAfterConflict() {
+        doAnswer(invocation -> {
+            properties.put(TxnAckGeneration.PROPERTY, "other");
+            return conflict();
+        }).when(cursor).putCursorProperty(any(), any());
+
+        assertThat(generation.getOrCreate()).isCompletedWithValue("other");
+        verify(cursor, times(1)).putCursorProperty(any(), any());
+    }
+
+    @Test
+    public void testGivesUpIfConflictsDontEnd() {
+        doReturn(conflict()).when(cursor).putCursorProperty(any(), any());
+
+        assertThat(generation.getOrCreate()).isCompletedExceptionally();
+        assertThat(generation.startReset(TIMEOUT)).isCompletedExceptionally();
+    }
+
+    @Test
+    public void testAcksDuringResetKeepGenerationFromBefore() {
+        String before = generation.getOrCreate().join();
+        CompletableFuture<Void> storing = new CompletableFuture<>();
+        doAnswer(invocation -> storing.thenCompose(__ -> store(invocation)))
+                .when(cursor).putCursorProperty(any(), any());
+
+        CompletableFuture<Void> started = generation.startReset(TIMEOUT);
+        assertThat(started).isNotDone();
+        assertThat(generation.getOrCreate()).isCompletedWithValue(before);
+        storing.complete(null);
+        assertThat(started).isCompleted();
+
+        // The cursor isn't reset yet: the reset undoes an ack that is applied now
+        assertThat(stored()).isNotEqualTo(before);
+        assertThat(generation.getOrCreate()).isCompletedWithValue(before);
+
+        generation.endReset();
+        assertThat(generation.getOrCreate()).isCompletedWithValue(stored());
+    }
+
+    @Test
+    public void testAcksDuringResetHaveNoGenerationIfNoneIsKnown() {
+        generation.startReset(TIMEOUT).join();
+
+        // Not the new one, which is stored already
+        assertThat(stored()).isNotNull();
+        assertThat(generation.getOrCreate()).isCompletedWithValue(null);
+
+        generation.endReset();
+        assertThat(generation.getOrCreate()).isCompletedWithValue(stored());
+    }
+
+    @Test
+    public void testResetWaitsForFirstGeneration() {
+        CompletableFuture<Void> storing = new CompletableFuture<>();
+        // The first write also has a conflict with another write of the cursor
+        doAnswer(invocation -> storing.thenCompose(__ -> conflict())).doAnswer(this::store)
+                .when(cursor).putCursorProperty(any(), any());
+        CompletableFuture<String> ofFirstAck = generation.getOrCreate();
+
+        CompletableFuture<Void> started = generation.startReset(TIMEOUT);
+        assertThat(started).isNotDone();
+        verify(cursor, times(1)).putCursorProperty(any(), any());
+
+        storing.complete(null);
+        assertThat(started).isCompleted();
+        assertThat(ofFirstAck).isCompletedWithValueMatching(value -> !value.equals(stored()));
+        assertThat(generation.getOrCreate()).isCompletedWithValue(ofFirstAck.join());
+    }
+
+    @Test
+    public void testResetGoesOnIfFirstGenerationIsNotStored() {
+        CompletableFuture<Void> storing = new CompletableFuture<>();
+        doReturn(storing).doAnswer(this::store).when(cursor).putCursorProperty(any(), any());
+        CompletableFuture<String> ofFirstAck = generation.getOrCreate();
+        CompletableFuture<Void> started = generation.startReset(TIMEOUT);
+        assertThat(started).isNotDone();
+
+        storing.completeExceptionally(new ManagedLedgerException("not stored"));
+
+        assertThat(started).isCompleted();
+        assertThat(ofFirstAck).isCompletedExceptionally();
+        assertThat(stored()).isNotNull();
+        assertThat(generation.getOrCreate()).isCompletedWithValue(null);
+    }
+
+    @Test
+    public void testResetFailsIfFirstGenerationIsNotStoredInTime() {
+        CompletableFuture<Void> storing = new CompletableFuture<>();
+        doAnswer(invocation -> storing.thenCompose(__ -> store(invocation))).doAnswer(this::store)
+                .when(cursor).putCursorProperty(any(), any());
+        CompletableFuture<String> ofFirstAck = generation.getOrCreate();
+
+        assertThat(generation.startReset(Duration.ofMillis(10))).failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(TimeoutException.class);
+        generation.endReset();
+        // The next one has to wait for the first generation too
+        CompletableFuture<Void> secondReset = generation.startReset(TIMEOUT);
+        assertThat(secondReset).isNotDone();
+
+        storing.complete(null);
+        assertThat(secondReset).isCompleted();
+        assertThat(ofFirstAck.join()).isNotEqualTo(stored());
+        generation.endReset();
+        assertThat(generation.getOrCreate()).isCompletedWithValue(stored());
+        // The one that failed has stored nothing after all
+        verify(cursor, times(2)).putCursorProperty(any(), any());
+    }
+
+    @Test
+    public void testLateWriteOfFailedResetDoesNotReplaceLaterOne() {
+        CompletableFuture<Void> lateConflict = new CompletableFuture<>();
+        doReturn(lateConflict).doAnswer(this::store).when(cursor).putCursorProperty(any(), any());
+        assertThat(generation.startReset(Duration.ofMillis(10))).failsWithin(10, TimeUnit.SECONDS);
+        generation.endReset();
+
+        generation.startReset(TIMEOUT).join();
+        String ofSecondReset = stored();
+        lateConflict.completeExceptionally(
+                new ManagedLedgerException.BadVersionException("the cursor's metadata has changed"));
+
+        assertThat(stored()).isEqualTo(ofSecondReset);
+        generation.endReset();
+        assertThat(generation.getOrCreate()).isCompletedWithValue(ofSecondReset);
+    }
+
+    @Test
+    public void testResetReplacesGenerationAfterConflict() {
+        String before = generation.getOrCreate().join();
+        doReturn(conflict()).doAnswer(this::store).when(cursor).putCursorProperty(any(), any());
+
+        assertThat(generation.startReset(TIMEOUT)).isCompleted();
+
+        assertThat(stored()).isNotEqualTo(before);
+    }
+
+    @Test
+    public void testEachResetUsesTheGenerationThatItStored() {
+        generation.startReset(TIMEOUT).join();
+        String ofFirstReset = stored();
+        generation.endReset();
+        // For example, another owner has stored it since
+        properties.put(TxnAckGeneration.PROPERTY, "other");
+        assertThat(generation.getOrCreate()).isCompletedWithValue(ofFirstReset);
+
+        generation.startReset(TIMEOUT).join();
+        String ofSecondReset = stored();
+        assertThat(ofSecondReset).isNotEqualTo(ofFirstReset).isNotEqualTo("other");
+        assertThat(generation.getOrCreate()).isCompletedWithValue(ofFirstReset);
+        generation.endReset();
+        assertThat(generation.getOrCreate()).isCompletedWithValue(ofSecondReset);
+    }
+
+    @Test
+    public void testFailedResetKeepsStoredGeneration() {
+        String before = generation.getOrCreate().join();
+        doReturn(CompletableFuture.failedFuture(new ManagedLedgerException("not stored")))
+                .when(cursor).putCursorProperty(any(), any());
+
+        assertThat(generation.startReset(TIMEOUT)).isCompletedExceptionally();
+        generation.endReset();
+
+        assertThat(generation.getOrCreate()).isCompletedWithValue(before);
+    }
+
+    @Test
+    public void testEndWithoutStartedResetChangesNothing() {
+        generation.endReset();
+        verify(cursor, never()).putCursorProperty(any(), any());
+
+        String before = generation.getOrCreate().join();
+        generation.endReset();
+        assertThat(generation.getOrCreate()).isCompletedWithValue(before);
+        verify(cursor, times(1)).putCursorProperty(eq(TxnAckGeneration.PROPERTY), any());
+    }
+
+    private CompletableFuture<Void> store(InvocationOnMock invocation) {
+        properties.put(invocation.getArgument(0), invocation.getArgument(1));
+        return CompletableFuture.completedFuture(null);
+    }
+
+    private String stored() {
+        return properties.get(TxnAckGeneration.PROPERTY);
+    }
+
+    private static CompletableFuture<Void> conflict() {
+        return CompletableFuture.failedFuture(
+                new ManagedLedgerException.BadVersionException("the cursor's metadata has changed"));
+    }
+}
