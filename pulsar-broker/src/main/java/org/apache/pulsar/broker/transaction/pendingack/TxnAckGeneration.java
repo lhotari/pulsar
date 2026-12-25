@@ -53,8 +53,11 @@ public class TxnAckGeneration {
     private final Set<Reset> resets = new HashSet<>();
     /** The last one that a reset has stored since there are resets in progress. Guarded by this. */
     private String storedByResets;
-    /** Whether a reset has ended without storing one since there are resets in progress. Guarded by this. */
-    private boolean resetsWithoutGeneration;
+    /**
+     * Whether {@link #storedByResets} may not be the one that the cursor has, since a reset has ended without storing
+     * one, or more than one was stored and the answers can come in another order. Guarded by this.
+     */
+    private boolean loadAfterResets;
 
     public TxnAckGeneration(ManagedCursor cursor) {
         this.cursor = cursor;
@@ -135,10 +138,14 @@ public class TxnAckGeneration {
             synchronized (TxnAckGeneration.this) {
                 if (resets.contains(this)) {
                     stored = true;
+                    loadAfterResets |= storedByResets != null;
                     storedByResets = generation;
                 } else if (resets.isEmpty()) {
                     // After the timeout, so the acks may use the one from before
                     loadAgain();
+                } else {
+                    // After the timeout, and maybe also after the answer to a reset that is still in progress
+                    loadAfterResets = true;
                 }
             }
         }
@@ -152,17 +159,17 @@ public class TxnAckGeneration {
                 if (!resets.remove(this)) {
                     return;
                 }
-                resetsWithoutGeneration |= !stored;
+                loadAfterResets |= !stored;
                 if (!resets.isEmpty()) {
                     return;
                 }
-                if (resetsWithoutGeneration) {
+                if (loadAfterResets) {
                     // It isn't known which one is stored
                     loadAgain();
                 } else {
                     current = CompletableFuture.completedFuture(storedByResets);
                 }
-                resetsWithoutGeneration = false;
+                loadAfterResets = false;
                 storedByResets = null;
             }
         }

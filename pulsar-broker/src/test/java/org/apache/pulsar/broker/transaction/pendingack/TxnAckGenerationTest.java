@@ -29,6 +29,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -310,6 +311,56 @@ public class TxnAckGenerationTest {
         storing.complete(null);
 
         assertThat(stored()).isNotEqualTo(before);
+        assertThat(generation.getOrCreate()).isCompletedWithValue(stored());
+    }
+
+    /** The answer to the write of the reset that has timed out comes after the one of the other reset. */
+    @Test(dataProvider = "booleans")
+    public void testLateSuccessOfFailedResetDuringAnotherOneIsUsed(boolean endsBeforeTheOtherStarts) {
+        String before = generation.getOrCreate().join();
+        CompletableFuture<Void> storing = new CompletableFuture<>();
+        doAnswer(invocation -> storing.thenCompose(__ -> store(invocation))).doAnswer(this::store)
+                .when(cursor).putCursorProperty(any(), any());
+        TxnAckGeneration.Reset failed = generation.newReset();
+        assertThat(failed.start(Duration.ofMillis(10))).failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(TimeoutException.class);
+        TxnAckGeneration.Reset other = generation.newReset();
+        if (endsBeforeTheOtherStarts) {
+            failed.end();
+            other.start(TIMEOUT).join();
+        } else {
+            other.start(TIMEOUT).join();
+            failed.end();
+        }
+        String ofOther = stored();
+
+        storing.complete(null);
+        assertThat(stored()).isNotEqualTo(ofOther);
+        // After the failed reset it isn't known which one is stored
+        assertThat(generation.getOrCreate()).isCompletedWithValue(endsBeforeTheOtherStarts ? null : before);
+
+        other.end();
+        assertThat(generation.getOrCreate()).isCompletedWithValue(stored());
+    }
+
+    @Test(dataProvider = "booleans")
+    public void testOverlappingResetsUseTheGenerationThatTheCursorHas(boolean answersInOrder) {
+        List<CompletableFuture<Void>> answers = List.of(new CompletableFuture<>(), new CompletableFuture<>());
+        doAnswer(invocation -> store(invocation).thenCompose(__ -> answers.get(0)))
+                .doAnswer(invocation -> store(invocation).thenCompose(__ -> answers.get(1)))
+                .when(cursor).putCursorProperty(any(), any());
+        TxnAckGeneration.Reset first = generation.newReset();
+        TxnAckGeneration.Reset second = generation.newReset();
+        CompletableFuture<Void> firstStarted = first.start(TIMEOUT);
+        CompletableFuture<Void> secondStarted = second.start(TIMEOUT);
+
+        answers.get(answersInOrder ? 0 : 1).complete(null);
+        answers.get(answersInOrder ? 1 : 0).complete(null);
+        assertThat(firstStarted).isCompleted();
+        assertThat(secondStarted).isCompleted();
+        first.end();
+        second.end();
+
         assertThat(generation.getOrCreate()).isCompletedWithValue(stored());
     }
 
