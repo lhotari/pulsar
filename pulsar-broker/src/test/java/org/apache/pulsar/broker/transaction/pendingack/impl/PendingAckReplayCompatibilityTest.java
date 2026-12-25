@@ -196,6 +196,22 @@ public class PendingAckReplayCompatibilityTest {
         assertThat(commit(TXN3)).containsOnlyKeys(BATCH);
     }
 
+    /**
+     * A known limit: the replay takes the ack of transaction 3 for one that an older version rejected. The messages are
+     * delivered again, although transaction 3 commits.
+     */
+    @Test
+    public void testReloadAfterAckAfterAbortNextToAckWithoutBatchSize() throws Exception {
+        accept(TXN1, part(2, 0b10));
+        accept(TXN2, part(0, 0b01));
+        abort(TXN1);
+        accept(TXN3, part(2, 0b10), Y);
+        load();
+        assertThat(pending()).containsOnly(Map.entry(BATCH, "[1]"));
+        handle.commitTxn(TXN3, Map.of(), 0).get(10, TimeUnit.SECONDS);
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
     @Test
     public void testDisjointAcksWithoutBatchSizeOrWithZeroWords() throws Exception {
         accept(TXN1, part(65, -2, 1));

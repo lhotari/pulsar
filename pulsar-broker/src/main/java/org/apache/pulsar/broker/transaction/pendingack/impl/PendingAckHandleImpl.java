@@ -952,6 +952,10 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     private void releaseIndividualAcks(Set<Position> positions) {
         // No other transaction has a message that isn't in a batch, or the same whole batch
         List<Position> partsOfBatches = positions.stream().filter(AckSetStateUtil::hasAckSet).toList();
+        if (partsOfBatches.isEmpty()) {
+            positions.forEach(individualAckPositions::remove);
+            return;
+        }
         Map<Position, MutablePair<Position, Integer>> remaining = new HashMap<>();
         for (var txnAcks : individualAckOfTransaction.values()) {
             for (Position position : partsOfBatches) {
