@@ -361,6 +361,10 @@ public class MetadataPendingAckStore implements PendingAckStore {
 
     /** Runs on the handle's executor, see {@link TxnAckGeneration.Reset#start}. */
     private CompletableFuture<Void> acknowledgeLoadedAcks(Collection<String> committedTxns) {
+        if (subscription.getPendingAckHandle() == null) {
+            // The handle starts the load in the subscription's constructor, and retries this exception
+            return FutureUtil.failedFuture(new MetadataStoreException("The subscription isn't initialized yet"));
+        }
         List<LoadedAck> acks = new ArrayList<>();
         synchronized (lock) {
             if (closed) {

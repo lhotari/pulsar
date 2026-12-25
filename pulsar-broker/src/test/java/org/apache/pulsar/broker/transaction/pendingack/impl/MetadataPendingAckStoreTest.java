@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -37,6 +38,7 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import io.netty.util.HashedWheelTimer;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
 import java.time.Duration;
@@ -58,6 +60,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.LongStream;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -66,7 +69,10 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.commons.lang3.tuple.MutablePair;
+import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.metadata.TxnHeader;
 import org.apache.pulsar.broker.transaction.metadata.TxnIds;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
@@ -74,6 +80,8 @@ import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.broker.transaction.metadata.Versioned;
+import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
+import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.TxnAckGeneration;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -141,6 +149,7 @@ public class MetadataPendingAckStoreTest {
         when(subscription.acknowledgeMessageAsync(any(), any(), any()))
                 .thenReturn(CompletableFuture.completedFuture(null));
         handle = mock(PendingAckHandleImpl.class);
+        when(subscription.getPendingAckHandle()).thenReturn(handle);
         when(handle.changeToReadyState()).thenReturn(true);
         when(handle.commitTxn(any(), any(), org.mockito.ArgumentMatchers.anyLong()))
                 .thenReturn(CompletableFuture.completedFuture(null));
@@ -1355,6 +1364,64 @@ public class MetadataPendingAckStoreTest {
 
         verify(handle, timeout(5_000)).exceptionHandleFuture(argThat(e ->
                 FutureUtil.unwrapCompletionException(e) instanceof MetadataStoreException));
+    }
+
+    @DataProvider
+    public Object[][] failedLoads() {
+        return new Object[][] {{true, false}, {true, true}, {false, false}, {false, true}};
+    }
+
+    /**
+     * With a real handle, whose first attempt fails: the scan has a timeout, or the constructor of the subscription, in
+     * which the handle starts the load, hasn't ended.
+     */
+    @Test(dataProvider = "failedLoads")
+    public void failedLoad_isTriedAgainUnlessTheHandleIsClosed(boolean scanFails, boolean closed) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        openTxnWithStoredAck(txnId);
+        commitHeader(txnId);
+        TxnMetadataStore slowStore = spy(txnStore);
+        if (scanFails) {
+            doReturn(CompletableFuture.failedFuture(new TimeoutException("scan"))).doCallRealMethod().when(slowStore)
+                    .listAcksBySegmentSubscription(any(), any(), any());
+        }
+        TransactionPendingAckStoreProvider provider = mock(TransactionPendingAckStoreProvider.class);
+        when(provider.checkInitializedBefore(subscription)).thenReturn(CompletableFuture.completedFuture(true));
+        when(provider.newPendingAckStore(subscription)).thenAnswer(__ -> CompletableFuture.completedFuture(
+                new MetadataPendingAckStore(subscription, slowStore, timer)));
+        HashedWheelTimer handleTimer = mock(HashedWheelTimer.class);
+        PersistentTopic topic = mock(PersistentTopic.class, RETURNS_DEEP_STUBS);
+        when(subscription.getTopic()).thenReturn(topic);
+        PulsarService pulsar = topic.getBrokerService().getPulsar();
+        when(pulsar.getTransactionExecutorProvider().getExecutor(any(PendingAckHandleImpl.class)))
+                .thenReturn(handleExecutor);
+        when(pulsar.getTransactionPendingAckStoreProvider()).thenReturn(provider);
+        when(pulsar.getTransactionTimer()).thenReturn(handleTimer);
+        AtomicReference<PendingAckHandle> handleOfSubscription = new AtomicReference<>();
+        when(subscription.getPendingAckHandle()).thenAnswer(__ -> handleOfSubscription.get());
+
+        PendingAckHandleImpl realHandle = new PendingAckHandleImpl(subscription);
+        ArgumentCaptor<TimerTask> retry = ArgumentCaptor.forClass(TimerTask.class);
+        verify(handleTimer, timeout(5_000)).newTimeout(retry.capture(), anyLong(), any());
+        assertThat(realHandle.pendingAckHandleFuture()).as("future that the consumers wait for").isNotDone();
+        assertThat(acknowledged()).isEmpty();
+        handleOfSubscription.set(realHandle);
+        if (closed) {
+            realHandle.closeAsync().get(5, TimeUnit.SECONDS);
+        }
+        retry.getValue().run(null);
+
+        if (closed) {
+            assertThat(realHandle.pendingAckHandleFuture()).failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat().withCauseInstanceOf(ServiceUnitNotReadyException.class);
+            assertThat(acknowledged()).isEmpty();
+            assertThat(storedAcks()).hasSize(1);
+        } else {
+            assertThat(realHandle.pendingAckHandleFuture()).succeedsWithin(5, TimeUnit.SECONDS);
+            assertThat(acknowledged()).containsExactly(List.of("3:1"));
+        }
+        verify(provider, times(closed ? 1 : 2)).newPendingAckStore(subscription);
+        verify(handleTimer, times(1)).newTimeout(any(), anyLong(), any());
     }
 
     // ---- helpers ----------------------------------------------------------
