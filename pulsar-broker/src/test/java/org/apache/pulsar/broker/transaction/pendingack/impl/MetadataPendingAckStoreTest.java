@@ -22,12 +22,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
@@ -39,6 +42,7 @@ import io.netty.util.TimerTask;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -51,10 +55,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.LongStream;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -71,6 +77,7 @@ import org.apache.pulsar.broker.transaction.metadata.Versioned;
 import org.apache.pulsar.broker.transaction.pendingack.TxnAckGeneration;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.util.ExecutorProvider;
+import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
@@ -79,6 +86,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.invocation.InvocationOnMock;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -104,6 +112,7 @@ public class MetadataPendingAckStoreTest {
     private Map<String, String> cursorProperties;
     private PendingAckHandleImpl handle;
     private Timer timer;
+    private ExecutorService handleExecutor;
 
     /** Returns the URL of a metadata store without any data. */
     protected String startMetadataStore() {
@@ -125,7 +134,14 @@ public class MetadataPendingAckStoreTest {
         when(cursor.getCursorProperties()).thenReturn(cursorProperties);
         when(cursor.putCursorProperty(any(), any())).thenAnswer(this::storeCursorProperty);
         timer = mock(Timer.class);
+        handleExecutor = Executors.newSingleThreadExecutor();
+        ManagedLedger managedLedger = mock(ManagedLedger.class);
+        when(cursor.getManagedLedger()).thenReturn(managedLedger);
+        when(managedLedger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(3, 99));
+        when(subscription.acknowledgeMessageAsync(any(), any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
         handle = mock(PendingAckHandleImpl.class);
+        when(handle.changeToReadyState()).thenReturn(true);
         when(handle.commitTxn(any(), any(), org.mockito.ArgumentMatchers.anyLong()))
                 .thenReturn(CompletableFuture.completedFuture(null));
         when(handle.abortTxn(any(), any(), org.mockito.ArgumentMatchers.anyLong()))
@@ -134,6 +150,10 @@ public class MetadataPendingAckStoreTest {
 
     @AfterMethod(alwaysRun = true)
     public void tearDown() throws Exception {
+        if (handleExecutor != null) {
+            handleExecutor.shutdownNow();
+            handleExecutor = null;
+        }
         if (store != null) {
             store.close();
             store = null;
@@ -143,7 +163,7 @@ public class MetadataPendingAckStoreTest {
     @Test
     public void appendIndividualAck_writesTxnOpsAndTracksOpenTxn() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
 
         TxnID txnId = new TxnID(1, 1);
@@ -167,7 +187,7 @@ public class MetadataPendingAckStoreTest {
     @Test
     public void appendCumulativeAck_writesSingleRecordWithCumulativeTrue() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
 
         TxnID txnId = new TxnID(1, 1);
@@ -268,7 +288,7 @@ public class MetadataPendingAckStoreTest {
 
         CompletableFuture<Void> first = ackStore.appendIndividualAck(new TxnID(1, 1), ackOf(1, 1));
         TxnAckGeneration.Reset reset = generation.newReset();
-        CompletableFuture<Void> started = reset.start(Duration.ofSeconds(30));
+        CompletableFuture<Void> started = reset.start(Duration.ofSeconds(30), handleExecutor);
         assertThat(started).as("reset while the first generation is being stored").isNotDone();
         if (stored) {
             storing.complete(null);
@@ -355,7 +375,7 @@ public class MetadataPendingAckStoreTest {
         CompletableFuture<Stat> appending = new CompletableFuture<>();
         doReturn(appending).when(slowStore).appendOp(any(), any());
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, slowStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
 
         CompletableFuture<Void> ack = ackStore.appendIndividualAck(new TxnID(1, 1), Collections.singletonList(
@@ -380,7 +400,7 @@ public class MetadataPendingAckStoreTest {
         CompletableFuture<Stat> appending = new CompletableFuture<>();
         doReturn(appending).when(slowStore).appendOp(any(), any());
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, slowStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
 
         CompletableFuture<Void> ack = ackStore.appendIndividualAck(new TxnID(1, 1), Collections.singletonList(
@@ -438,7 +458,7 @@ public class MetadataPendingAckStoreTest {
     @Test
     public void appendCommitMarkAndAbortMark_areNoOps() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
 
         // The TC drives commits/aborts via subscription events; SPI-level marks are intentional
@@ -450,7 +470,7 @@ public class MetadataPendingAckStoreTest {
     @Test
     public void commitEvent_callsHandleCommitTxn_andDeletesOpRecords() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
 
         TxnID txnId = new TxnID(1, 1);
@@ -481,7 +501,7 @@ public class MetadataPendingAckStoreTest {
     @Test
     public void abortEvent_callsHandleAbortTxn_andDeletesOpRecords() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
 
         TxnID txnId = new TxnID(1, 1);
@@ -507,7 +527,7 @@ public class MetadataPendingAckStoreTest {
     @Test
     public void applyIfTerminal_failsAndKeepsTheTxnTrackedWhenTheHandleRejectsTheApply() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
 
         TxnID txnId = new TxnID(1, 1);
@@ -531,7 +551,7 @@ public class MetadataPendingAckStoreTest {
     @Test
     public void applyIfTerminal_waitsForTheApplyInProgress() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
 
         TxnID txnId = new TxnID(1, 1);
@@ -579,7 +599,7 @@ public class MetadataPendingAckStoreTest {
                 new TxnOp(TxnOpKind.ACK, SEGMENT, SUB, 7L, 3L, false)).get();
 
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
 
         // Terminal txn was discovered during recovery → commitTxn fired and its op record cleaned up.
@@ -605,7 +625,7 @@ public class MetadataPendingAckStoreTest {
         doReturn(CompletableFuture.failedFuture(new MetadataStoreException("append failed")))
                 .when(failingStore).appendOp(any(), any());
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
@@ -634,7 +654,7 @@ public class MetadataPendingAckStoreTest {
             return releaseAppends.get(appends.getAndIncrement()).thenCompose(__ -> txnStore.appendOp(txnIdKey, op));
         }).when(slowStore).appendOp(any(), any());
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, slowStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
@@ -674,7 +694,7 @@ public class MetadataPendingAckStoreTest {
         CompletableFuture<Stat> append = new CompletableFuture<>();
         doReturn(append).when(slowStore).appendOp(any(), any());
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, slowStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
@@ -707,7 +727,7 @@ public class MetadataPendingAckStoreTest {
     @Test
     public void checkOpenTxns_keepsTheTxnTrackedWhileItsOutcomeIsBeingApplied() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
@@ -732,7 +752,7 @@ public class MetadataPendingAckStoreTest {
     @Test
     public void checkOpenTxns_isScheduledOnceWhileTxnsAreOpen() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         verifyScheduledChecks(0);
 
@@ -762,7 +782,7 @@ public class MetadataPendingAckStoreTest {
     public void checkOpenTxns_appliesNothingWhenTheStoreIsClosedMeanwhile() throws Exception {
         TxnMetadataStore slowStore = spy(txnStore);
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, slowStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
@@ -793,7 +813,7 @@ public class MetadataPendingAckStoreTest {
                     .thenCompose(__ -> CompletableFuture.failedFuture(new MetadataStoreException("append failed")));
         }).when(failingStore).appendOp(any(), any());
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
@@ -816,7 +836,7 @@ public class MetadataPendingAckStoreTest {
     public void commitOfATxnWithAConfirmedAndAFailedAck_appliesBoth() throws Exception {
         TxnMetadataStore failingStore = spy(txnStore);
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
@@ -845,7 +865,7 @@ public class MetadataPendingAckStoreTest {
         CompletableFuture<Stat> appending = new CompletableFuture<>();
         doReturn(appending).when(slowStore).appendOp(any(), any());
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, slowStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
@@ -880,7 +900,7 @@ public class MetadataPendingAckStoreTest {
         for (Duration keepDuration : List.of(Duration.ofMinutes(1), Duration.ZERO)) {
             MetadataPendingAckStore ackStore =
                     new MetadataPendingAckStore(subscription, txnStore, timer, keepDuration);
-            ackStore.replayAsync(handle, null);
+            ackStore.replayAsync(handle, handleExecutor);
             ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
             if (!keepDuration.isZero()) {
                 commitWithAcks(ackStore, new TxnID(1, 1), 5);
@@ -934,7 +954,7 @@ public class MetadataPendingAckStoreTest {
     public void records_areDeletedWithoutAScan() throws Exception {
         TxnMetadataStore spyStore = spy(txnStore);
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, spyStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
@@ -951,7 +971,7 @@ public class MetadataPendingAckStoreTest {
     public void recordOfAFailedAppend_isDeletedWithTheOthersOfTheTxn() throws Exception {
         TxnMetadataStore failingStore = spy(txnStore);
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
@@ -971,7 +991,7 @@ public class MetadataPendingAckStoreTest {
     public void keptRecords_areDeletedAtTheNextCheckAfterAFailure() throws Exception {
         TxnMetadataStore failingStore = spy(txnStore);
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         commitWithAcks(ackStore, new TxnID(1, 1), 5, 6);
         when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 6));
@@ -988,7 +1008,7 @@ public class MetadataPendingAckStoreTest {
     public void keptRecordsAboveTheLimit_areDeletedAtTheNextCheckAfterAFailure() throws Exception {
         TxnMetadataStore failingStore = spy(txnStore);
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         doReturn(CompletableFuture.failedFuture(new MetadataStoreException("delete failed")))
                 .doCallRealMethod().when(failingStore).deleteOps(any());
@@ -1006,7 +1026,7 @@ public class MetadataPendingAckStoreTest {
         doReturn(CompletableFuture.failedFuture(new MetadataStoreException("delete failed")))
                 .doCallRealMethod().when(failingStore).deleteOps(any());
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         createOpenHeader(txnId);
@@ -1029,7 +1049,7 @@ public class MetadataPendingAckStoreTest {
     public void failedAckAfterTheCommit_leavesTheKeptRecordsOfItsTxn() throws Exception {
         TxnMetadataStore failingStore = spy(txnStore);
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         TxnID txnId = new TxnID(1, 1);
         commitWithAcks(ackStore, txnId, 5);
@@ -1062,26 +1082,22 @@ public class MetadataPendingAckStoreTest {
         previous.closeAsync().get(5, TimeUnit.SECONDS);
         commitHeader(committed);
         abortHeader(aborted);
-        // The handle isn't ready, so it applies the outcomes later
-        CompletableFuture<Void> applied = new CompletableFuture<>();
-        doReturn(applied).when(handle).commitTxn(any(), any(), anyLong());
-        doReturn(applied).when(handle).abortTxn(any(), any(), anyLong());
         when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 9));
         TxnMetadataStore failingStore = spy(txnStore);
         CompletableFuture<Object> reading = new CompletableFuture<>();
         doReturn(reading).when(failingStore).getHeader(TxnIds.toKey(unreadable));
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
-        ackStore.replayAsync(handle, null);
-        Awaitility.await().untilAsserted(() -> {
-            verify(handle).commitTxn(any(), any(), anyLong());
-            verify(handle).abortTxn(any(), any(), anyLong());
-        });
+        ackStore.replayAsync(handle, handleExecutor);
+        verify(failingStore, timeout(5_000).times(3)).getHeader(any());
 
         reading.completeExceptionally(new MetadataStoreException("read failed"));
         assertThatThrownBy(() -> ackStore.recoveryFuture().get(5, TimeUnit.SECONDS))
                 .hasRootCauseMessage("read failed");
-        applied.complete(null);
         ackStore.checkKeptRecords();
+
+        assertThat(acknowledged()).isEmpty();
+        verify(handle, never()).commitTxn(any(), any(), anyLong());
+        verify(handle, never()).abortTxn(any(), any(), anyLong());
 
         verify(failingStore, never()).deleteOps(any());
         verifyScheduledKeptRecordsChecks(0);
@@ -1098,7 +1114,7 @@ public class MetadataPendingAckStoreTest {
         // The cursor has no written position while it is reset
         when(cursor.getPersistentMarkDeletedPosition()).thenReturn(null);
         TxnAckGeneration.Reset reset = subscription.getTxnAckGeneration().newReset();
-        reset.start(Duration.ofSeconds(30)).get(5, TimeUnit.SECONDS);
+        reset.start(Duration.ofSeconds(30), handleExecutor).get(5, TimeUnit.SECONDS);
         ackStore.checkKeptRecords();
         when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 0));
         reset.end();
@@ -1125,7 +1141,247 @@ public class MetadataPendingAckStoreTest {
         Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).isEmpty());
     }
 
+    // ---- Acks from before the load -----------------------------------------
+
+    @Test
+    public void load_acknowledgesTheIndividualAcksOfCommittedTxnsBeforeTheHandleIsReady() throws Exception {
+        cursorProperties.put(TxnAckGeneration.PROPERTY, "current");
+        TxnID committed = new TxnID(1, 1);
+        TxnID alsoCommitted = new TxnID(1, 2);
+        TxnID aborted = new TxnID(1, 3);
+        TxnID open = new TxnID(1, 4);
+        for (TxnID txnId : List.of(committed, alsoCommitted, aborted, open)) {
+            createOpenHeader(txnId);
+        }
+        storeAck(committed, 3, 1, null, null, "current");
+        storeAck(committed, 3, 2, null, new long[] {0b1110L}, "current");
+        storeAck(alsoCommitted, 3, 2, null, new long[] {0b1011L}, "current");
+        storeAck(committed, 3, 3, null, new long[] {0b10L}, "current");
+        storeAck(alsoCommitted, 3, 3, null, new long[] {0b01L}, "current");
+        // Of another cursor, from before the generation, cumulative, and after the end of the segment
+        storeAck(committed, 3, 4, null, null, "other");
+        storeAck(committed, 3, 5, null, null, null);
+        storeAck(committed, 3, 6, true, null, null);
+        storeAck(committed, 3, 100, null, null, "current");
+        storeAck(aborted, 3, 7, null, null, "current");
+        storeAck(open, 3, 8, null, null, "current");
+        commitHeader(committed);
+        commitHeader(alsoCommitted);
+        abortHeader(aborted);
+
+        replayedStore();
+
+        assertThat(acknowledged()).containsExactly(List.of("3:1", "3:2 [10]", "3:3"));
+        InOrder inOrder = inOrder(subscription, handle);
+        inOrder.verify(subscription).acknowledgeMessageAsync(any(), eq(AckType.Individual), any());
+        inOrder.verify(handle, timeout(5_000)).changeToReadyState();
+        verify(handle, timeout(5_000)).completeHandleFuture();
+        // Those of the cursor stay until it has written the acks, and so does the open one
+        Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).extracting(TxnOp::getEntryId)
+                .containsExactlyInAnyOrder(1L, 2L, 2L, 3L, 3L, 4L, 5L, 100L, 8L));
+    }
+
+    @DataProvider
+    public Object[][] outcomes() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "outcomes")
+    public void outcomeAfterTheLoad_acknowledgesTheLoadedAcksOnlyIfCommitted(boolean commit) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        openTxnWithStoredAck(txnId);
+        MetadataPendingAckStore ackStore = replayedStore();
+        assertThat(acknowledged()).isEmpty();
+
+        if (commit) {
+            commitHeader(txnId);
+        } else {
+            abortHeader(txnId);
+        }
+        ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+
+        if (commit) {
+            assertThat(acknowledged()).containsExactly(List.of("3:1"));
+            InOrder inOrder = inOrder(subscription, handle);
+            inOrder.verify(subscription).acknowledgeMessageAsync(any(), any(), any());
+            inOrder.verify(handle).commitTxn(eq(txnId), any(), anyLong());
+        } else {
+            assertThat(acknowledged()).isEmpty();
+            verify(handle).abortTxn(eq(txnId), any(), anyLong());
+            Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).isEmpty());
+        }
+    }
+
+    @Test
+    public void ackOfCommittedTxn_isAppliedAgainAfterACrash() throws Exception {
+        cursorProperties.put(TxnAckGeneration.PROPERTY, "current");
+        commitWithAcks(replayedStore(), new TxnID(1, 1), 1);
+        assertThat(acknowledged()).as("acks of this load, which the handle applies").isEmpty();
+
+        // The first store isn't closed, and the cursor hasn't written the ack
+        replayedStore();
+
+        assertThat(acknowledged()).containsExactly(List.of("3:1"));
+    }
+
+    @Test
+    public void loadedAcks_areNotAppliedAfterAReset() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        openTxnWithStoredAck(txnId);
+        MetadataPendingAckStore ackStore = replayedStore();
+
+        TxnAckGeneration.Reset reset = subscription.getTxnAckGeneration().newReset();
+        reset.start(Duration.ofSeconds(30), handleExecutor).get(5, TimeUnit.SECONDS);
+        reset.end();
+        commitHeader(txnId);
+        ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+        replayedStore();
+
+        assertThat(acknowledged()).isEmpty();
+    }
+
+    @Test
+    public void loadedAcks_areNotAppliedDuringAReset() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        openTxnWithStoredAck(txnId);
+        MetadataPendingAckStore ackStore = replayedStore();
+        // Its generation isn't stored yet
+        doReturn(new CompletableFuture<>()).when(cursor).putCursorProperty(any(), any());
+        subscription.getTxnAckGeneration().newReset().start(Duration.ofSeconds(30), handleExecutor);
+
+        commitHeader(txnId);
+        ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+        replayedStore();
+
+        assertThat(acknowledged()).isEmpty();
+    }
+
+    @Test
+    public void reset_waitsForLoadedAcksThatAreBeingApplied() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        openTxnWithStoredAck(txnId);
+        MetadataPendingAckStore ackStore = replayedStore();
+        CountDownLatch applying = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        when(subscription.acknowledgeMessageAsync(any(), any(), any())).thenAnswer(__ -> {
+            applying.countDown();
+            assertThat(proceed.await(30, TimeUnit.SECONDS)).isTrue();
+            return CompletableFuture.completedFuture(null);
+        });
+
+        commitHeader(txnId);
+        CompletableFuture<Void> applied = ackStore.applyIfTerminal(txnId);
+        assertThat(applying.await(5, TimeUnit.SECONDS)).isTrue();
+        CompletableFuture<Void> started =
+                subscription.getTxnAckGeneration().newReset().start(Duration.ofSeconds(30), handleExecutor);
+
+        // Otherwise the cursor could be reset before it gets the acks, and would then acknowledge the messages again
+        verify(cursor, never()).putCursorProperty(any(), any());
+        assertThat(started).isNotDone();
+        proceed.countDown();
+        started.get(5, TimeUnit.SECONDS);
+        applied.get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void load_failsIfTheCursorFailsAndTheNextOneAppliesTheAcks() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        openTxnWithStoredAck(txnId);
+        commitHeader(txnId);
+        ManagedLedgerException failure = new ManagedLedgerException("not written");
+        when(subscription.acknowledgeMessageAsync(any(), any(), any()))
+                .thenReturn(CompletableFuture.failedFuture(failure))
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        assertThatThrownBy(this::replayedStore).hasRootCause(failure);
+        verify(handle, timeout(5_000)).exceptionHandleFuture(argThat(e ->
+                FutureUtil.unwrapCompletionException(e) == failure));
+        verify(handle, never()).changeToReadyState();
+        assertThat(storedAcks()).hasSize(1);
+
+        replayedStore();
+        assertThat(acknowledged()).containsExactly(List.of("3:1"), List.of("3:1"));
+        verify(handle, timeout(5_000)).completeHandleFuture();
+    }
+
+    @Test
+    public void commitAfterTheLoad_isAppliedAgainIfTheCursorFails() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        openTxnWithStoredAck(txnId);
+        MetadataPendingAckStore ackStore = replayedStore();
+        when(subscription.acknowledgeMessageAsync(any(), any(), any()))
+                .thenReturn(CompletableFuture.failedFuture(new ManagedLedgerException("not written")))
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        commitHeader(txnId);
+        Awaitility.await().ignoreExceptions().untilAsserted(() -> {
+            ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+            verify(handle).commitTxn(eq(txnId), any(), anyLong());
+        });
+
+        assertThat(acknowledged()).containsExactly(List.of("3:1"), List.of("3:1"));
+    }
+
+    @Test
+    public void closeDuringTheLoad_endsTheLoadAndLeavesTheAcks() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        openTxnWithStoredAck(txnId);
+        commitHeader(txnId);
+        TxnMetadataStore slowStore = spy(txnStore);
+        CompletableFuture<Void> reading = new CompletableFuture<>();
+        doAnswer(invocation -> reading.thenCompose(__ -> txnStore.getHeader(invocation.getArgument(0))))
+                .when(slowStore).getHeader(any());
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, slowStore, timer);
+        ackStore.replayAsync(handle, handleExecutor);
+        verify(slowStore, timeout(5_000)).getHeader(any());
+
+        ackStore.closeAsync().get(5, TimeUnit.SECONDS);
+        reading.complete(null);
+
+        verify(handle, timeout(5_000)).exceptionHandleFuture(any());
+        verify(handle, never()).changeToReadyState();
+        assertThat(acknowledged()).isEmpty();
+        assertThat(storedAcks()).hasSize(1);
+    }
+
+    @Test
+    public void load_canBeRetriedAfterATimeoutOfTheScan() throws Exception {
+        TxnMetadataStore slowStore = spy(txnStore);
+        // Oxia's scan fails with this one, and the handle retries a MetadataStoreException
+        doReturn(CompletableFuture.failedFuture(new TimeoutException("scan"))).when(slowStore)
+                .listAcksBySegmentSubscription(any(), any(), any());
+
+        new MetadataPendingAckStore(subscription, slowStore, timer).replayAsync(handle, handleExecutor);
+
+        verify(handle, timeout(5_000)).exceptionHandleFuture(argThat(e ->
+                FutureUtil.unwrapCompletionException(e) instanceof MetadataStoreException));
+    }
+
     // ---- helpers ----------------------------------------------------------
+
+    /** Its ack of 3:1 is of the present generation. */
+    private void openTxnWithStoredAck(TxnID txnId) throws Exception {
+        cursorProperties.put(TxnAckGeneration.PROPERTY, "current");
+        createOpenHeader(txnId);
+        storeAck(txnId, 3, 1, null, null, "current");
+    }
+
+    private void storeAck(TxnID txnId, long ledgerId, long entryId, Boolean cumulative, long[] ackSet,
+                          String generation) throws Exception {
+        txnStore.appendOp(TxnIds.toKey(txnId), new TxnOp(TxnOpKind.ACK, SEGMENT, SUB, ledgerId, entryId, cumulative,
+                ackSet, generation)).get(5, TimeUnit.SECONDS);
+    }
+
+    /** The acks that the cursor got from the store, for each call, with the messages left of a batch. */
+    private List<List<String>> acknowledged() {
+        return mockingDetails(subscription).getInvocations().stream()
+                .filter(call -> call.getMethod().getName().equals("acknowledgeMessageAsync"))
+                .map(call -> call.<List<Position>>getArgument(0).stream().map(position -> {
+                    long[] left = AckSetStateUtil.getAckSetArrayOrNull(position);
+                    return position.getLedgerId() + ":" + position.getEntryId()
+                            + (left == null ? "" : " " + Arrays.toString(left));
+                }).toList()).toList();
+    }
 
     /** Commits a txn with an individual ack of each entry of ledger 3, and waits until its records are kept. */
     private void commitWithAcks(MetadataPendingAckStore ackStore, TxnID txnId, long... entryIds) throws Exception {
@@ -1154,7 +1410,7 @@ public class MetadataPendingAckStoreTest {
 
     private MetadataPendingAckStore replayedStore() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
-        ackStore.replayAsync(handle, null);
+        ackStore.replayAsync(handle, handleExecutor);
         ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
         return ackStore;
     }
