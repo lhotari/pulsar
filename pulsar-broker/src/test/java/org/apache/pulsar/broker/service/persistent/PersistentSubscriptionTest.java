@@ -103,6 +103,7 @@ import org.awaitility.Awaitility;
 import org.mockito.InOrder;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -978,6 +979,41 @@ public class PersistentSubscriptionTest {
 
         assertThat(subscription.resetCursor(PositionFactory.create(1, 20))).succeedsWithin(5, TimeUnit.SECONDS);
         verify(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+    }
+
+    @DataProvider(name = "replayStarted")
+    public Object[][] replayStarted() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /** For example when the topic is unloaded: the next load reads the log again, without another unload. */
+    @Test(dataProvider = "replayStarted")
+    public void testResetCursorFailsIfClosedWhilePendingAckLogIsLoading(boolean replayStarted) {
+        PendingAckStore store = mock(PendingAckStore.class);
+        doReturn(CompletableFuture.completedFuture(null)).when(store).closeAsync();
+        CompletableFuture<PendingAckStore> loading = new CompletableFuture<>();
+        PersistentSubscription subscription = newSubscriptionWithPendingAckStore(loading);
+        CompletableFuture<Void> reset = subscription.resetCursor(PositionFactory.create(1, 20));
+        PendingAckHandleImpl handle = (PendingAckHandleImpl) subscription.getPendingAckHandle();
+        if (replayStarted) {
+            loading.complete(store);
+            verify(store, timeout(5_000)).replayAsync(any(), any());
+        }
+        CompletableFuture<Void> closed = subscription.close(true, Optional.empty());
+        assertThat(reset).isNotDone();
+
+        if (replayStarted) {
+            // As the store does when its cursor was closed
+            handle.exceptionHandleFuture(new ManagedLedgerException.CursorAlreadyClosedException("closed"));
+        } else {
+            loading.complete(store);
+        }
+        assertThat(closed).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThatThrownBy(() -> reset.get(5, TimeUnit.SECONDS))
+                .hasMessageContaining("The reset has changed nothing on subscription " + subName)
+                .hasMessageContaining("The reset can be tried again when the topic is loaded");
+        verify(store, never()).saveCursorReset();
+        verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
     }
 
     private PersistentSubscription newSubscriptionWithPendingAckStore(CompletableFuture<PendingAckStore> store) {
