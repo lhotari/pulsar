@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.web.RestException;
+import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.MetadataStore;
@@ -88,8 +89,8 @@ public class MetadataMigrationBase extends AdminResource {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "204", description = "Migration started successfully"),
             @ApiResponse(responseCode = "400", description = "Invalid target URL"),
-            @ApiResponse(responseCode = "409", description = "Migration already in progress or completed, or the "
-                    + "target isn't empty"),
+            @ApiResponse(responseCode = "409", description = "Migration already in progress or completed, the "
+                    + "last one failed and the state wasn't set back, or the target isn't empty"),
             @ApiResponse(responseCode = "500", description = "Internal server error"),
             @ApiResponse(responseCode = "504", description = "The migration wasn't started in time, or the "
                     + "broker couldn't confirm whether it started. The message says which.")
@@ -107,9 +108,15 @@ public class MetadataMigrationBase extends AdminResource {
 
         // Check if metadata store is wrapped with DualMetadataStore
         MetadataStore store = pulsar().getLocalMetadataStore();
-        if (!(store instanceof DualMetadataStore)) {
+        if (!(store instanceof DualMetadataStore dualStore)) {
             throw new RestException(Response.Status.BAD_REQUEST, "Metadata store is not configured for migration. "
                     + "Please ensure you're using a supported source metadata store (e.g., ZooKeeper).");
+        }
+
+        if (dualStore.getMigrationPhase() == MigrationPhase.NOT_STARTED && dualStore.hasTargetStore()) {
+            throw new RestException(Response.Status.CONFLICT, "This broker is still connected to the target of an "
+                    + "earlier migration. Restart all processes that use the source metadata store, such as brokers "
+                    + "and bookies, before another attempt.");
         }
 
         // The migration runs in a background thread. The response is sent once it has started or was refused.

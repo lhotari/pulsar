@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.admin;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
@@ -31,6 +32,7 @@ import jakarta.ws.rs.core.Response;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -41,6 +43,7 @@ import lombok.Cleanup;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.admin.v2.MetadataMigration;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
@@ -51,6 +54,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
+import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-admin")
@@ -116,6 +120,53 @@ public class MetadataMigrationConcurrentStartTest {
         byte[] state = sourceStore.get(MigrationState.MIGRATION_FLAG_PATH).get().orElseThrow().getValue();
         assertThat(ObjectMapperFactory.getMapper().reader().readValue(state, MigrationState.class).getPhase())
                 .isEqualTo(MigrationPhase.COMPLETED);
+    }
+
+    /** After a failure, the state has to be set back and the broker has to be restarted. */
+    @Test(timeOut = 120000)
+    public void testStartAfterFailure() throws Exception {
+        @Cleanup
+        OxiaContainer server = OxiaTestServer.start(1);
+        String targetUrl = "oxia://" + server.getServiceAddress();
+        @Cleanup
+        SourceStore sourceStore = new SourceStore();
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newCachedThreadPool();
+        PulsarService pulsar = mock(PulsarService.class);
+        when(pulsar.getConfiguration()).thenReturn(new ServiceConfiguration());
+        when(pulsar.getConfig()).thenReturn(new ServiceConfiguration());
+        when(pulsar.getMetadataMigrationExecutor()).thenReturn(executor);
+
+        try (DualMetadataStore store = new DualMetadataStore(sourceStore, MetadataStoreConfig.builder().build())) {
+            when(pulsar.getLocalMetadataStore()).thenReturn(store);
+            // The broker takes part in a migration that fails
+            writeState(sourceStore, new MigrationState(MigrationPhase.PREPARATION, "memory:" + UUID.randomUUID()));
+            Awaitility.await().until(store::hasTargetStore);
+            writeState(sourceStore, new MigrationState(MigrationPhase.FAILED, null));
+            assertThat(start(pulsar, targetUrl).get(60, TimeUnit.SECONDS)).isEqualTo(409);
+
+            writeState(sourceStore, MigrationState.NOT_STARTED);
+            Awaitility.await().until(() -> store.getMigrationPhase() == MigrationPhase.NOT_STARTED);
+            assertThatThrownBy(() -> start(pulsar, targetUrl)).isInstanceOfSatisfying(RestException.class, e ->
+                    assertThat(e.getResponse().getStatus()).isEqualTo(409))
+                    .hasMessageContaining("This broker is still connected to the target of an earlier migration.");
+        }
+
+        // The store after a restart
+        @Cleanup
+        SourceStore newSourceStore = new SourceStore();
+        @Cleanup
+        DualMetadataStore newStore = new DualMetadataStore(newSourceStore, MetadataStoreConfig.builder().build());
+        writeState(newSourceStore, MigrationState.NOT_STARTED);
+        when(pulsar.getLocalMetadataStore()).thenReturn(newStore);
+        assertThat(start(pulsar, targetUrl).get(60, TimeUnit.SECONDS)).isEqualTo(204);
+        executor.shutdown();
+        assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+    }
+
+    private static void writeState(SourceStore store, MigrationState state) throws Exception {
+        store.put(MigrationState.MIGRATION_FLAG_PATH,
+                ObjectMapperFactory.getMapper().writer().writeValueAsBytes(state), Optional.empty()).get();
     }
 
     private static CompletableFuture<Integer> start(PulsarService pulsar, String targetUrl) {
