@@ -1309,8 +1309,30 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 : pendingAckStoreFuture.thenCompose(store -> saved.isDone()
                         // The reset has failed with a timeout, so the commits still count
                         ? CompletableFuture.completedFuture(null)
-                        : store.saveCursorReset()), internalPinnedExecutor));
+                        : store.saveCursorReset()), internalPinnedExecutor)
+                .exceptionallyCompose(this::succeedIfLogIsDeleted));
         return saved;
+    }
+
+    /**
+     * A subscription whose deletion has failed stays in service, but its handle is closed, and its log can be deleted
+     * already. The next load then has no old commits to apply. In doubt, the log counts as existing.
+     */
+    private CompletableFuture<Void> succeedIfLogIsDeleted(Throwable saveFailure) {
+        if (!checkIfClose()) {
+            return CompletableFuture.failedFuture(saveFailure);
+        }
+        return FutureUtil.supplySafely(() -> pendingAckStoreProvider.checkInitializedBefore(persistentSubscription))
+                .handleAsync((exists, e) -> {
+                    if (e == null && !exists) {
+                        log.info("The transaction pending ack log is deleted, so the cursor reset isn't saved there");
+                        return null;
+                    }
+                    Throwable cause = FutureUtil.unwrapCompletionException(saveFailure);
+                    throw new CompletionException(cause instanceof BrokerServiceException ? cause
+                            : new BrokerServiceException("The log is closed. The reset can be tried again after the "
+                                    + "topic has been unloaded", cause));
+                }, internalPinnedExecutor);
     }
 
     @Override

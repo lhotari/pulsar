@@ -98,6 +98,7 @@ import org.apache.pulsar.common.policies.data.PolicyHierarchyValue;
 import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.transaction.common.exception.TransactionConflictException;
 import org.awaitility.Awaitility;
 import org.mockito.InOrder;
@@ -1013,6 +1014,59 @@ public class PersistentSubscriptionTest {
                 .hasMessageContaining("The reset has changed nothing on subscription " + subName)
                 .hasMessageContaining("The reset can be tried again when the topic is loaded");
         verify(store, never()).saveCursorReset();
+        verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+    }
+
+    @DataProvider(name = "logExists")
+    public Object[][] logExists() {
+        return new Object[][] {
+                {CompletableFuture.completedFuture(false)},
+                {CompletableFuture.completedFuture(true)},
+                {CompletableFuture.failedFuture(new MetadataStoreException("Failed to check the log"))},
+                {new CompletableFuture<>()}
+        };
+    }
+
+    /** A failed deletion of the subscription closes the handle, and may have deleted the log. */
+    @Test(dataProvider = "logExists")
+    public void testResetCursorWithClosedPendingAckLogNeedsDeletedLog(CompletableFuture<Boolean> logExists) {
+        pulsarTestContext.getConfig().setMetadataStoreOperationTimeoutSeconds(1);
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.ResetCursorCallback>getArgument(2).resetComplete(null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+        PendingAckStore store = mock(PendingAckStore.class);
+        doAnswer(invocation -> {
+            invocation.<PendingAckHandleImpl>getArgument(0).completeHandleFuture();
+            return null;
+        }).when(store).replayAsync(any(), any());
+        doReturn(CompletableFuture.completedFuture(null)).when(store).closeAsync();
+        doReturn(CompletableFuture.failedFuture(new ManagedLedgerException.BadVersionException("bad version")))
+                .when(store).saveCursorReset();
+        PersistentSubscription subscription =
+                newSubscriptionWithPendingAckStore(CompletableFuture.completedFuture(store));
+        assertThat(subscription.getPendingAckHandle().pendingAckHandleFuture()).succeedsWithin(5, TimeUnit.SECONDS);
+        TransactionPendingAckStoreProvider provider =
+                pulsarTestContext.getPulsarService().getTransactionPendingAckStoreProvider();
+        doReturn(logExists).when(provider).checkInitializedBefore(any());
+        Position target = PositionFactory.create(1, 20);
+
+        assertThatThrownBy(() -> subscription.resetCursor(target).get(5, TimeUnit.SECONDS))
+                .as("reset with an open handle").hasRootCauseMessage("bad version");
+        // Only when the subscription was created
+        verify(provider, times(1)).checkInitializedBefore(any());
+
+        assertThat(subscription.getPendingAckHandle().closeAsync()).succeedsWithin(5, TimeUnit.SECONDS);
+        CompletableFuture<Void> reset = subscription.resetCursor(target);
+        if (logExists.isDone() && !logExists.isCompletedExceptionally() && !logExists.join()) {
+            assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+            verify(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+            return;
+        }
+        assertThatThrownBy(() -> reset.get(5, TimeUnit.SECONDS))
+                .hasMessageContaining("The reset has changed nothing on subscription " + subName)
+                .hasMessageContaining(logExists.isDone()
+                        ? "The reset can be tried again after the topic has been unloaded" : "TimeoutException");
         verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
     }
 

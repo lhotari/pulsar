@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.transaction.pendingack;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -47,8 +48,10 @@ import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
+import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -58,6 +61,9 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.apache.pulsar.common.naming.TopicName;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -456,6 +462,39 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
         txn.commit().get();
         admin.topics().unload(topic);
         assertEquals(receive(topic), List.of("m-0", "m-2"));
+    }
+
+    @DataProvider
+    public Object[][] failedDeletions() {
+        return new Object[][] {{true, true}, {true, false}, {false, true}, {false, false}};
+    }
+
+    /** The deletion of a subscription deletes the pending ack log first, and then the cursor. */
+    @Test(dataProvider = "failedDeletions")
+    public void testResetAfterFailedDeletionOfSubscription(boolean logDeleted, boolean force) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/reset-after-failed-deletion");
+        List<MessageId> ids = send(topic, "m-0", "m-1", "m-2");
+        commit(topic, AckType.Individual, ids.get(1));
+        String cursorPath = TopicName.get(topic).getPersistenceNamingEncoding() + "/sub";
+        String logPath = TopicName.get(MLPendingAckStore.getTransactionPendingAckStoreSuffix(topic, "sub"))
+                .getPersistenceNamingEncoding();
+        pulsarTestContexts.get(0).getMockZooKeeper().failConditional(KeeperException.Code.BADVERSION,
+                (operation, path) -> operation == MockZooKeeper.Op.DELETE
+                        && path.equals("/managed-ledgers/" + (logDeleted ? cursorPath : logPath)));
+        assertThatThrownBy(() -> admin.topics().deleteSubscription(topic, "sub", force))
+                .isInstanceOf(PulsarAdminException.class);
+        assertEquals(admin.topics().getSubscriptions(topic), List.of("sub"));
+
+        if (!logDeleted) {
+            assertThatThrownBy(() -> admin.topics().resetCursor(topic, "sub", MessageId.earliest))
+                    .hasMessageContaining("The reset has changed nothing on subscription sub")
+                    .hasMessageContaining("The reset can be tried again after the topic has been unloaded");
+            admin.topics().unload(topic);
+        }
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+        assertEquals(receive(topic), List.of("m-0", "m-1", "m-2"));
+        admin.topics().unload(topic);
+        assertEquals(receive(topic), List.of("m-0", "m-1", "m-2"));
     }
 
     /** No log is created or opened for a subscription that never had transactional acks. */
