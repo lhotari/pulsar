@@ -293,19 +293,9 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
                             long[] positionAckSet = getAckSetArrayOrNull(position);
                             if (positionAckSet != null) {
-                                //in order to jude the bit set is over lap, so set the covering
-                                // the batch size bit to 1,should know the two
-                                // bit set don't have the same point is 0
-                                BitSetRecyclable bitSetRecyclable =
-                                        BitSetRecyclable.valueOf(positionAckSet);
-                                if (positionIntegerMutablePair.right > bitSetRecyclable.size()) {
-                                    bitSetRecyclable.set(positionIntegerMutablePair.right);
-                                }
-                                bitSetRecyclable.set(positionIntegerMutablePair.right, bitSetRecyclable.size());
-                                long[] ackSetOverlap = bitSetRecyclable.toLongArray();
-                                bitSetRecyclable.recycle();
-                                if (isAckSetOverlap(ackSetOverlap, persistentSubscription.getCursor()
-                                                .getBatchPositionAckSet(position))) {
+                                int batchSize = positionIntegerMutablePair.right;
+                                if (isAckSetOverlap(positionAckSet, persistentSubscription.getCursor()
+                                                .getBatchPositionAckSet(position), batchSize)) {
                                     String errorMsg = "[" + topicName + "][" + subName + "] Transaction:"
                                             + txnID + " try to ack message:"
                                             + position + " already acked before.";
@@ -318,7 +308,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                 if (individualAckPositions != null
                                         && individualAckPositions.containsKey(position)
                                         && isAckSetOverlap(getAckSetArrayOrNull(individualAckPositions
-                                        .get(position).getLeft()), ackSetOverlap)) {
+                                        .get(position).getLeft()), positionAckSet, batchSize)) {
                                     String errorMsg = "[" + topicName + "][" + subName + "] Transaction:"
                                             + txnID + " try to ack batch message:"
                                             + position + " in pending ack status.";
@@ -970,25 +960,16 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             long[] positionAckSet = getAckSetArrayOrNull(position);
 
             if (positionAckSet != null) {
-                //in order to jude the bit set is over lap, so set the covering
-                // the batch size bit to 1,should know the two
-                // bit set don't have the same point is 0
-                BitSetRecyclable bitSetRecyclable =
-                        BitSetRecyclable.valueOf(positionAckSet);
-                if (positionIntegerMutablePair.right > bitSetRecyclable.size()) {
-                    bitSetRecyclable.set(positionIntegerMutablePair.right);
-                }
-                bitSetRecyclable.set(positionIntegerMutablePair.right, bitSetRecyclable.size());
-                long[] ackSetOverlap = bitSetRecyclable.toLongArray();
-                bitSetRecyclable.recycle();
-                if (isAckSetOverlap(ackSetOverlap,
-                        persistentSubscription.getCursor().getBatchPositionAckSet(position))) {
+                int batchSize = positionIntegerMutablePair.right;
+                if (isAckSetOverlap(positionAckSet,
+                        persistentSubscription.getCursor().getBatchPositionAckSet(position), batchSize)) {
                     return;
                 }
 
                 if (individualAckPositions != null
                         && individualAckPositions.containsKey(position) && isAckSetOverlap(
-                        getAckSetArrayOrNull(individualAckPositions.get(position).getLeft()), ackSetOverlap)) {
+                        getAckSetArrayOrNull(individualAckPositions.get(position).getLeft()), positionAckSet,
+                        batchSize)) {
                     return;
                 }
             } else {
