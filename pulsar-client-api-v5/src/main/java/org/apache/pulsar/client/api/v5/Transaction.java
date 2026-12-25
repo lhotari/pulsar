@@ -26,6 +26,9 @@ import org.apache.pulsar.client.api.v5.async.AsyncTransaction;
  * <p>Transactions provide exactly-once semantics across multiple topics and subscriptions.
  * Messages produced and acknowledgments made within a transaction are atomically committed
  * or aborted.
+ *
+ * <p>Only scalable topics support these transactions. Sending a message to a regular topic in a transaction fails. A
+ * transaction in which a {@link QueueConsumer} acknowledged a message from a regular topic can't be committed.
  */
 public interface Transaction {
 
