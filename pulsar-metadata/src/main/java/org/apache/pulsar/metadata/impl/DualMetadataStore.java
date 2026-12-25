@@ -493,6 +493,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
             // Check the phase again after counting the write: a preparation changes the phase before it reads the
             // count, so it waits for every write that still finds the earlier phase here. The first check keeps the
             // writes that are refused later out of the count.
+            onBeforeSourceWriteCount();
             pendingSourceWrites.incrementAndGet();
             phase = migrationState.getPhase();
             if (!writesToSource(phase)) {
@@ -521,6 +522,11 @@ public class DualMetadataStore implements MetadataStoreExtended {
 
     private static boolean writesToSource(MigrationPhase phase) {
         return phase == MigrationPhase.NOT_STARTED || phase == MigrationPhase.FAILED;
+    }
+
+    /** Called between the first check of the phase and the count of a write to the source store. */
+    @VisibleForTesting
+    void onBeforeSourceWriteCount() {
     }
 
     /** Called between the admission of a write to the source store and the write. */

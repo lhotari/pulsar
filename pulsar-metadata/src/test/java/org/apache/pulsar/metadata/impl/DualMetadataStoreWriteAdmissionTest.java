@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import org.apache.pulsar.common.migration.MigrationPhase;
@@ -68,11 +69,11 @@ public class DualMetadataStoreWriteAdmissionTest {
         try (var dual = new PausingStore(source)) {
             dual.put(PATH, "old".getBytes(StandardCharsets.UTF_8), Optional.empty()).get(10, TimeUnit.SECONDS);
 
-            dual.pauseWrites = true;
+            dual.pauseAdmittedWrites = true;
             CompletableFuture<?> written = CompletableFuture.supplyAsync(() -> write.apply(dual))
                     .thenCompose(future -> future);
             try {
-                assertThat(dual.admitted.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(dual.paused.await(10, TimeUnit.SECONDS)).isTrue();
                 startPreparation(source);
                 // One of the two happens: the store waits for the write, or it overlooks it and acknowledges
                 Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() ->
@@ -86,6 +87,37 @@ public class DualMetadataStoreWriteAdmissionTest {
             assertThat(source.get(PATH).get(10, TimeUnit.SECONDS)
                     .map(result -> new String(result.getValue(), StandardCharsets.UTF_8)).orElse(null))
                     .isEqualTo(expected);
+        }
+    }
+
+    /**
+     * The preparation doesn't know of a write that isn't counted yet, so it doesn't wait for it. The write must find
+     * the changed phase after it is counted.
+     */
+    @Test(dataProvider = "writes")
+    public void testWriteCountedAfterThePreparationIsRefused(String name,
+                                                             Function<MetadataStore, CompletableFuture<?>> write,
+                                                             String expected) throws Exception {
+        var source = new LocalMemoryMetadataStore("memory:local", CONFIG);
+        try (var dual = new PausingStore(source)) {
+            dual.put(PATH, "old".getBytes(StandardCharsets.UTF_8), Optional.empty()).get(10, TimeUnit.SECONDS);
+
+            dual.pauseWritesBeforeCount = true;
+            CompletableFuture<?> written = CompletableFuture.supplyAsync(() -> write.apply(dual))
+                    .thenCompose(future -> future);
+            try {
+                assertThat(dual.paused.await(10, TimeUnit.SECONDS)).isTrue();
+                startPreparation(source);
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> participants(source) == 0);
+            } finally {
+                dual.resume.countDown();
+            }
+            assertThatThrownBy(() -> written.get(10, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                    .cause().isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Write operations not allowed during migrations");
+            assertThat(dual.getPendingSourceWriteCount()).isZero();
+            assertThat(source.get(PATH).get(10, TimeUnit.SECONDS).orElseThrow().getValue())
+                    .isEqualTo("old".getBytes(StandardCharsets.UTF_8));
         }
     }
 
@@ -110,16 +142,19 @@ public class DualMetadataStoreWriteAdmissionTest {
         Function<MetadataStore, CompletableFuture<?>> deleteNull = store -> store.delete(null, Optional.empty());
         Function<MetadataStore, CompletableFuture<?>> put = store ->
                 store.put(PATH, new byte[0], Optional.empty(), failingOptions);
-        return new Object[][] {{"delete without a path", deleteNull}, {"put with failing options", put}};
+        return new Object[][] {{"delete without a path", deleteNull, NullPointerException.class},
+                {"put with failing options", put, IllegalStateException.class}};
     }
 
     /** A write that fails before it reaches the source store must not hold up a later preparation. */
     @Test(dataProvider = "failingWrites")
-    public void testFailedWriteIsNotLeftPending(String name, Function<MetadataStore, CompletableFuture<?>> write)
-            throws Exception {
+    public void testFailedWriteIsNotLeftPending(String name, Function<MetadataStore, CompletableFuture<?>> write,
+                                                Class<? extends Exception> expectedCause) throws Exception {
         var source = new LocalMemoryMetadataStore("memory:local", CONFIG);
         try (var dual = new DualMetadataStore(source, CONFIG)) {
-            assertThatThrownBy(() -> write.apply(dual).get(10, TimeUnit.SECONDS)).isNotNull();
+            CompletableFuture<?> written = write.apply(dual);
+            assertThatThrownBy(() -> written.get(10, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(expectedCause);
             assertThat(dual.getPendingSourceWriteCount()).isZero();
             startPreparation(source);
             Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> participants(source) == 0);
@@ -136,26 +171,38 @@ public class DualMetadataStoreWriteAdmissionTest {
                 .get(10, TimeUnit.SECONDS);
     }
 
-    /** Pauses a write between its admission and the source store. */
+    /** Pauses a write before it is counted, or between its admission and the source store. */
     private static final class PausingStore extends DualMetadataStore {
-        private final CountDownLatch admitted = new CountDownLatch(1);
+        private final CountDownLatch paused = new CountDownLatch(1);
         private final CountDownLatch resume = new CountDownLatch(1);
         private final CountDownLatch waiting = new CountDownLatch(1);
-        private volatile boolean pauseWrites;
+        private volatile boolean pauseWritesBeforeCount;
+        private volatile boolean pauseAdmittedWrites;
 
         private PausingStore(MetadataStore source) throws MetadataStoreException {
             super(source, CONFIG);
         }
 
         @Override
+        void onBeforeSourceWriteCount() {
+            if (pauseWritesBeforeCount) {
+                pause();
+            }
+        }
+
+        @Override
         void onSourceWriteAdmitted() {
-            if (pauseWrites) {
-                admitted.countDown();
-                try {
-                    assertThat(resume.await(30, TimeUnit.SECONDS)).isTrue();
-                } catch (InterruptedException e) {
-                    throw new IllegalStateException(e);
-                }
+            if (pauseAdmittedWrites) {
+                pause();
+            }
+        }
+
+        private void pause() {
+            paused.countDown();
+            try {
+                assertThat(resume.await(30, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
             }
         }
 
