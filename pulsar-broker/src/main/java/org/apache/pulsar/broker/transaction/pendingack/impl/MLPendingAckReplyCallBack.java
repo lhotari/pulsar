@@ -87,7 +87,10 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
     }
 
     @Override
-    public void handleMetadataEntry(PendingAckMetadataEntry pendingAckMetadataEntry) {
+    public void handleMetadataEntry(PendingAckMetadataEntry pendingAckMetadataEntry, boolean beforeCursorReset) {
+        if (!beforeCursorReset) {
+            pendingAckHandle.markDeletedBeforeCursorReset = PositionFactory.EARLIEST;
+        }
         TxnID txnID = new TxnID(pendingAckMetadataEntry.getTxnidMostBits(),
                 pendingAckMetadataEntry.getTxnidLeastBits());
         AckType ackType = pendingAckMetadataEntry.getAckType();
@@ -96,7 +99,11 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
                 pendingAckHandle.handleAbort(txnID, ackType);
                 break;
             case COMMIT:
-                pendingAckHandle.handleCommit(txnID, ackType, Collections.emptyMap());
+                if (beforeCursorReset) {
+                    pendingAckHandle.handleCommitBeforeCursorReset(txnID, ackType);
+                } else {
+                    pendingAckHandle.handleCommit(txnID, ackType, Collections.emptyMap());
+                }
                 break;
             case ACK:
                 if (ackType == AckType.Cumulative) {

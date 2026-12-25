@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
@@ -866,7 +867,7 @@ public class PersistentSubscriptionTest {
             var subscription = new PersistentSubscription(topic, subName, cursorMock, false);
             var handle = handles.constructed().get(0);
             var saved = new CompletableFuture<Void>();
-            doReturn(saved).when(handle).saveCursorReset();
+            doReturn(saved).when(handle).saveCursorReset(any());
             var failure = new IllegalStateException("Failed to rebuild pending acks");
             doThrow(failure).doNothing().when(handle).rebuildIndividualAckPositionsAfterReset();
 
@@ -898,7 +899,7 @@ public class PersistentSubscriptionTest {
             var failure = new IllegalStateException("Failed to save the reset");
             CompletableFuture<Void> saved = CompletableFuture.completedFuture(null);
             CompletableFuture<Void> failed = CompletableFuture.failedFuture(failure);
-            doReturn(failed, saved, saved, saved, failed).when(handle).saveCursorReset();
+            doReturn(failed, saved, saved, saved, failed).when(handle).saveCursorReset(any());
 
             subscription.dispatcher = mock(Dispatcher.class);
             assertThatThrownBy(() -> subscription.resetCursor(target).get(5, TimeUnit.SECONDS)).hasRootCause(failure)
@@ -911,9 +912,9 @@ public class PersistentSubscriptionTest {
 
             assertThat(subscription.resetCursor(target)).succeedsWithin(5, TimeUnit.SECONDS);
             InOrder inOrder = inOrder(handle, cursorMock);
-            inOrder.verify(handle, times(2)).saveCursorReset();
+            inOrder.verify(handle, times(2)).saveCursorReset(any());
             inOrder.verify(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
-            inOrder.verify(handle).saveCursorReset();
+            inOrder.verify(handle).saveCursorReset(any());
 
             assertThat(subscription.resetCursor(target)).succeedsWithin(5, TimeUnit.SECONDS);
         }
@@ -987,19 +988,73 @@ public class PersistentSubscriptionTest {
         return new PersistentSubscription(topic, subName, cursorMock, false);
     }
 
-    /** The handle tries again and again to open the log. */
+    /** The handle tries again and again to open the log. If it opens later, the old commits still count. */
     @Test
     public void testResetCursorFailsIfPendingAckLogStaysClosed() {
         pulsarTestContext.getConfig().setMetadataStoreOperationTimeoutSeconds(1);
+        PendingAckStore store = mock(PendingAckStore.class);
+        doAnswer(invocation -> {
+            invocation.<PendingAckHandleImpl>getArgument(0).completeHandleFuture();
+            return null;
+        }).when(store).replayAsync(any(), any());
+        CompletableFuture<PendingAckStore> loading = new CompletableFuture<>();
+        PersistentSubscription subscription = newSubscriptionWithPendingAckStore(loading);
+        for (int i = 0; i < 2; i++) {
+            assertThatThrownBy(() -> subscription.resetCursor(PositionFactory.create(1, 20))
+                    .get(5, TimeUnit.SECONDS)).hasRootCauseInstanceOf(TimeoutException.class)
+                    .hasMessageContaining("The reset has changed nothing");
+        }
+
+        loading.complete(store);
+        assertThat(subscription.getPendingAckHandle().pendingAckHandleFuture()).succeedsWithin(5, TimeUnit.SECONDS);
+        verify(store, after(500).never()).saveCursorReset();
+        verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+    }
+
+    @Test
+    public void testResetCursorCanBeRepeatedAfterFailure() {
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.ResetCursorCallback>getArgument(2)
+                    .resetFailed(new ManagedLedgerException("injected"), null);
+            return null;
+        }).doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.ResetCursorCallback>getArgument(2).resetComplete(null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
         try (var handles = mockConstruction(PendingAckHandleImpl.class, (handle, context) ->
-                doReturn(new CompletableFuture<>()).when(handle).saveCursorReset())) {
+                doReturn(CompletableFuture.completedFuture(null)).when(handle).saveCursorReset(any()))) {
             var subscription = new PersistentSubscription(topic, subName, cursorMock, false);
-            for (int i = 0; i < 2; i++) {
-                assertThatThrownBy(() -> subscription.resetCursor(PositionFactory.create(1, 20))
-                        .get(5, TimeUnit.SECONDS)).hasRootCauseInstanceOf(TimeoutException.class)
-                        .hasMessageContaining("The reset has changed nothing");
-            }
-            verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+            Position target = PositionFactory.create(1, 20);
+
+            assertThatThrownBy(() -> subscription.resetCursor(target).get(5, TimeUnit.SECONDS))
+                    .hasMessageContaining("injected");
+            verify(handles.constructed().get(0)).saveCursorReset(any());
+            assertThat(subscription.resetCursor(target)).succeedsWithin(5, TimeUnit.SECONDS);
+            verify(handles.constructed().get(0), times(3)).saveCursorReset(any());
+        }
+    }
+
+    /** The end of the reset must not open the subscription for consumers again. */
+    @Test
+    public void testCloseDuringResetCursorKeepsFence() {
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.ResetCursorCallback>getArgument(2).resetComplete(null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+        CompletableFuture<Void> saved = new CompletableFuture<>();
+        try (var handles = mockConstruction(PendingAckHandleImpl.class, (handle, context) -> {
+            doReturn(saved).when(handle).saveCursorReset(any());
+            doReturn(CompletableFuture.completedFuture(null)).when(handle).closeAsync();
+        })) {
+            var subscription = new PersistentSubscription(topic, subName, cursorMock, false);
+            Position target = PositionFactory.create(1, 20);
+            CompletableFuture<Void> reset = subscription.resetCursor(target);
+            assertThat(subscription.close(true, Optional.empty())).succeedsWithin(5, TimeUnit.SECONDS);
+
+            saved.complete(null);
+            assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+            assertThat(subscription.resetCursor(target)).failsWithin(5, TimeUnit.SECONDS).withThrowableThat()
+                    .withMessageContaining("Failed to fence subscription");
         }
     }
 

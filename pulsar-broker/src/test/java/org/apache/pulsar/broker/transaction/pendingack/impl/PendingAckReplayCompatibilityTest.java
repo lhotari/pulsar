@@ -304,6 +304,78 @@ public class PendingAckReplayCompatibilityTest {
         acknowledge(ackType, TXN3, conflictingAcks).get(10, TimeUnit.SECONDS);
     }
 
+    @DataProvider
+    public Object[][] cumulativeAcksBeforeCursorReset() {
+        return new Object[][] {
+                // The first number is the entry that transaction 1 acknowledges and commits
+                {"rejected after the commit", List.of(List.of(1, 5), List.of(2, 5)), false},
+                {"rejected because of an ack without a transaction", List.of(List.of(2, 3), List.of(1, 5)), false},
+                {"pending", List.of(List.of(1, 5), List.of(2, 6)), true}
+        };
+    }
+
+    /** Older versions wrote records of rejected cumulative acks, and no mark for them if they were the only acks. */
+    @Test(dataProvider = "cumulativeAcksBeforeCursorReset")
+    public void testCumulativeAckBeforeCursorReset(String name, List<List<Integer>> acks, boolean pending)
+            throws Exception {
+        for (List<Integer> ack : acks) {
+            TxnID txn = new TxnID(0, ack.get(0));
+            log.appendCumulativeAck(txn, PositionFactory.create(3, ack.get(1)));
+        }
+        log.appendCommitMark(TXN1, AckType.Cumulative);
+        if (acks.get(0).get(0) == 1) {
+            // The other ack came after the commit
+            log.records.add(1, log.records.remove(2));
+        }
+        log.saveCursorReset();
+        load();
+
+        CompletableFuture<Void> ack = handle.cumulativeAcknowledgeMessage(TXN3, List.of(PositionFactory.create(3, 1)));
+        if (pending) {
+            assertThatThrownBy(() -> ack.get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(
+                    TransactionConflictException.class);
+        } else {
+            ack.get(10, TimeUnit.SECONDS);
+        }
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    /** Messages that were acknowledged before the reset can be acknowledged again after it. */
+    @Test
+    public void testCumulativeAckAfterCursorReset() throws Exception {
+        log.appendCumulativeAck(TXN1, PositionFactory.create(3, 5));
+        log.appendCommitMark(TXN1, AckType.Cumulative);
+        log.saveCursorReset();
+        log.appendCumulativeAck(TXN2, PositionFactory.create(3, 2));
+        load();
+        assertThatThrownBy(() -> handle.cumulativeAcknowledgeMessage(TXN3, List.of(PositionFactory.create(3, 1)))
+                .get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(TransactionConflictException.class);
+        handle.commitTxn(TXN2, Map.of(), 0).get(10, TimeUnit.SECONDS);
+        verify(subscription).acknowledgeMessageAsync(eq(List.of(PositionFactory.create(3, 2))),
+                eq(AckType.Cumulative), any());
+    }
+
+    /** The commit is only released, and that also has to work for the acks of clients that send no batch size. */
+    @Test
+    public void testPartOfBatchWithoutBatchSizeBeforeCursorReset() throws Exception {
+        log.appendIndividualAck(TXN1, List.of(part(0, 0b101)));
+        log.appendCommitMark(TXN1, AckType.Individual);
+        log.saveCursorReset();
+        load();
+        assertThat(pending()).isEmpty();
+        accept(TXN2, part(3, 0b101));
+    }
+
+    /** After the commit of a part of a batch, the rest of the batch can still be acknowledged. */
+    @Test
+    public void testPartOfBatchBeforeCursorReset() {
+        handle.handleCumulativeAckRecover(TXN1, part(3, 0b110).left);
+        handle.handleCommitBeforeCursorReset(TXN1, AckType.Cumulative);
+        handle.handleCumulativeAckRecover(TXN2, part(3, 0b100).left);
+        assertThatThrownBy(() -> handle.cumulativeAcknowledgeMessage(TXN3, List.of(Y.left)).get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TransactionConflictException.class);
+    }
+
     private CompletableFuture<Void> acknowledge(AckType ackType, TxnID txn,
                                                 List<MutablePair<Position, Integer>> acks) {
         return ackType == AckType.Cumulative ? handle.cumulativeAcknowledgeMessage(txn, List.of(acks.get(0).left))

@@ -37,6 +37,7 @@ import static org.mockito.Mockito.when;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -451,7 +452,7 @@ public class PendingAckHandleImplThreadingTest {
         CompletableFuture<Boolean> initialized = new CompletableFuture<>();
         when(provider.checkInitializedBefore(subscription)).thenReturn(initialized);
         PendingAckHandleImpl failedHandle = new PendingAckHandleImpl(subscription);
-        CompletableFuture<Void> saved = failedHandle.saveCursorReset();
+        CompletableFuture<Void> saved = failedHandle.saveCursorReset(Duration.ofMinutes(1));
         assertThat(saved.isDone()).isEqualTo(!fails);
 
         initialized.completeExceptionally(new IllegalStateException("Failed to open the log"));

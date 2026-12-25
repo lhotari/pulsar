@@ -30,6 +30,7 @@ import io.netty.util.concurrent.FastThreadLocal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -98,7 +99,8 @@ public class MLPendingAckStore implements PendingAckStore {
      * The property of the log's cursor with the last position of the log at the last reset of the subscription, as
      * "ledgerId:entryId". Older versions keep the property, but don't use it.
      */
-    private static final String CURSOR_RESET_PROPERTY =
+    @VisibleForTesting
+    static final String CURSOR_RESET_PROPERTY =
             ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX + "pending-ack.cursor-reset";
 
     private final AtomicLong currentIndexLag = new AtomicLong(0);
@@ -335,11 +337,17 @@ public class MLPendingAckStore implements PendingAckStore {
     @Override
     public CompletableFuture<Void> saveCursorReset() {
         Position last = managedLedger.getLastConfirmedEntry();
-        return cursor.putCursorProperty(CURSOR_RESET_PROPERTY, last.getLedgerId() + ":" + last.getEntryId());
+        return cursor.updateCursorProperties(properties -> {
+            // A former owner of the topic can still write, and must not replace the position of the current owner
+            if (last.compareTo(getLastPositionBeforeCursorReset(properties)) > 0) {
+                properties.put(CURSOR_RESET_PROPERTY, last.getLedgerId() + ":" + last.getEntryId());
+            }
+            return properties;
+        });
     }
 
-    private Position getLastPositionBeforeCursorReset() {
-        String value = cursor.getCursorProperties().get(CURSOR_RESET_PROPERTY);
+    private static Position getLastPositionBeforeCursorReset(Map<String, String> cursorProperties) {
+        String value = cursorProperties.get(CURSOR_RESET_PROPERTY);
         if (value == null) {
             return PositionFactory.EARLIEST;
         }
@@ -494,7 +502,8 @@ public class MLPendingAckStore implements PendingAckStore {
         private final PendingAckReplyCallBack pendingAckReplyCallBack;
         private final Executor replayExecutor;
         private final Backoff readRetryBackoff = Backoff.builder().build();
-        private final Position lastPositionBeforeCursorReset = getLastPositionBeforeCursorReset();
+        private final Position lastPositionBeforeCursorReset =
+                getLastPositionBeforeCursorReset(cursor.getCursorProperties());
         private boolean retryingRead;
 
         PendingAckReplay(PendingAckReplyCallBack pendingAckReplyCallBack, Executor replayExecutor) {
@@ -599,12 +608,8 @@ public class MLPendingAckStore implements PendingAckStore {
         }
 
         private void replay(PendingAckMetadataEntry log) {
-            if (log.getPendingAckOp() == PendingAckOp.COMMIT
-                    && currentLoadPosition.compareTo(lastPositionBeforeCursorReset) <= 0) {
-                // The reset has replaced the result of this commit, so the acks are only released
-                log.setPendingAckOp(PendingAckOp.ABORT);
-            }
-            pendingAckReplyCallBack.handleMetadataEntry(log);
+            pendingAckReplyCallBack.handleMetadataEntry(log,
+                    currentLoadPosition.compareTo(lastPositionBeforeCursorReset) <= 0);
         }
 
         /**
