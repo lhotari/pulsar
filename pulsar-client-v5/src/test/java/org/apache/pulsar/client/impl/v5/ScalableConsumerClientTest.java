@@ -20,17 +20,29 @@ package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.pulsar.client.impl.ClientCnx;
+import org.apache.pulsar.client.impl.DagWatchSession;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
 import org.apache.pulsar.common.api.proto.ScalableConsumerAssignment;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
+import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
@@ -109,6 +121,33 @@ public class ScalableConsumerClientTest {
         session.onAssignmentUpdate(assignment(0L, 1L));
 
         assertThat(delivered).containsExactly(List.of(0L), List.of(1L), List.of(0L, 1L));
+    }
+
+    /** A broker that names only its plain URL: a client that uses TLS doesn't dial that port. */
+    @Test
+    public void testTlsClientDoesNotConnectToThePlainUrlOfTheController() {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        ClientCnx cnx = mock(ClientCnx.class);
+        ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+        when(ctx.writeAndFlush(any())).thenReturn(mock(ChannelFuture.class));
+        when(cnx.ctx()).thenReturn(ctx);
+        when(cnx.isSupportsScalableTopics()).thenReturn(true);
+        AtomicReference<DagWatchSession> watch = new AtomicReference<>();
+        doAnswer(invocation -> {
+            watch.set(invocation.getArgument(1));
+            return null;
+        }).when(cnx).registerDagWatchSession(anyLong(), any());
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setUseTls(true);
+        when(v4Client.getConfiguration()).thenReturn(conf);
+        when(v4Client.getConnection(TOPIC.toString())).thenReturn(CompletableFuture.completedFuture(cnx));
+        when(v4Client.getConnectionToServiceUrl()).thenReturn(new CompletableFuture<>());
+        new ScalableConsumerClient(v4Client, TOPIC, "sub", "consumer", ScalableConsumerType.STREAM).start();
+
+        watch.get().onUpdate(new ScalableTopicDAG().setEpoch(1L).setControllerBrokerUrl("pulsar://broker:6650"),
+                TOPIC.toString());
+
+        verify(v4Client).getConnectionToServiceUrl();
     }
 
     private static ScalableConsumerClient newSession() {

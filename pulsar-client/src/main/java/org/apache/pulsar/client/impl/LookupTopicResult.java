@@ -32,4 +32,11 @@ public class LookupTopicResult {
     private final InetSocketAddress logicalAddress;
     private final InetSocketAddress physicalAddress;
     private final boolean isUseProxy;
+    /** Behind a proxy: whether the proxy connects to the brokers with TLS, whatever the client uses. */
+    private final boolean proxyBackendTls;
+
+    public LookupTopicResult(InetSocketAddress logicalAddress, InetSocketAddress physicalAddress,
+                             boolean isUseProxy) {
+        this(logicalAddress, physicalAddress, isUseProxy, false);
+    }
 }
