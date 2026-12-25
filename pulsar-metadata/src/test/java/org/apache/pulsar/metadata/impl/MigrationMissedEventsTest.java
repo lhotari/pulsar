@@ -27,6 +27,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -979,5 +980,39 @@ public class MigrationMissedEventsTest extends BaseMetadataStoreTest {
         writePhase(rawStore, MigrationPhase.PREPARATION, "memory:" + UUID.randomUUID());
         Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() ->
                 assertThat(participants(rawStore)).isEmpty());
+    }
+
+    @DataProvider
+    public Object[][] endOfMigration() {
+        return new Object[][]{{MigrationPhase.COMPLETED}, {MigrationPhase.FAILED}};
+    }
+
+    /** A listener that throws doesn't keep an announced event from the other one, or stop the acknowledgement. */
+    @Test(dataProvider = "endOfMigration")
+    public void testSessionListenerThrows(MigrationPhase lastPhase) throws Exception {
+        @Cleanup
+        TestZKServer zkServer = new TestZKServer();
+        @Cleanup
+        MetadataStore rawStore = new ZKMetadataStore(zkServer.getConnectionString(),
+                MetadataStoreConfig.builder().build(), false);
+        @Cleanup
+        Process process = new Process(new TestStore(zkServer.getConnectionString()));
+        Map<SessionEvent, AtomicInteger> calls = new ConcurrentHashMap<>();
+        // The order of the listeners isn't defined, so the first one that is called throws
+        for (int i = 0; i < 2; i++) {
+            process.registerCancellableSessionListener(event -> {
+                if (calls.computeIfAbsent(event, __ -> new AtomicInteger()).incrementAndGet() == 1) {
+                    throw new IllegalStateException("Injected failure");
+                }
+            });
+        }
+        String targetUrl = "memory:" + UUID.randomUUID();
+        writePhase(rawStore, MigrationPhase.PREPARATION, targetUrl);
+        Awaitility.await().untilAsserted(() -> assertThat(participants(rawStore)).isEmpty());
+        assertThat(calls.get(SessionEvent.SessionLost)).hasValue(2);
+
+        writePhase(rawStore, lastPhase, targetUrl);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(calls.get(SessionEvent.SessionReestablished)).isNotNull().hasValue(2));
     }
 }

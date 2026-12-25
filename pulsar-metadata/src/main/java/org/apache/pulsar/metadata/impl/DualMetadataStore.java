@@ -395,7 +395,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
 
             // Mark the session as lost so that all the component will avoid trying to make metadata writes
             // for anything that can be deferred (eg: ledgers rollovers)
-            sessionListeners.forEach(registration -> registration.accept(SessionEvent.SessionLost));
+            announce(SessionEvent.SessionLost);
 
             // Initialize target store
             initializeTargetStore(migrationState.getTargetUrl());
@@ -441,14 +441,15 @@ public class DualMetadataStore implements MetadataStoreExtended {
         if (!isCompletionPending()) {
             return;
         }
-        completionHandled = true;
 
+        // A second pass, after one that failed, only does what is still missing
         caches.forEach(DualMetadataCache::handleSwitchToTargetStore);
         listeners.forEach(registration -> registration.registerWithTarget(targetStore::registerCancellableListener));
         sessionListeners.forEach(registration ->
                 registration.registerWithTarget(targetStore::registerCancellableSessionListener));
 
-        sessionListeners.forEach(registration -> registration.accept(SessionEvent.SessionReestablished));
+        completionHandled = true;
+        announce(SessionEvent.SessionReestablished);
     }
 
     private boolean isCompletionPending() {
@@ -462,7 +463,18 @@ public class DualMetadataStore implements MetadataStoreExtended {
 
     private void handleMigrationFailed() {
         log.info("=== Metadata Migration Failed ===");
-        sessionListeners.forEach(registration -> registration.accept(SessionEvent.SessionReestablished));
+        announce(SessionEvent.SessionReestablished);
+    }
+
+    /** A listener that throws must not keep the event from the other ones, or stop the handling of the phase. */
+    private void announce(SessionEvent event) {
+        sessionListeners.forEach(registration -> {
+            try {
+                registration.accept(event);
+            } catch (Throwable t) {
+                log.warn().attr("event", event).exception(t).log("Error in processing session event");
+            }
+        });
     }
 
 

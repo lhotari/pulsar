@@ -35,6 +35,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.stream.Collectors;
+import org.apache.pulsar.metadata.api.MetadataEventSynchronizer;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.awaitility.Awaitility;
 import org.testng.annotations.BeforeMethod;
@@ -66,9 +67,15 @@ public class OxiaMetadataStoreFailedStartTest {
     }
 
     private static OxiaMetadataStore start(CompletableFuture<AsyncOxiaClient> clientFuture) throws Exception {
+        return start(clientFuture, null);
+    }
+
+    private static OxiaMetadataStore start(CompletableFuture<AsyncOxiaClient> clientFuture,
+                                           MetadataEventSynchronizer synchronizer) throws Exception {
         OxiaClientBuilderImpl builder = spy((OxiaClientBuilderImpl) OxiaClientBuilder.create("localhost:6648"));
         doReturn(clientFuture).when(builder).asyncClient();
-        return new OxiaMetadataStore(identity -> builder, MetadataStoreConfig.builder().build());
+        return new OxiaMetadataStore(identity -> builder,
+                MetadataStoreConfig.builder().synchronizer(synchronizer).build());
     }
 
     @Test
@@ -106,8 +113,10 @@ public class OxiaMetadataStoreFailedStartTest {
     public void testInitializationFails() throws Exception {
         AsyncOxiaClient client = mock(AsyncOxiaClient.class);
         doThrow(new IllegalStateException("test")).when(client).notifications(any());
-        assertThatThrownBy(() -> start(CompletableFuture.completedFuture(client)))
+        MetadataEventSynchronizer synchronizer = mock(MetadataEventSynchronizer.class);
+        assertThatThrownBy(() -> start(CompletableFuture.completedFuture(client), synchronizer))
                 .isInstanceOf(IllegalStateException.class);
+        verify(synchronizer, never()).registerSyncListener(any());
         verify(client, timeout(10_000)).close();
         Awaitility.await().untilAsserted(() -> assertThat(newThreads()).isEmpty());
     }

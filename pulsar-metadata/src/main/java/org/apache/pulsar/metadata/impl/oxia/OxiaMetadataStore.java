@@ -166,9 +166,10 @@ public class OxiaMetadataStore extends AbstractMetadataStore {
     }
 
     private void init() {
-        updateMetadataEventSynchronizer(synchronizer.orElse(null));
-
         client.notifications(this::notificationCallback);
+
+        // The last step, since a store can't be unregistered from the synchronizer when its start fails
+        updateMetadataEventSynchronizer(synchronizer.orElse(null));
     }
 
     private void notificationCallback(Notification notification) {
