@@ -69,7 +69,7 @@ public class MigrationCoordinator implements AutoCloseable {
     private static final Duration DEFAULT_PREPARATION_TIMEOUT = Duration.ofSeconds(60);
     private static final Duration RECOVERY_TIMEOUT = Duration.ofSeconds(10);
 
-    /** The migration wasn't started, and the migration state wasn't changed. */
+    /** This coordinator doesn't run the migration: it can't start in the current state, or the state has changed. */
     public static class MigrationRefusedException extends MetadataStoreException {
         MigrationRefusedException(String message) {
             super(message);
@@ -191,8 +191,10 @@ public class MigrationCoordinator implements AutoCloseable {
             throw e;
         } catch (ExecutionException e) {
             if (e.getCause() instanceof MetadataStoreException.BadVersionException) {
+                // It can also be this coordinator's own write, if the source store repeated it after a lost response
                 throw new MigrationRefusedException(
-                        "The migration state was changed at the same time, for example by another start");
+                        "The migration state was changed at the same time, for example by another start."
+                                + " Check the migration status.");
             }
             throw new MetadataStoreException(e);
         } catch (Exception e) {
