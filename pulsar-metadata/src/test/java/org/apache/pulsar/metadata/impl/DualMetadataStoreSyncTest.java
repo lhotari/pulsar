@@ -33,6 +33,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.common.migration.MigrationPhase;
@@ -65,9 +66,17 @@ public class DualMetadataStoreSyncTest {
         source.put(path, "source".getBytes(UTF_8), Optional.empty()).get(5, TimeUnit.SECONDS);
         target.put(path, "target".getBytes(UTF_8), Optional.empty()).get(5, TimeUnit.SECONDS);
         String targetUrl = "sync-test:" + UUID.randomUUID();
+        CountDownLatch flagNotification = new CountDownLatch(1);
+        source.registerCancellableListener(notification -> {
+            if (notification.getPath().equals(MigrationState.MIGRATION_FLAG_PATH)) {
+                flagNotification.countDown();
+            }
+        });
         // Join the persisted migration phase through the normal constructor, without changing wrapper state.
         source.put(MigrationState.MIGRATION_FLAG_PATH, ObjectMapperFactory.getMapper().writer()
                 .writeValueAsBytes(new MigrationState(phase, targetUrl)), Optional.empty()).get(5, TimeUnit.SECONDS);
+        // Otherwise the store could be notified later, and call the source store while sync() is stubbed below
+        assertThat(flagNotification.await(5, TimeUnit.SECONDS)).isTrue();
         String originalProviders = System.getProperty(MetadataStoreFactoryImpl.METADATASTORE_PROVIDERS_PROPERTY);
         String providers = SyncMetadataStoreProvider.class.getName();
         if (originalProviders != null && !originalProviders.isBlank()) {
