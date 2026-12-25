@@ -339,6 +339,74 @@ public class ConsumerAckTest extends SharedPulsarBaseTest {
         assertEquals(receiveAll(topic), List.of(), "acknowledged messages came again");
     }
 
+    /**
+     * A flush of the grouped acks has taken them, but not written them yet when the consumer seeks back. The consumer
+     * subscribes again on the same connection, so the broker can't tell that the acks are older than the seek.
+     */
+    @Test(timeOut = 60000, dataProvider = "ackTypeAndReceipts")
+    public void testSeekDuringFlushDropsOlderAcks(boolean cumulative, boolean receipts) throws Exception {
+        final String topic = newTopicName();
+        ConsumerImpl<Integer> consumer = subscribeWithoutPeriodicFlush(topic, receipts);
+        seekToStartDuringFlush(topic, consumer, cumulative);
+        List<Integer> received = receive(consumer, 3).stream().map(Message::getValue).toList();
+        consumer.close();
+
+        // The consumer that did the seek, and the subscription
+        assertEquals(List.of(received, receiveAll(topic)), List.of(List.of(0, 1, 2), List.of(0, 1, 2)));
+    }
+
+    @Test(timeOut = 60000, dataProvider = "cumulative")
+    public void testSeekDuringFlushKeepsLaterAcks(boolean cumulative) throws Exception {
+        final String topic = newTopicName();
+        ConsumerImpl<Integer> consumer = subscribeWithoutPeriodicFlush(topic, false);
+        seekToStartDuringFlush(topic, consumer, cumulative);
+        List<Message<Integer>> messages = receive(consumer, 2);
+        if (cumulative) {
+            consumer.acknowledgeCumulativeAsync(messages.get(1));
+        } else {
+            messages.forEach(consumer::acknowledgeAsync);
+        }
+        consumer.close();
+
+        assertEquals(receiveAll(topic), List.of(2));
+    }
+
+    // Receives and acknowledges 3 messages, and seeks back while the flush of their acks is held
+    private void seekToStartDuringFlush(String topic, ConsumerImpl<Integer> consumer, boolean cumulative)
+            throws Exception {
+        List<MessageId> ids = sendAndReceive(topic, consumer);
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newCachedThreadPool();
+        CountDownLatch resumeFlush = new CountDownLatch(1);
+        CompletableFuture<Void> flush =
+                ackAndHoldFlush(consumer, ids, cumulative, executor, new ArrayList<>(), resumeFlush);
+
+        CompletableFuture<Void> seek = consumer.seekAsync(MessageId.earliest);
+        awaitUnlessItWaitsForTheFlush(seek);
+        if (seek.isDone()) {
+            // The seek completes before the consumer has subscribed again, and until then the broker drops the acks
+            Awaitility.await().until(consumer::isConnected);
+        }
+        resumeFlush.countDown();
+        flush.get(10, TimeUnit.SECONDS);
+        seek.get(10, TimeUnit.SECONDS);
+        Awaitility.await().until(consumer::isConnected);
+        // The broker has handled the acks before it answers
+        consumer.getLastMessageIds();
+    }
+
+    private static List<Message<Integer>> receive(Consumer<Integer> consumer, int count) throws Exception {
+        List<Message<Integer>> messages = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            Message<Integer> message = consumer.receive(5, TimeUnit.SECONDS);
+            if (message == null) {
+                break;
+            }
+            messages.add(message);
+        }
+        return messages;
+    }
+
     private static void awaitUnlessItWaitsForTheFlush(CompletableFuture<Void> future) throws Exception {
         try {
             future.get(2, TimeUnit.SECONDS);
