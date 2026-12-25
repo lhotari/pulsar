@@ -31,12 +31,16 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.GetResult;
+import org.apache.pulsar.metadata.api.MetadataCache;
+import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.coordination.CoordinationService;
@@ -51,6 +55,7 @@ import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test
@@ -335,5 +340,57 @@ public class ZKSessionTest extends BaseMetadataStoreTest {
 
 
         assertTrue(store.get(path).join().isPresent());
+    }
+
+    @DataProvider
+    public Object[][] withSessionEvents() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    /**
+     * The notifications and the caches have to work again after an expired session, also in a store that is created
+     * without asking for session events, such as the broker's separate configuration store.
+     */
+    @Test(dataProvider = "withSessionEvents")
+    public void testNotificationsAndCacheAfterExpiredSession(boolean withSessionEvents) throws Exception {
+        MetadataStoreConfig config = MetadataStoreConfig.builder().build();
+        @Cleanup
+        MetadataStore store = withSessionEvents ? MetadataStoreExtended.create(zks.getConnectionString(), config)
+                : MetadataStoreFactory.create(zks.getConnectionString(), config);
+        @Cleanup
+        MetadataStore otherStore = new ZKMetadataStore(zks.getConnectionString(), config, false);
+        String path = newKey();
+        BlockingQueue<Notification> notifications = new LinkedBlockingQueue<>();
+        store.registerCancellableListener(notification -> {
+            if (notification.getPath().equals(path)) {
+                notifications.add(notification);
+            }
+        });
+        MetadataCache<Integer> cache = store.getMetadataCache(Integer.class);
+        AtomicInteger value = new AtomicInteger();
+        Runnable write = () -> otherStore.put(path, Integer.toString(value.incrementAndGet()).getBytes(
+                StandardCharsets.UTF_8), Optional.empty()).join();
+
+        write.run();
+        assertNotNull(notifications.poll(10, TimeUnit.SECONDS));
+        assertEquals(cache.get(path).join(), Optional.of(1));
+        write.run();
+        assertNotNull(notifications.poll(10, TimeUnit.SECONDS));
+        Awaitility.await().untilAsserted(() -> assertEquals(cache.get(path).join(), Optional.of(2)));
+
+        ZKMetadataStore source = (ZKMetadataStore) ((DualMetadataStore) store).getSourceStore();
+        long sessionId = source.getZkSessionId();
+        zks.expireSession(sessionId);
+        Awaitility.await().atMost(Duration.ofSeconds(30)).ignoreExceptions().until(() ->
+                source.getZkSessionId() != sessionId && store.get(path).join().isPresent());
+        cache.get(path).join();
+
+        // The watch is installed again some time after the new session, so write until a notification arrives
+        notifications.clear();
+        Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> {
+            write.run();
+            return notifications.poll(1, TimeUnit.SECONDS) != null;
+        });
+        Awaitility.await().untilAsserted(() -> assertEquals(cache.get(path).join(), Optional.of(value.get())));
     }
 }

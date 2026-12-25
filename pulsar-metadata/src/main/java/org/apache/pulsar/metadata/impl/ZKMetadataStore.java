@@ -833,7 +833,9 @@ class ZkMetadataStoreProvider implements MetadataStoreProvider {
         }
 
         // Create the ZK metadata store
-        ZKMetadataStore zkStore = new ZKMetadataStore(metadataURL, metadataStoreConfig, enableSessionWatcher);
+        // Always enable the session watcher, also when the caller doesn't need the session events: the store uses them
+        // itself, to install its watch again after an expired session and to clear its caches after a reconnection.
+        ZKMetadataStore zkStore = new ZKMetadataStore(metadataURL, metadataStoreConfig, true);
 
         // Wrap with DualMetadataStore to enable migration capability
         return new DualMetadataStore(zkStore, metadataStoreConfig);
