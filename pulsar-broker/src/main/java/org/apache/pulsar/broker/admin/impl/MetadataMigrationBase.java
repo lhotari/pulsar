@@ -31,6 +31,7 @@ import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.Response;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -46,6 +47,9 @@ import org.apache.pulsar.metadata.impl.DualMetadataStore;
  * Admin resource for metadata store migration operations.
  */
 public class MetadataMigrationBase extends AdminResource {
+
+    /** How long the answer to a write that starts a migration just in time can take. */
+    private static final int START_CONFIRMATION_SECONDS = 5;
 
     @GET
     @Path("/status")
@@ -87,7 +91,8 @@ public class MetadataMigrationBase extends AdminResource {
             @ApiResponse(responseCode = "409", description = "Migration already in progress or completed, or the "
                     + "target isn't empty"),
             @ApiResponse(responseCode = "500", description = "Internal server error"),
-            @ApiResponse(responseCode = "504", description = "The migration hasn't started yet, but still can")
+            @ApiResponse(responseCode = "504", description = "The migration wasn't started in time, or the "
+                    + "broker couldn't confirm whether it started. The message says which.")
     })
     public void startMigration(
             @Suspended AsyncResponse asyncResponse,
@@ -109,15 +114,20 @@ public class MetadataMigrationBase extends AdminResource {
 
         // The migration runs in a background thread. The response is sent once it has started or was refused.
         CompletableFuture<Void> started = new CompletableFuture<>();
-        pulsar().getExecutor().execute(() -> {
+        Duration startTimeout = Duration.ofSeconds(config().getMetadataStoreOperationTimeoutSeconds());
+        pulsar().getMetadataMigrationExecutor().execute(() -> {
             // The coordinator owns an Oxia client, which is closed however the migration ends
-            try (MigrationCoordinator coordinator = new MigrationCoordinator(store, targetUrl)) {
+            try (MigrationCoordinator coordinator =
+                         MigrationCoordinator.withStartTimeout(store, targetUrl, startTimeout)) {
                 log.info().attr("targetUrl", targetUrl).log("Starting metadata migration");
                 coordinator.startMigration(() -> started.complete(null));
                 log.info("Metadata migration completed successfully");
             } catch (MigrationCoordinator.MigrationRefusedException e) {
                 log.warn().attr("targetUrl", targetUrl).exceptionMessage(e).log("Metadata migration refused");
                 started.completeExceptionally(new RestException(Response.Status.CONFLICT, e.getMessage()));
+            } catch (MigrationCoordinator.MigrationStartTimeoutException e) {
+                log.warn().attr("targetUrl", targetUrl).exceptionMessage(e).log("Metadata migration not started");
+                started.completeExceptionally(new RestException(Response.Status.GATEWAY_TIMEOUT, e.getMessage()));
             } catch (Throwable t) {
                 log.error().exception(t).log("Metadata migration failed");
                 // This has no effect if the migration had started
@@ -125,14 +135,16 @@ public class MetadataMigrationBase extends AdminResource {
             }
         });
 
-        int timeoutSeconds = config().getMetadataStoreOperationTimeoutSeconds();
-        started.orTimeout(timeoutSeconds, TimeUnit.SECONDS).whenComplete((ignored, error) -> {
+        // The coordinator gives up first, unless it's waiting for the answer to the write that starts the migration
+        started.orTimeout(startTimeout.toSeconds() + START_CONFIRMATION_SECONDS, TimeUnit.SECONDS)
+                .whenComplete((ignored, error) -> {
             if (error == null) {
                 log.info().attr("targetUrl", targetUrl).log("Migration initiated");
                 asyncResponse.resume(Response.noContent().build());
             } else if (error instanceof TimeoutException) {
-                asyncResponse.resume(new RestException(Response.Status.GATEWAY_TIMEOUT, "The migration didn't start"
-                        + " within " + timeoutSeconds + " seconds. It can still start, so check its status."));
+                asyncResponse.resume(new RestException(Response.Status.GATEWAY_TIMEOUT, "The broker"
+                        + " couldn't confirm whether the migration started. Check the migration status before trying"
+                        + " again."));
             } else {
                 resumeAsyncResponseExceptionally(asyncResponse, error);
             }

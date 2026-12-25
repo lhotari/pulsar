@@ -21,6 +21,7 @@ package org.apache.pulsar.metadata.coordination.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -28,6 +29,12 @@ import static org.mockito.Mockito.when;
 import io.oxia.client.api.AsyncOxiaClient;
 import io.oxia.client.api.OxiaClientBuilder;
 import io.oxia.testcontainers.OxiaContainer;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -44,6 +51,7 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.coordination.impl.MigrationCoordinator.MigrationRefusedException;
+import org.apache.pulsar.metadata.coordination.impl.MigrationCoordinator.MigrationStartTimeoutException;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -61,6 +69,7 @@ public class MigrationCoordinatorStartTest {
         sourceStore = MetadataStoreFactory.create("memory:" + UUID.randomUUID(),
                 MetadataStoreConfig.builder().build());
         sourceStore.put("/source/node", new byte[]{1}, Optional.empty()).get();
+        sourceStore.put("/source/other", new byte[]{1}, Optional.empty()).get();
     }
 
     @AfterMethod(alwaysRun = true)
@@ -158,17 +167,22 @@ public class MigrationCoordinatorStartTest {
         });
         verify(firstClient, timeout(10_000)).get(any(), any());
 
-        AsyncOxiaClient secondClient = mock(AsyncOxiaClient.class);
-        when(secondClient.get(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
-        when(secondClient.put(any(), any(), any()))
-                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("copy failed")));
-        @Cleanup
-        MigrationCoordinator second = coordinator(secondClient);
-        assertThatThrownBy(second::startMigration).hasStackTraceContaining("copy failed");
-        Optional<GetResult> stateOfSecond = readState();
-        assertThat(readPhase()).isEqualTo(MigrationPhase.FAILED);
-
-        lookup.complete(null);
+        Optional<GetResult> stateOfSecond;
+        try {
+            AsyncOxiaClient secondClient = mock(AsyncOxiaClient.class);
+            when(secondClient.get(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+            // One node is copied to the target before the migration fails
+            when(secondClient.put(any(), any(), any())).thenReturn(CompletableFuture.completedFuture(null))
+                    .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("copy failed")));
+            @Cleanup
+            MigrationCoordinator second = coordinator(secondClient);
+            assertThatThrownBy(second::startMigration).hasStackTraceContaining("copy failed");
+            verify(secondClient, atLeast(2)).put(any(), any(), any());
+            stateOfSecond = readState();
+            assertThat(readPhase()).isEqualTo(MigrationPhase.FAILED);
+        } finally {
+            lookup.complete(null);
+        }
 
         assertThatThrownBy(firstResult::join).hasRootCauseInstanceOf(MigrationRefusedException.class);
         assertThat(started).hasValue(0);
@@ -189,12 +203,60 @@ public class MigrationCoordinatorStartTest {
         assertThat(readState()).isEmpty();
     }
 
+    /** The lookup is answered after the deadline, so that the migration must not start any more. */
+    @Test
+    public void testStartTimeout() throws Exception {
+        AsyncOxiaClient client = mock(AsyncOxiaClient.class);
+        CompletableFuture<io.oxia.client.api.GetResult> lookup = new CompletableFuture<>();
+        when(client.get(any(), any())).thenReturn(lookup);
+        @Cleanup
+        MigrationCoordinator coordinator = coordinator(client, Duration.ofMillis(500));
+
+        assertThatThrownBy(coordinator::startMigration).isInstanceOf(MigrationStartTimeoutException.class);
+        lookup.complete(null);
+        assertThatThrownBy(coordinator::startMigration).isInstanceOf(MigrationStartTimeoutException.class);
+
+        assertThat(readState()).isEmpty();
+    }
+
+    /** The client would try to connect forever, and the migration would start as soon as it succeeds. */
+    @Test
+    public void testTargetDoesNotAnswer() throws Exception {
+        try (ServerSocket silentServer = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            silentServer.setSoTimeout(10_000);
+            CompletableFuture<Socket> connection = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return silentServer.accept();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+
+            assertThatThrownBy(() -> MigrationCoordinator.withStartTimeout(sourceStore,
+                    "oxia://localhost:" + silentServer.getLocalPort(), Duration.ofSeconds(2)))
+                    .isInstanceOf(MigrationStartTimeoutException.class);
+
+            // The client closes its connection, and doesn't open another one
+            try (Socket socket = connection.join()) {
+                socket.setSoTimeout(10_000);
+                assertThat(socket.getInputStream().readAllBytes()).isNotNull();
+            }
+            silentServer.setSoTimeout(3_000);
+            assertThatThrownBy(silentServer::accept).isInstanceOf(SocketTimeoutException.class);
+        }
+    }
+
     private static AsyncOxiaClient client(OxiaContainer server) throws Exception {
         return OxiaClientBuilder.create(server.getServiceAddress()).asyncClient().get();
     }
 
     private MigrationCoordinator coordinator(AsyncOxiaClient client) throws Exception {
-        return new MigrationCoordinator(sourceStore, "oxia://localhost:6648", Duration.ofSeconds(1), client);
+        return coordinator(client, Duration.ofSeconds(30));
+    }
+
+    private MigrationCoordinator coordinator(AsyncOxiaClient client, Duration startTimeout) throws Exception {
+        return new MigrationCoordinator(sourceStore, "oxia://localhost:6648", Duration.ofSeconds(1), startTimeout,
+                client);
     }
 
     private Optional<GetResult> writeState(MigrationPhase phase) throws Exception {

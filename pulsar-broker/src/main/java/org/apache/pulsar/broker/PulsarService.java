@@ -58,6 +58,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -245,6 +246,9 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     private final Clock clock;
 
     private final ScheduledExecutorService executor;
+    // A migration occupies a thread until its end. This has no threads otherwise.
+    private final ExecutorService metadataMigrationExecutor = Executors.newCachedThreadPool(
+            new ExecutorProvider.ExtendedThreadFactory("pulsar-metadata-migration"));
 
     private OrderedExecutor orderedExecutor;
     private final ScheduledExecutorService loadManagerExecutor;
@@ -701,6 +705,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             executorServicesShutdown.shutdown(offloaderScheduler);
             executorServicesShutdown.shutdown(offloaderReadExecutor);
             executorServicesShutdown.shutdown(executor);
+            executorServicesShutdown.shutdown(metadataMigrationExecutor);
             executorServicesShutdown.shutdown(orderedExecutor);
 
             LoadManager loadManager = this.loadManager.get();

@@ -43,7 +43,8 @@ public class MigrationCoordinatorCloseTest {
         AsyncOxiaClient oxiaClient = mock(AsyncOxiaClient.class);
 
         MigrationCoordinator coordinator =
-                new MigrationCoordinator(sourceStore, TARGET_URL, Duration.ofSeconds(1), oxiaClient);
+                new MigrationCoordinator(sourceStore, TARGET_URL, Duration.ofSeconds(1), Duration.ofSeconds(30),
+                        oxiaClient);
         coordinator.close();
         coordinator.close();
 
@@ -59,7 +60,8 @@ public class MigrationCoordinatorCloseTest {
         doThrow(new IllegalStateException("close failed")).when(oxiaClient).close();
 
         MigrationCoordinator coordinator =
-                new MigrationCoordinator(sourceStore, TARGET_URL, Duration.ofSeconds(1), oxiaClient);
+                new MigrationCoordinator(sourceStore, TARGET_URL, Duration.ofSeconds(1), Duration.ofSeconds(30),
+                        oxiaClient);
 
         assertThatThrownBy(coordinator::close)
                 .isInstanceOf(MetadataStoreException.class)

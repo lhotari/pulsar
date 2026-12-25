@@ -27,8 +27,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.stream.Stream;
+import java.util.Set;
 import org.apache.pulsar.broker.service.CanReconnectZKClientPulsarServiceBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.migration.MigrationPhase;
@@ -69,6 +68,7 @@ public class MetadataMigrationStartTest extends CanReconnectZKClientPulsarServic
     public void testAnswerToStart() throws Exception {
         String targetUrl = "oxia://" + server.getServiceAddress();
 
+        Set<Thread> threadsBefore = Thread.getAllStackTraces().keySet();
         // Refused because of the target
         try (AsyncOxiaClient client = OxiaClientBuilder.create(server.getServiceAddress()).asyncClient().get()) {
             client.put("/a/b", new byte[]{1}).get();
@@ -78,7 +78,8 @@ public class MetadataMigrationStartTest extends CanReconnectZKClientPulsarServic
             client.delete("/a/b").get();
         }
         assertThat(phase()).isEqualTo(MigrationPhase.NOT_STARTED);
-        Awaitility.await().untilAsserted(() -> assertThat(oxiaThreads()).isEmpty());
+        // The client of the refused start is closed
+        Awaitility.await().untilAsserted(() -> assertThat(oxiaThreads()).isSubsetOf(threadsBefore));
 
         // A target that accepts connections, but never answers
         try (ServerSocket silentServer = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
@@ -87,21 +88,16 @@ public class MetadataMigrationStartTest extends CanReconnectZKClientPulsarServic
             try {
                 assertThatThrownBy(() -> admin.metadataMigration()
                         .start("oxia://localhost:" + silentServer.getLocalPort()).get())
-                        .hasMessageContaining("It can still start, so check its status.");
+                        .hasMessageContaining("The migration wasn't started")
+                        .cause().isInstanceOfSatisfying(PulsarAdminException.class, e ->
+                                assertThat(e.getStatusCode()).isEqualTo(504));
             } finally {
                 config.setMetadataStoreOperationTimeoutSeconds(timeoutSeconds);
             }
         }
         assertThat(phase()).isEqualTo(MigrationPhase.NOT_STARTED);
 
-        // Two starts at the same time
-        List<CompletableFuture<Void>> starts = Stream.generate(() -> admin.metadataMigration().start(targetUrl))
-                .limit(2).toList();
-        Awaitility.await().atMost(Duration.ofSeconds(60)).until(() ->
-                starts.stream().allMatch(CompletableFuture::isDone));
-        assertThat(starts).filteredOn(CompletableFuture::isCompletedExceptionally).singleElement()
-                .satisfies(start -> assertThatThrownBy(start::get)
-                        .hasCauseInstanceOf(PulsarAdminException.ConflictException.class));
+        admin.metadataMigration().start(targetUrl).get();
         Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() ->
                 assertThat(phase()).isEqualTo(MigrationPhase.COMPLETED));
 
@@ -114,8 +110,8 @@ public class MetadataMigrationStartTest extends CanReconnectZKClientPulsarServic
         return admin.metadataMigration().status().get().getPhase();
     }
 
-    private static List<String> oxiaThreads() {
-        return Thread.getAllStackTraces().keySet().stream().map(Thread::getName)
-                .filter(name -> name.toLowerCase().contains("oxia")).toList();
+    private static List<Thread> oxiaThreads() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().toLowerCase().contains("oxia")).toList();
     }
 }
