@@ -836,6 +836,16 @@ class ZkMetadataStoreProvider implements MetadataStoreProvider {
         ZKMetadataStore zkStore = new ZKMetadataStore(metadataURL, metadataStoreConfig, enableSessionWatcher);
 
         // Wrap with DualMetadataStore to enable migration capability
-        return new DualMetadataStore(zkStore, metadataStoreConfig);
+        try {
+            return new DualMetadataStore(zkStore, metadataStoreConfig);
+        } catch (Throwable t) {
+            // Its session would keep the participant node, and every migration would wait for it in vain
+            try {
+                zkStore.close();
+            } catch (Exception e) {
+                t.addSuppressed(e);
+            }
+            throw t;
+        }
     }
 }

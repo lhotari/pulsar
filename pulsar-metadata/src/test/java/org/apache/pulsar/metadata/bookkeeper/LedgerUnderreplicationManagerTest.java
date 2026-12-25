@@ -620,6 +620,7 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
     @SuppressWarnings("deprecation")
     @Test(timeOut = 60000, dataProvider = "cleanupMethods")
     public void testFailedMigrationCleanupPreservesForeignSourceOwnership(boolean close) throws Exception {
+        AtomicReference<String> participantPath = new AtomicReference<>();
         AtomicBoolean retryPreparation = new AtomicBoolean();
         CountDownLatch originalPreparationFinished = new CountDownLatch(1);
         ZKMetadataStore source = new ZKMetadataStore(zks.getConnectionString(),
@@ -628,7 +629,7 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
             protected void batchOperation(List<MetadataOp> operations) {
                 if (retryPreparation.get() && operations.stream().anyMatch(operation ->
                         operation.getType() == MetadataOp.Type.DELETE
-                                && operation.getPath().startsWith(MigrationState.PARTICIPANTS_PATH + '/'))) {
+                                && operation.getPath().equals(participantPath.get()))) {
                     // The participant delete is submitted only after all copy operations complete.
                     originalPreparationFinished.countDown();
                 }
@@ -637,6 +638,8 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
         };
         DualMetadataStore dualStore = new DualMetadataStore(source, MetadataStoreConfig.builder().build());
         methodSetup(dualStore);
+        participantPath.set(MigrationState.PARTICIPANTS_PATH + '/'
+                + source.getChildren(MigrationState.PARTICIPANTS_PATH).join().get(0));
         long ledgerId = 123L;
         lum.acquireUnderreplicatedLedger(ledgerId);
         String lockPath = ledgerLockPath(ledgerId);
