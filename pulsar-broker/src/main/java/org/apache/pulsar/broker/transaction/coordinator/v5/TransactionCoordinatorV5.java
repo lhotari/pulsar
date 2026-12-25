@@ -283,8 +283,8 @@ public class TransactionCoordinatorV5 {
 
     /**
      * Fire every assignment-watch listener — a leader changed somewhere, so the map moved. If this broker doesn't lead
-     * the partition, its reserved txnIds are dropped, and the requests that wait for one fail with an error that makes
-     * the client look for the coordinator again. Runs while the election's lock is held.
+     * the partition, its reserved txnIds are dropped, and the requests that wait for one fail with an error after which
+     * the client connects again and repeats them. Runs while the election's lock is held.
      */
     private void onElectionStateChange(int partition, LeaderElectionState state) {
         log.debug().attr("partition", partition).attr("state", state).log("v5 TC election state changed");

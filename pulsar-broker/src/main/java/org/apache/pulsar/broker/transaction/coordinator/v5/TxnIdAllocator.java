@@ -36,13 +36,19 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
  * counter.
  *
  * <p>Ids are never reused, because each block comes from its own conditional update of the counter. The rest of a
- * block is lost when the broker stops, the partition moves, or a reservation has an unclear outcome. One allocator
- * hands out its ids in ascending order, first come, first served. Another broker's block can have higher or lower ids.
+ * block is lost when the broker stops or the partition moves, and each reservation with an unclear outcome can lose a
+ * block. One allocator assigns its ids in ascending order, in the order of the requests, but a later request can
+ * complete before an earlier one. Another broker's block can have higher or lower ids.
  *
  * <p>One reservation runs at a time, and requests wait for it when no ids are left. A reservation ends exactly once:
  * with its block, a failure, its time limit, or {@link #reset}. What the store answers after that is ignored.
  *
- * <p>The store is never called, and no future is completed, while the lock of this object is held.
+ * <p>The time limit holds per reservation. If more than {@link #BLOCK_SIZE} requests wait, some of them wait for
+ * several reservations.
+ *
+ * <p>The store is never called, and no future is completed, while the lock of this object is held. The waiting requests
+ * are completed one after the other, so what is chained to a request must not block. The coordinator only chains the
+ * asynchronous creation of the transaction's header.
  */
 class TxnIdAllocator {
 
