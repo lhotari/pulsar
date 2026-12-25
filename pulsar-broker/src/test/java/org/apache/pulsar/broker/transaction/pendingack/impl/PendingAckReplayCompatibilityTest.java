@@ -92,6 +92,7 @@ public class PendingAckReplayCompatibilityTest {
         when(pulsar.getTransactionExecutorProvider().getExecutor(any(PendingAckHandleImpl.class)))
                 .thenReturn(pinnedExecutor);
         when(pulsar.getTransactionPendingAckStoreProvider()).thenReturn(provider);
+        cursorKeepsBatchIndexAcks(true);
         load();
     }
 
@@ -212,6 +213,36 @@ public class PendingAckReplayCompatibilityTest {
         verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
     }
 
+    /** Only the pending acks have the ack of the committed transaction 1, which must stay after an abort and a load. */
+    @Test
+    public void testAbortIfCursorDoesNotKeepBatchIndexAcks() throws Exception {
+        cursorKeepsBatchIndexAcks(false);
+        load();
+        accept(TXN1, part(3, 0b110));
+        accept(TXN2, part(3, 0b101));
+        accept(TXN3, part(3, 0b011));
+        commit(TXN1);
+        abort(TXN2);
+        assertThat(pending()).containsOnly(Map.entry(BATCH, "[2]"));
+        reload();
+        abort(TXN3);
+        assertThat(pending()).containsOnly(Map.entry(BATCH, "[6]"));
+        reload();
+    }
+
+    /** Neither the cursor nor the log has the plain ack. The first ack of a transaction opens the empty log. */
+    @Test
+    public void testPlainAckBeforeLogIsOpenedIfCursorDoesNotKeepBatchIndexAcks() throws Exception {
+        cursorKeepsBatchIndexAcks(false);
+        TransactionPendingAckStoreProvider provider =
+                subscription.getTopic().getBrokerService().getPulsar().getTransactionPendingAckStoreProvider();
+        when(provider.checkInitializedBefore(subscription)).thenReturn(CompletableFuture.completedFuture(false));
+        load();
+        handle.syncBatchPositionAckSetForTransaction(part(3, 0b110).left);
+        accept(TXN1, Y);
+        assertThat(pending()).containsKey(Y.left).containsEntry(BATCH, "[6]");
+    }
+
     @Test
     public void testDisjointAcksWithoutBatchSizeOrWithZeroWords() throws Exception {
         accept(TXN1, part(65, -2, 1));
@@ -323,6 +354,11 @@ public class PendingAckReplayCompatibilityTest {
     private static String ackSet(Position position) {
         long[] ackSet = AckSetStateUtil.getAckSetArrayOrNull(position);
         return ackSet == null ? "whole" : Arrays.toString(ackSet);
+    }
+
+    private void cursorKeepsBatchIndexAcks(boolean enabled) {
+        when(subscription.getTopic().getBrokerService().getPulsar().getConfig()
+                .isAcknowledgmentAtBatchIndexLevelEnabled()).thenReturn(enabled);
     }
 
     /** The replay must restore the same pending acks. */
