@@ -28,6 +28,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
@@ -328,12 +329,22 @@ public class TransactionMetadataStoreService {
 
     public CompletableFuture<Void> endTransaction(TxnID txnID, int txnAction, boolean isTimeout) {
         CompletableFuture<Void> future = new CompletableFuture<>();
-        endTransaction(txnID, txnAction, isTimeout, future);
+        endTransaction(txnID, txnAction, isTimeout, new ConfirmedParticipants(), future);
         return future;
     }
 
-    public void endTransaction(TxnID txnID, int txnAction, boolean isTimeout,
-                                                  CompletableFuture<Void> future) {
+    /**
+     * The topics and subscriptions that have confirmed the end of a transaction. A retry doesn't ask them again: a
+     * topic would write one more marker for each retry, and one that has been terminated since then would fail it.
+     */
+    private record ConfirmedParticipants(Set<String> topics, Set<TransactionSubscription> subscriptions) {
+        ConfirmedParticipants() {
+            this(ConcurrentHashMap.newKeySet(), ConcurrentHashMap.newKeySet());
+        }
+    }
+
+    private void endTransaction(TxnID txnID, int txnAction, boolean isTimeout, ConfirmedParticipants confirmed,
+                                CompletableFuture<Void> future) {
         TxnStatus newStatus;
         switch (txnAction) {
             case TxnAction.COMMIT_VALUE:
@@ -353,10 +364,10 @@ public class TransactionMetadataStoreService {
                 .thenCompose(txnMeta -> {
                     if (txnMeta.status() == TxnStatus.OPEN) {
                         return updateTxnStatus(txnID, newStatus, TxnStatus.OPEN, isTimeout)
-                                .thenCompose(__ -> endTxnInTransactionBuffer(txnID, txnAction));
+                                .thenCompose(__ -> endTxnInTransactionBuffer(txnID, txnAction, confirmed));
                     }
                     return fakeAsyncCheckTxnStatus(txnMeta.status(), txnAction, txnID, newStatus)
-                            .thenCompose(__ -> endTxnInTransactionBuffer(txnID, txnAction));
+                            .thenCompose(__ -> endTxnInTransactionBuffer(txnID, txnAction, confirmed));
                 }).whenComplete((__, ex)-> {
                     if (ex == null) {
                         future.complete(null);
@@ -377,7 +388,7 @@ public class TransactionMetadataStoreService {
                                 .exception(ex)
                                 .log("EndTxnInTransactionBuffer retry! TxnId: , TxnAction");
                                         transactionOpRetryTimer.newTimeout(timeout ->
-                                    endTransaction(txnID, txnAction, isTimeout, future),
+                                    endTransaction(txnID, txnAction, isTimeout, confirmed, future),
                             endTransactionRetryIntervalTime, TimeUnit.MILLISECONDS);
                 });
     }
@@ -427,43 +438,44 @@ public class TransactionMetadataStoreService {
         });
     }
 
-    private CompletableFuture<Void> endTxnInTransactionBuffer(TxnID txnID, int txnAction) {
+    private CompletableFuture<Void> endTxnInTransactionBuffer(TxnID txnID, int txnAction,
+                                                              ConfirmedParticipants confirmed) {
         return getTxnMeta(txnID)
                 .thenCompose(txnMeta -> {
                     long lowWaterMark = getLowWaterMark(txnID);
-                    Stream<CompletableFuture<?>> onSubFutureStream = txnMeta.ackedPartitions().stream().map(tbSub -> {
-                        switch (txnAction) {
-                            case TxnAction.COMMIT_VALUE:
-                                return tbClient.commitTxnOnSubscription(
-                                        tbSub.getTopic(), tbSub.getSubscription(), txnID.getMostSigBits(),
-                                        txnID.getLeastSigBits(), lowWaterMark);
-                            case TxnAction.ABORT_VALUE:
-                                return tbClient.abortTxnOnSubscription(
-                                        tbSub.getTopic(), tbSub.getSubscription(), txnID.getMostSigBits(),
-                                        txnID.getLeastSigBits(), lowWaterMark);
-                            default:
-                                return FutureUtil.failedFuture(
-                                        new IllegalStateException("Unsupported txnAction " + txnAction));
-                        }
-                    });
-                    Stream<CompletableFuture<?>> onTopicFutureStream =
-                            txnMeta.producedPartitions().stream().map(partition -> {
-                                switch (txnAction) {
-                                    case TxnAction.COMMIT_VALUE:
-                                        return tbClient.commitTxnOnTopic(partition, txnID.getMostSigBits(),
-                                                txnID.getLeastSigBits(), lowWaterMark);
-                                    case TxnAction.ABORT_VALUE:
-                                        return tbClient.abortTxnOnTopic(partition, txnID.getMostSigBits(),
-                                            txnID.getLeastSigBits(), lowWaterMark);
-                                    default:
-                                        return FutureUtil.failedFuture(
-                                                new IllegalStateException("Unsupported txnAction " + txnAction));
-                        }
-                    });
+                    Stream<CompletableFuture<?>> onSubFutureStream = txnMeta.ackedPartitions().stream()
+                            .filter(tbSub -> !confirmed.subscriptions().contains(tbSub))
+                            .map(tbSub -> endTxnOnSubscription(tbSub, txnID, txnAction, lowWaterMark)
+                                    .thenRun(() -> confirmed.subscriptions().add(tbSub)));
+                    Stream<CompletableFuture<?>> onTopicFutureStream = txnMeta.producedPartitions().stream()
+                            .filter(partition -> !confirmed.topics().contains(partition))
+                            .map(partition -> endTxnOnTopic(partition, txnID, txnAction, lowWaterMark)
+                                    .thenRun(() -> confirmed.topics().add(partition)));
                     return FutureUtil.waitForAll(Stream.concat(onSubFutureStream, onTopicFutureStream)
                                     .collect(Collectors.toList()))
                             .thenCompose(__ -> endTxnInTransactionMetadataStore(txnID, txnAction));
                 });
+    }
+
+    private CompletableFuture<TxnID> endTxnOnSubscription(TransactionSubscription tbSub, TxnID txnID, int txnAction,
+                                                          long lowWaterMark) {
+        return switch (txnAction) {
+            case TxnAction.COMMIT_VALUE -> tbClient.commitTxnOnSubscription(tbSub.getTopic(), tbSub.getSubscription(),
+                    txnID.getMostSigBits(), txnID.getLeastSigBits(), lowWaterMark);
+            case TxnAction.ABORT_VALUE -> tbClient.abortTxnOnSubscription(tbSub.getTopic(), tbSub.getSubscription(),
+                    txnID.getMostSigBits(), txnID.getLeastSigBits(), lowWaterMark);
+            default -> FutureUtil.failedFuture(new IllegalStateException("Unsupported txnAction " + txnAction));
+        };
+    }
+
+    private CompletableFuture<TxnID> endTxnOnTopic(String topic, TxnID txnID, int txnAction, long lowWaterMark) {
+        return switch (txnAction) {
+            case TxnAction.COMMIT_VALUE -> tbClient.commitTxnOnTopic(topic, txnID.getMostSigBits(),
+                    txnID.getLeastSigBits(), lowWaterMark);
+            case TxnAction.ABORT_VALUE -> tbClient.abortTxnOnTopic(topic, txnID.getMostSigBits(),
+                    txnID.getLeastSigBits(), lowWaterMark);
+            default -> FutureUtil.failedFuture(new IllegalStateException("Unsupported txnAction " + txnAction));
+        };
     }
 
     private static boolean isRetryableException(Throwable ex) {
