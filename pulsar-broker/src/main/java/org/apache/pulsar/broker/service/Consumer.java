@@ -798,7 +798,8 @@ public class Consumer {
                             if (AckSetStateUtil.hasAckSet(posAndBatch.getLeft())) {
                                 if (((PersistentSubscription) subscription)
                                         .checkIsCanDeleteConsumerPendingAck(posAndBatch.left)) {
-                                    removePendingAcks(ackOwnerConsumer, posAndBatch.left);
+                                    ackOwnerConsumer.removePendingAckAndDecrementUnacked(
+                                            posAndBatch.left.getLedgerId(), posAndBatch.left.getEntryId());
                                 }
                             }
                         }));
@@ -929,7 +930,8 @@ public class Consumer {
                 if (AckSetStateUtil.hasAckSet(position)) {
                     if (((PersistentSubscription) subscription)
                             .checkIsCanDeleteConsumerPendingAck(position)) {
-                        removePendingAcks(ackOwnerConsumer, position);
+                        ackOwnerConsumer.removePendingAckAndDecrementUnacked(
+                                position.getLedgerId(), position.getEntryId());
                     }
                 }
             }
@@ -1422,28 +1424,6 @@ public class Consumer {
         return consumerName.hashCode() + 31 * cnx.hashCode();
     }
 
-    /**
-     * first try to remove ack-position from the current_consumer's pendingAcks.
-     * if ack-message doesn't present into current_consumer's pendingAcks
-     *  a. try to remove from other connected subscribed consumers (It happens when client
-     * tries to acknowledge message through different consumer under the same subscription)
-     *
-     *
-     * @param position
-     */
-    private boolean removePendingAcks(Consumer ackOwnedConsumer, Position position) {
-        PendingAcksMap ownedConsumerPendingAcks = ackOwnedConsumer.getPendingAcks();
-        if (!ownedConsumerPendingAcks.remove(position.getLedgerId(), position.getEntryId())) {
-            // Message was already removed by the other consumer
-            return false;
-        }
-        log.debug()
-                .attr("position", position)
-                .log("Consumer received ack");
-        updateBlockedConsumerOnUnackedMsgs(ackOwnedConsumer);
-        return true;
-    }
-
     public void updateBlockedConsumerOnUnackedMsgs(Consumer ackOwnedConsumer) {
         // ACKs on Shared subscriptions can be sent through a consumer other than the message owner.
         ackOwnedConsumer.reconcileBlockedConsumerState(false);
@@ -1593,6 +1573,8 @@ public class Consumer {
      * unacked count. This is used when the entry is handed back to the dispatcher for redelivery without the consumer
      * asking for it, for example when a transaction that acknowledged part of the entry is aborted: the entry can be
      * delivered to another consumer, so this consumer must not keep a stale pending ack.
+     * It is also used when acks with and without a transaction together cover the entry. The remaining count can then
+     * still be above zero, and nothing else would subtract it.
      *
      * @param ledgerId the ledger ID of the entry
      * @param entryId the entry ID of the entry
