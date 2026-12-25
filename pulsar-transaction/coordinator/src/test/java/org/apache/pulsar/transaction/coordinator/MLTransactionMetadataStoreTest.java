@@ -152,6 +152,47 @@ public class MLTransactionMetadataStoreTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testLowWaterMark() throws Exception {
+        TxnLogBufferedWriterConfig disabled = new TxnLogBufferedWriterConfig();
+        disabled.setBatchEnabled(false);
+        ManagedLedgerFactoryConfig factoryConf = new ManagedLedgerFactoryConfig();
+        factoryConf.setMaxCacheSize(0);
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory = new ManagedLedgerFactoryImpl(metadataStore, bkc, factoryConf);
+        TransactionCoordinatorID transactionCoordinatorID = new TransactionCoordinatorID(1);
+        ManagedLedgerConfig managedLedgerConfig = new ManagedLedgerConfig();
+        MLTransactionSequenceIdGenerator sequenceIdGenerator = new MLTransactionSequenceIdGenerator();
+        managedLedgerConfig.setManagedLedgerInterceptor(sequenceIdGenerator);
+        CompletableFuture<Void> closeOfLog = new CompletableFuture<>();
+        MLTransactionLogImpl transactionLog = new MLTransactionLogImpl(transactionCoordinatorID, factory,
+                managedLedgerConfig, disabled, transactionTimer, DISABLED_BUFFERED_WRITER_METRICS) {
+            @Override
+            public CompletableFuture<Void> closeAsync() {
+                return closeOfLog.thenCompose(__ -> super.closeAsync());
+            }
+        };
+        transactionLog.initialize().get(2, TimeUnit.SECONDS);
+        MLTransactionMetadataStore store = new MLTransactionMetadataStore(transactionCoordinatorID, transactionLog,
+                new TransactionTimeoutTrackerImpl(), sequenceIdGenerator, 0L);
+        store.init(new TransactionRecoverTrackerImpl()).get();
+        assertEquals(store.getLowWaterMark(), 0);
+
+        TxnID first = store.newTransaction(5000, null).get();
+        store.newTransaction(5000, null).get();
+        assertEquals(store.getLowWaterMark(), -1);
+        store.updateTxnStatus(first, TxnStatus.ABORTING, TxnStatus.OPEN, false).get();
+        store.updateTxnStatus(first, TxnStatus.ABORTED, TxnStatus.ABORTING, false).get();
+        assertEquals(store.getLowWaterMark(), 0);
+
+        // From here on, the open transactions can be missing in the store
+        CompletableFuture<Void> close = store.closeAsync();
+        assertEquals(store.getLowWaterMark(), -1);
+        closeOfLog.complete(null);
+        close.get(10, TimeUnit.SECONDS);
+        assertEquals(store.getLowWaterMark(), -1);
+    }
+
+    @Test
     public void testUpdateTxnStatusConcurrently() throws Exception {
         TxnLogBufferedWriterConfig disabled = new TxnLogBufferedWriterConfig();
         disabled.setBatchEnabled(false);

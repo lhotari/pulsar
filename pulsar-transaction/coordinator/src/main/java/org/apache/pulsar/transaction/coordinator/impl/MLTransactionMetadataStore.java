@@ -21,6 +21,7 @@ package org.apache.pulsar.transaction.coordinator.impl;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.lang.invoke.VarHandle;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -471,11 +472,16 @@ public class MLTransactionMetadataStore
 
     @Override
     public long getLowWaterMark() {
+        long lowWaterMark;
         try {
-            return this.txnMetaMap.firstKey() - 1;
+            lowWaterMark = this.txnMetaMap.firstKey() - 1;
         } catch (NoSuchElementException e) {
-            return 0L;
+            lowWaterMark = 0L;
         }
+        // Closing the store removes the open transactions from the map one by one, which would raise the mark. The
+        // state changes before that, so it has to be checked after the map was read, and the fence keeps this order.
+        VarHandle.acquireFence();
+        return checkIfReady() ? lowWaterMark : -1;
     }
 
     @Override
