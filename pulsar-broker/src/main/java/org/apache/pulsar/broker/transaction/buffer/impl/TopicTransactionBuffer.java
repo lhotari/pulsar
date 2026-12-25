@@ -758,7 +758,8 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
     }
 
     /**
-     * The transaction needs no marker if it has no message on the topic, which is certain without a first snapshot.
+     * Without a snapshot, the abort needs no marker, since the first snapshot is taken before the first message of a
+     * transaction is written. This doesn't hold if that snapshot couldn't be stored or has been removed.
      * After the buffer is closed, the abort fails: the next owner of the topic finds the open transaction again.
      */
     private boolean checkIfMarkerNeededForAbort(TxnID txnID) {
