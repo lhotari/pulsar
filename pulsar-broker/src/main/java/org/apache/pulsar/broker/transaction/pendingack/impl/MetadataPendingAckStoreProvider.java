@@ -37,7 +37,9 @@ public class MetadataPendingAckStoreProvider implements TransactionPendingAckSto
         PulsarService pulsar = subscription.getTopic().getBrokerService().getPulsar();
         TxnMetadataStore txnStore = new TxnMetadataStore(pulsar.getLocalMetadataStore());
         return CompletableFuture.completedFuture(
-                new MetadataPendingAckStore(subscription, txnStore, pulsar.getTransactionTimer()));
+                new MetadataPendingAckStore(subscription, txnStore, pulsar.getTransactionTimer(),
+                        MetadataPendingAckStore.getKeepDuration(
+                                pulsar.getConfig().getManagedLedgerCursorPositionFlushSeconds())));
     }
 
     @Override
