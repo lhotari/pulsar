@@ -47,6 +47,7 @@ import org.apache.pulsar.client.api.v5.config.DeadLetterPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
+import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
 import org.apache.pulsar.client.util.RetryMessageUtil;
 import org.apache.pulsar.common.naming.TopicName;
@@ -194,8 +195,27 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
             ClientSegmentLayout initialLayout,
             MessageSink<T> messageSink,
             DeadLetterPolicy dlqPolicy) {
+        return createAsyncImpl(client, v5Schema, consumerConf, dagWatch, initialLayout, messageSink, dlqPolicy,
+                __ -> { });
+    }
+
+    /**
+     * Like the other {@code createAsyncImpl}. {@code beforeDelivery} gets the consumer before it subscribes. The
+     * first message can be delivered while other segments are still being subscribed, and its ack can come at any
+     * time from then on.
+     */
+    static <T> CompletableFuture<ScalableQueueConsumer<T>> createAsyncImpl(
+            PulsarClientV5 client,
+            Schema<T> v5Schema,
+            ConsumerConfigurationData<T> consumerConf,
+            DagWatchClient dagWatch,
+            ClientSegmentLayout initialLayout,
+            MessageSink<T> messageSink,
+            DeadLetterPolicy dlqPolicy,
+            java.util.function.Consumer<ScalableQueueConsumer<T>> beforeDelivery) {
         ScalableQueueConsumer<T> consumer = new ScalableQueueConsumer<>(
                 client, v5Schema, consumerConf, dagWatch, messageSink, dlqPolicy);
+        beforeDelivery.accept(consumer);
         return consumer.subscribeSegments(initialLayout)
                 .thenApply(__ -> {
                     dagWatch.setListener(consumer);
@@ -247,10 +267,41 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
         if (!(messageId instanceof MessageIdV5 id)) {
             throw new IllegalArgumentException("Expected MessageIdV5, got: " + messageId.getClass());
         }
-        var future = segmentConsumers.get(id.segmentId());
-        if (future != null) {
-            future.thenAccept(c -> c.acknowledgeAsync(id.v4MessageId(), TransactionV5.unwrap(txn)));
+        TransactionV5 v5Txn = TransactionV5.of(txn);
+        if (v5Txn == null) {
+            acknowledge(messageId);
+            return;
         }
+        v5Txn.acknowledge(v4Txn -> acknowledgeInTransaction(id, v4Txn));
+    }
+
+    /**
+     * Issue an ack in a transaction, before returning. A message is only delivered once its segment's consumer is in
+     * {@link #segmentConsumers}, so an ack that finds none there, or one that isn't connected yet, is of a message
+     * that this consumer hasn't got from the segment, or that it can't acknowledge any more.
+     *
+     * @return the result of the ack; a failed future if it couldn't be issued
+     */
+    CompletableFuture<Void> acknowledgeInTransaction(MessageIdV5 id, TransactionImpl v4Txn) {
+        var future = segmentConsumers.get(id.segmentId());
+        if (future == null) {
+            return notAcknowledged(id, "the consumer is closed or has no such segment any more");
+        }
+        if (!future.isDone() || future.isCompletedExceptionally()) {
+            return notAcknowledged(id, "the consumer isn't connected to its segment");
+        }
+        var consumer = future.join();
+        if (!TopicName.get(consumer.getTopic()).isSegment()) {
+            // The broker would take the ack, but the coordinator of V5 transactions doesn't know of these topics.
+            return notAcknowledged(id, "it belongs to a topic that isn't a scalable topic, which transactions of the"
+                    + " V5 client don't support");
+        }
+        return consumer.acknowledgeAsync(id.v4MessageId(), v4Txn);
+    }
+
+    private CompletableFuture<Void> notAcknowledged(MessageIdV5 id, String reason) {
+        return CompletableFuture.failedFuture(new PulsarClientException(
+                "Can't acknowledge message " + id + " of " + topicName + " in a transaction: " + reason));
     }
 
     @Override
@@ -446,18 +497,49 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
 
     /**
      * Register the segment's consumer future in {@link #segmentConsumers} (creating the consumer if
-     * absent). {@link #closeAsync()} sets {@code closed} before it iterates the map, so a future put
+     * absent). It completes before the first message is delivered, so that the ack finds the consumer; the returned
+     * future completes after the receive loop has started, as its dependents can run code of the application.
+     *
+     * <p>{@link #closeAsync()} sets {@code closed} before it iterates the map, so a future put
      * after that iteration is not closed by it; re-checking {@code closed} after the put closes such
      * a consumer here instead. A put that races with the iteration may be seen by both, and closing
      * twice is harmless.
      */
-    private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> subscribeSegment(ActiveSegment segment) {
-        var future = segmentConsumers.computeIfAbsent(segment.segmentId(),
-                id -> createSegmentConsumerAsync(segment));
+    private CompletableFuture<?> subscribeSegment(ActiveSegment segment) {
+        long segmentId = segment.segmentId();
+        var future = segmentConsumers.get(segmentId);
+        CompletableFuture<?> subscribed = future;
+        if (future == null) {
+            var created = new CompletableFuture<Consumer<T>>();
+            future = segmentConsumers.putIfAbsent(segmentId, created);
+            subscribed = future;
+            if (future == null) {
+                future = created;
+                subscribed = createSegmentConsumerAsync(segment)
+                        .whenComplete((consumer, ex) -> onSegmentConsumerCreated(segmentId, created, consumer, ex));
+            }
+        }
         if (closed) {
             future.thenAccept(consumer -> consumer.closeAsync());
         }
-        return future;
+        return subscribed;
+    }
+
+    private void onSegmentConsumerCreated(long segmentId, CompletableFuture<Consumer<T>> created,
+                                          Consumer<T> consumer, Throwable failure) {
+        if (failure != null) {
+            created.completeExceptionally(failure);
+            return;
+        }
+        created.complete(consumer);
+        try {
+            startReceiveLoop(consumer, segmentId);
+        } catch (RuntimeException e) {
+            // Without a receive loop the segment has to be subscribed again.
+            segmentConsumers.remove(segmentId, created);
+            consumer.closeAsync();
+            throw e;
+        }
     }
 
     private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> createSegmentConsumerAsync(
@@ -484,11 +566,11 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
         if (consumerConf.getConsumerName() != null) {
             segConf.setConsumerName(consumerConf.getConsumerName() + "-seg-" + segment.segmentId());
         }
-        return v4Client.subscribeSegmentAsync(segConf, v4Schema)
-                .thenApply(consumer -> {
-                    startReceiveLoop(consumer, segment.segmentId());
-                    return consumer;
-                });
+        try {
+            return v4Client.subscribeSegmentAsync(segConf, v4Schema);
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
     }
 
     private void startReceiveLoop(Consumer<T> v4Consumer, long segmentId) {

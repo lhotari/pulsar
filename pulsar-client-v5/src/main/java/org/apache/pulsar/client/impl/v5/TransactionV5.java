@@ -18,15 +18,18 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import io.github.merlimat.slog.Logger;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.function.Function;
 import org.apache.pulsar.client.api.PulsarClientException.TransactionHasOperationFailedException;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.async.AsyncTransaction;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
+import org.apache.pulsar.common.util.FutureUtil;
 
 /**
  * V5 {@link Transaction} that wraps a v4 {@code org.apache.pulsar.client.api.transaction.Transaction}.
@@ -36,27 +39,43 @@ import org.apache.pulsar.client.impl.transaction.TransactionImpl;
  * wait in the V5 producer, for the segment's producer to be created or for a new layout. So this class counts the
  * sends itself, from the call on, and a commit waits for them before it goes to the v4 transaction. That one stays
  * open in the meantime, as it wouldn't take these messages otherwise, and its timeout keeps running.
+ *
+ * <p>An ack is counted while it is handed to the segment's consumer, which registers it with the v4 transaction. One
+ * that can't be handed over makes the commit fail: the message would be delivered again, although the transaction
+ * that processed it was committed.
  */
 final class TransactionV5 implements Transaction {
+
+    private static final Logger LOG = Logger.get(TransactionV5.class);
 
     private final TransactionImpl v4Transaction;
     private final AsyncTransaction asyncView;
 
     /**
-     * Guards the fields below, and with them the decision which of a send, a commit and an abort comes first. Not
+     * Guards the fields below, and with them the decision which of a send, an ack, a commit and an abort comes
+     * first. Not
      * held while calling the v4 transaction or completing a future.
      */
     private final Object lock = new Object();
-    /** The sends of this transaction that have no result yet. */
-    private int pendingSends;
-    private boolean sendFailed;
-    /** Set by the first commit or abort of an open transaction; no send is taken after that. */
+    /** The sends of this transaction that have no result yet, and the acks that are being issued. */
+    private int pendingOperations;
+    /** The acks among them. */
+    private int pendingAcks;
+    /** Set when a send failed or an ack couldn't be issued: the transaction can only be aborted. */
+    private boolean operationFailed;
+    /** Set by the first commit or abort of an open transaction; no send or ack is taken after that. */
     private boolean committing;
     private boolean aborting;
+    /** Set once a commit has decided whether to commit or to abort the v4 transaction. */
+    private boolean commitDecided;
     /** The last commit, which all callers share while it isn't done. A failed one can be followed by another. */
     private CompletableFuture<Void> commitAttempt;
-    /** Completed when {@link #pendingSends} gets to zero; set while a commit waits for that. */
-    private CompletableFuture<Void> sendsSettled;
+    /** The last abort, shared as the last commit is. */
+    private CompletableFuture<Void> abortAttempt;
+    /** Completed when {@link #pendingOperations} gets to zero; set while a commit waits for that. */
+    private CompletableFuture<Void> operationsSettled;
+    /** Completed when {@link #pendingAcks} gets to zero; set while an abort waits for that. */
+    private CompletableFuture<Void> acksIssued;
 
     /** The segment topics registered with the transaction, each before the first message is sent to it. */
     private final Map<String, CompletableFuture<Void>> registeredTopics = new ConcurrentHashMap<>();
@@ -122,19 +141,75 @@ final class TransactionV5 implements Transaction {
             if (committing || aborting || !isV4Open()) {
                 return false;
             }
-            pendingSends++;
+            pendingOperations++;
             return true;
         }
     }
 
     /** A send has its final result. If it failed, the transaction can only be aborted. */
     void sendSettled(boolean failed) {
+        operationSettled(failed);
+    }
+
+    /**
+     * Issue an ack, which the v4 transaction knows of when {@code issue} returns. If it can't be issued, a commit
+     * fails, also one that waits already. Reported by the commit only, as the caller's ack has no result.
+     *
+     * @param issue passes the ack on; a future that has failed on return, or an exception, says that it couldn't
+     */
+    void acknowledge(Function<TransactionImpl, CompletableFuture<Void>> issue) {
+        if (!registerAck()) {
+            return;
+        }
+        Throwable failure = null;
+        try {
+            failure = FutureUtil.getException(issue.apply(v4Transaction)).orElse(null);
+        } catch (Throwable t) {
+            failure = t;
+        }
+        CompletableFuture<Void> issued = null;
+        synchronized (lock) {
+            if (--pendingAcks == 0) {
+                issued = acksIssued;
+                acksIssued = null;
+            }
+        }
+        operationSettled(failure != null);
+        if (issued != null) {
+            issued.complete(null);
+        }
+        if (failure != null) {
+            LOG.warn().attr("txnId", v4Transaction.getTxnID()).exceptionMessage(failure)
+                    .log("Failed to acknowledge a message in a transaction, which can't be committed any more");
+        }
+    }
+
+    /** Add an ack, which a later commit or abort waits for. */
+    private boolean registerAck() {
+        boolean failsCommit = false;
+        synchronized (lock) {
+            if (!commitDecided && !aborting && isV4Open()) {
+                if (!committing) {
+                    pendingOperations++;
+                    pendingAcks++;
+                    return true;
+                }
+                failsCommit = true;
+                operationFailed = true;
+            }
+        }
+        LOG.warn().attr("txnId", v4Transaction.getTxnID()).attr("state", state()).attr("failsCommit", failsCommit)
+                .log("Ignored an acknowledgment in a transaction that isn't open any more");
+        return false;
+    }
+
+    private void operationSettled(boolean failed) {
         CompletableFuture<Void> settled = null;
         synchronized (lock) {
-            sendFailed |= failed;
-            if (--pendingSends == 0) {
-                settled = sendsSettled;
-                sendsSettled = null;
+            operationFailed |= failed;
+            if (--pendingOperations == 0) {
+                settled = operationsSettled;
+                operationsSettled = null;
             }
         }
         if (settled != null) {
@@ -165,13 +240,20 @@ final class TransactionV5 implements Transaction {
                 "Transaction " + v4Transaction.getTxnID() + " is not open: " + state());
     }
 
+    /** Whether the application has aborted the transaction, which the v4 transaction may not know of yet. */
+    boolean isAborting() {
+        synchronized (lock) {
+            return aborting;
+        }
+    }
+
     private boolean isV4Open() {
         return v4Transaction.getState() == org.apache.pulsar.client.api.transaction.Transaction.State.OPEN;
     }
 
     private CompletableFuture<Void> commitAsync() {
         CompletableFuture<Void> attempt;
-        CompletableFuture<Void> sends = null;
+        CompletableFuture<Void> operations = null;
         boolean started = false;
         synchronized (lock) {
             if (commitAttempt != null && !commitAttempt.isDone()) {
@@ -183,9 +265,9 @@ final class TransactionV5 implements Transaction {
                 committing = true;
                 attempt = new CompletableFuture<>();
                 commitAttempt = attempt;
-                if (pendingSends > 0) {
-                    sends = new CompletableFuture<>();
-                    sendsSettled = sends;
+                if (pendingOperations > 0) {
+                    operations = new CompletableFuture<>();
+                    operationsSettled = operations;
                 }
             }
         }
@@ -193,14 +275,14 @@ final class TransactionV5 implements Transaction {
             return CompletableFuture.failedFuture(notOpen());
         }
         if (started) {
-            if (sends == null) {
+            if (operations == null) {
                 commitV4(attempt);
             } else {
                 // The transaction can time out while a send waits without a timeout of its own. The v4 commit
                 // fails then. Not on the thread that settles the last send, which can hold locks of a producer
                 // and be the one that the coordinator client needs, nor on the timer. The common pool runs it even
                 // if the client is closed meanwhile, whose own executors could drop it.
-                CompletableFuture.anyOf(sends, v4Transaction.terminalState())
+                CompletableFuture.anyOf(operations, v4Transaction.terminalState())
                         .whenCompleteAsync((__, ___) -> commitV4(attempt));
             }
         }
@@ -211,7 +293,8 @@ final class TransactionV5 implements Transaction {
     private void commitV4(CompletableFuture<Void> attempt) {
         boolean failed;
         synchronized (lock) {
-            failed = sendFailed;
+            commitDecided = true;
+            failed = operationFailed;
         }
         if (failed) {
             // As the v4 commit does for the failures it knows of.
@@ -229,19 +312,53 @@ final class TransactionV5 implements Transaction {
     }
 
     private CompletableFuture<Void> abortAsync() {
-        boolean rejected = false;
+        CompletableFuture<Void> attempt;
+        CompletableFuture<Void> acks = null;
+        boolean started = false;
         synchronized (lock) {
-            if (committing) {
+            if (committing && isV4Open()) {
                 // The v4 transaction doesn't know of the commit yet, and would take the abort.
-                rejected = isV4Open();
+                attempt = null;
+            } else if (abortAttempt != null && !abortAttempt.isDone()) {
+                attempt = abortAttempt;
             } else {
-                aborting = true;
+                started = true;
+                attempt = new CompletableFuture<>();
+                abortAttempt = attempt;
+                if (!committing) {
+                    aborting = true;
+                    if (pendingAcks > 0) {
+                        acks = new CompletableFuture<>();
+                        acksIssued = acks;
+                    }
+                }
             }
         }
-        if (rejected) {
+        if (attempt == null) {
             return CompletableFuture.failedFuture(notOpen());
         }
-        return v4Transaction.abort().exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
+        if (started) {
+            if (acks == null) {
+                abortV4(attempt);
+            } else {
+                // The v4 transaction doesn't know of an ack that is being issued, which could get to the broker after
+                // the abort. Issuing it can block, so the timeout of the transaction ends the wait, as for a commit.
+                // Held sends aren't waited for: they can take long, and aren't handed over any more.
+                CompletableFuture.anyOf(acks, v4Transaction.terminalState())
+                        .whenCompleteAsync((__, ___) -> abortV4(attempt));
+            }
+        }
+        return attempt.exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
+    }
+
+    private void abortV4(CompletableFuture<Void> attempt) {
+        v4Transaction.abort().whenComplete((__, failure) -> {
+            if (failure == null) {
+                attempt.complete(null);
+            } else {
+                attempt.completeExceptionally(failure);
+            }
+        });
     }
 
     /**
