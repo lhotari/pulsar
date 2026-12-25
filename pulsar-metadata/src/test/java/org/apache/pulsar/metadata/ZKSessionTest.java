@@ -22,7 +22,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mockConstruction;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -33,6 +32,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -388,7 +388,15 @@ public class ZKSessionTest extends BaseMetadataStoreTest {
 
         // A value that changes while there is no watch, and isn't written again later
         String unwatchedPath = newKey();
+        CountDownLatch created = new CountDownLatch(1);
+        store.registerCancellableListener(notification -> {
+            if (notification.getPath().equals(unwatchedPath)) {
+                created.countDown();
+            }
+        });
         otherStore.put(unwatchedPath, "1".getBytes(StandardCharsets.UTF_8), Optional.empty()).join();
+        // Otherwise this notification could refresh the cache after the next change
+        assertTrue(created.await(10, TimeUnit.SECONDS));
         assertEquals(cache.get(unwatchedPath).join(), Optional.of(1));
         ZKMetadataStore source = (ZKMetadataStore) ((DualMetadataStore) store).getSourceStore();
         source.getZkClient().removeAllWatches("/", Watcher.WatcherType.Any, false);
@@ -420,7 +428,7 @@ public class ZKSessionTest extends BaseMetadataStoreTest {
         // This is constructed last, after the session watcher was started
         try (var ignored = mockConstruction(ZKMetadataStoreBatchStrategy.class, (strategy, context) -> {
             client.set((ZooKeeper) context.arguments().get(3));
-            assertNotEquals(sessionWatcherThreads(), threadsBefore);
+            assertFalse(threadsBefore.containsAll(sessionWatcherThreads()));
             throw new IllegalStateException("Injected failure");
         })) {
             assertThatThrownBy(() -> MetadataStoreFactory.create(zks.getConnectionString(),
