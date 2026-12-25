@@ -27,6 +27,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -127,7 +128,7 @@ public class TransactionCoordinatorV5Test {
 
         // mostSigBits is the tcId.
         assertThat(t1.getMostSigBits()).isEqualTo(TC_ID.getId());
-        // leastSigBits is monotonic per tcId.
+        // leastSigBits is in ascending order while one broker coordinates the partition.
         assertThat(t1.getLeastSigBits()).isLessThan(t2.getLeastSigBits());
         assertThat(t2.getLeastSigBits()).isLessThan(t3.getLeastSigBits());
 
@@ -135,6 +136,67 @@ public class TransactionCoordinatorV5Test {
         var header = txnStore.getHeader(TxnIds.toKey(t1)).get().orElseThrow();
         assertThat(header.value().getState()).isEqualTo(TxnState.OPEN);
         assertThat(header.value().getOwner()).isEqualTo("owner-a");
+    }
+
+    @Test
+    public void newTransaction_reservesTxnIdsInBlocks() throws Exception {
+        for (int i = 0; i < 1000; i++) {
+            assertThat(tc.newTransaction(TC_ID, 60_000L, null).get()).isEqualTo(new TxnID(0, i));
+        }
+        // The counter was created once and hasn't been updated since
+        var counter = store.get(TxnPaths.tcSequencePath(0)).get().orElseThrow();
+        assertThat(new String(counter.getValue(), StandardCharsets.UTF_8)).isEqualTo("{\"next\":1000}");
+        assertThat(counter.getStat().getVersion()).isZero();
+
+        assertThat(tc.newTransaction(TC_ID, 60_000L, null).get()).isEqualTo(new TxnID(0, 1000));
+    }
+
+    @Test
+    public void newTransaction_ofUnknownPartition_isRejected() throws Exception {
+        for (long partition : new long[] {-1, 4, 1L << 32}) {
+            assertThatThrownBy(() -> tc.newTransaction(TransactionCoordinatorID.get(partition), 60_000L, null).get())
+                    .hasCauseInstanceOf(CoordinatorException.CoordinatorNotFoundException.class);
+            assertThat(store.get(TxnPaths.tcSequencePath(partition)).get()).isEmpty();
+        }
+    }
+
+    @Test
+    public void newTransaction_afterClose_isRejected() throws Exception {
+        tc.newTransaction(TC_ID, 60_000L, null).get();
+        tc.close();
+        assertThatThrownBy(() -> tc.newTransaction(TC_ID, 60_000L, null).get())
+                .hasCauseInstanceOf(CoordinatorException.CoordinatorNotFoundException.class);
+    }
+
+    /** A broker that loses a partition drops the partition's reserved txnIds and keeps those of the others. */
+    @Test
+    @SuppressWarnings("unchecked")
+    public void lostLeadership_dropsTheReservedTxnIds() throws Exception {
+        LeaderElection<TcLeader> election = mockElection(LeaderElectionState.Leading,
+                CompletableFuture.completedFuture(Optional.empty()));
+        CoordinationService coordination = mock(CoordinationService.class);
+        List<Consumer<LeaderElectionState>> listeners = new ArrayList<>();
+        when(coordination.getLeaderElection(eq(TcLeader.class), anyString(), any())).thenAnswer(invocation -> {
+            listeners.add(invocation.getArgument(2));
+            return election;
+        });
+        when(pulsar.getCoordinationService()).thenReturn(coordination);
+        TransactionCoordinatorV5 other = new TransactionCoordinatorV5(pulsar);
+        try {
+            other.start();
+            TransactionCoordinatorID partition1 = TransactionCoordinatorID.get(1);
+            assertThat(other.newTransaction(TC_ID, 60_000L, null).get()).isEqualTo(new TxnID(0, 0));
+            assertThat(other.newTransaction(partition1, 60_000L, null).get()).isEqualTo(new TxnID(1, 0));
+
+            listeners.get(0).accept(LeaderElectionState.Leading);
+            assertThat(other.newTransaction(TC_ID, 60_000L, null).get()).isEqualTo(new TxnID(0, 1));
+
+            listeners.get(0).accept(LeaderElectionState.Following);
+            assertThat(other.newTransaction(TC_ID, 60_000L, null).get()).isEqualTo(new TxnID(0, 1000));
+            assertThat(other.newTransaction(partition1, 60_000L, null).get()).isEqualTo(new TxnID(1, 1));
+        } finally {
+            other.close();
+        }
     }
 
     @Test

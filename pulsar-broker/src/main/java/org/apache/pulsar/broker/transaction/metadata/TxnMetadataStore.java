@@ -560,30 +560,26 @@ public class TxnMetadataStore {
     // ---- TC sequence counter ----------------------------------------------
 
     /**
-     * Atomically increment the per-tc txnId sequence counter and return the assigned value.
-     * Retries on {@link MetadataStoreException.BadVersionException} so concurrent callers
-     * (within a TC partition's broker) serialise correctly. The returned value becomes a
-     * txn's {@code leastSigBits}; monotonic per {@code tcId} ⟹ no txnId reuse.
+     * Make one attempt to reserve the next {@code count} txnIds of a tc in its sequence counter, and return the first
+     * of them. The ids become the {@code leastSigBits} of txns. No other caller gets any of them, so txnIds are never
+     * reused as long as the counter doesn't go back.
+     *
+     * <p>Fails with {@link MetadataStoreException.BadVersionException} if another update of the counter came first.
      */
-    public CompletableFuture<Long> nextTxnSequence(long tcId) {
+    public CompletableFuture<Long> reserveTxnSequence(long tcId, int count) {
+        if (count <= 0) {
+            return FutureUtil.failedFuture(new IllegalArgumentException("Invalid number of txnIds: " + count));
+        }
         String path = TxnPaths.tcSequencePath(tcId);
         return store.get(path).thenCompose(opt -> {
-            long current = opt.map(gr -> fromJson(gr.getValue(), TcSequence.class).next() - 1).orElse(-1L);
-            long assigned = current + 1;
-            TcSequence updated = new TcSequence(assigned + 1);
-            Optional<Long> expectedVersion = opt.map(gr -> gr.getStat().getVersion())
-                    .map(Optional::of).orElse(Optional.of(-1L));
-            return store.put(path, toJson(updated), expectedVersion, Set.of())
-                    .thenApply(stat -> assigned)
-                    .exceptionallyCompose(ex -> {
-                        Throwable cause = ex instanceof CompletionException && ex.getCause() != null
-                                ? ex.getCause() : ex;
-                        if (cause instanceof MetadataStoreException.BadVersionException) {
-                            // Concurrent write — retry.
-                            return nextTxnSequence(tcId);
-                        }
-                        return FutureUtil.failedFuture(cause);
-                    });
+            long first = opt.map(gr -> fromJson(gr.getValue(), TcSequence.class).next()).orElse(0L);
+            if (first < 0 || first > Long.MAX_VALUE - count) {
+                return FutureUtil.failedFuture(new MetadataStoreException(
+                        "Can't reserve " + count + " txnIds from " + first + " of " + path));
+            }
+            long expectedVersion = opt.map(gr -> gr.getStat().getVersion()).orElse(-1L);
+            return store.put(path, toJson(new TcSequence(first + count)), Optional.of(expectedVersion), Set.of())
+                    .thenApply(stat -> first);
         });
     }
 
