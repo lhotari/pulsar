@@ -56,17 +56,20 @@ import java.util.stream.Stream;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.reflect.MethodUtils;
 import org.apache.pulsar.client.api.BatcherBuilder;
+import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.MessageCrypto;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.impl.ProducerImpl.OpSendMsg;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.client.impl.metrics.LatencyHistogram;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.scalable.ScalableTopicHashing;
 import org.assertj.core.api.SoftAssertions;
@@ -356,6 +359,119 @@ public class ProducerBatchFailureTest {
         softly.assertAll();
     }
 
+    /** A batch of one message fails to be encrypted. Another message joins it before the next attempt. */
+    @Test(dataProvider = "builders")
+    public void messageThatJoinsAFailedBatchOfOne(String name, BatcherBuilder builder) throws Exception {
+        create(builder, cryptoFailingAt(1));
+        CompletableFuture<MessageId> tombstone = producer.newMessage().key("a").value(null).eventTime(42)
+                .property("p", "v").sendAsync();
+        producer.flushAsync();
+        CompletableFuture<MessageId> second = send("a", 10);
+        producer.flushAsync();
+
+        SoftAssertions softly = new SoftAssertions();
+        softly.assertThat(producer.pendingMessages.size()).isEqualTo(1);
+        OpSendMsg op = producer.pendingMessages.peek();
+        MessageMetadata metadata = metadataOf(op);
+        softly.assertThat(metadata.getNumMessagesInBatch()).isEqualTo(2);
+        softly.assertThat(metadata.hasNullValue()).as("the batch has a null value").isFalse();
+        softly.assertThat(metadata.hasEventTime()).as("the batch has an event time").isFalse();
+        softly.assertThat(metadata.getPropertiesCount()).as("properties of the batch").isZero();
+        // As the consumer reads the batch
+        ByteBuf payload = op.cmd.getSecond().duplicate();
+        List<MessageImpl<byte[]>> received = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            SingleMessageMetadata single = new SingleMessageMetadata();
+            ByteBuf data = Commands.deSerializeSingleMessageInBatch(payload, single, i, 2);
+            received.add(new MessageImpl<>("topic", new BatchMessageIdImpl(1, 1, -1, i), metadata, single, data,
+                    Optional.empty(), null, Schema.BYTES, 0));
+            data.release();
+        }
+        softly.assertThat(received.get(0).getValue()).as("value of the tombstone").isNull();
+        softly.assertThat(received.get(1).getValue()).as("value of the second").isEqualTo(new byte[10]);
+        softly.assertThat(received.get(1).getEventTime()).as("event time of the second").isZero();
+        flushAndAcknowledge(softly);
+        softly.assertThat(tombstone).isCompleted();
+        softly.assertThat(second).isCompleted();
+        assertReleased(softly);
+        softly.assertAll();
+    }
+
+    /**
+     * A batch fails to be encrypted. A message that isn't batched must not go ahead of it, and fails. The batch is sent
+     * by the next flush, which waits for it.
+     */
+    @Test(dataProvider = "buildersAndUnbatchedMessages")
+    public void unbatchedMessageAfterAFailedBatch(String name, BatcherBuilder builder, String kind) throws Exception {
+        create(builder, cryptoFailingAt(1), memory, null, conf -> {
+            if (kind.equals("compressed")) {
+                conf.setCompressionType(CompressionType.LZ4);
+                conf.setCompressMinMsgBodySize(0);
+            }
+            conf.setChunkingEnabled(kind.startsWith("chunked"));
+            conf.setBlockIfQueueFull(kind.equals("chunked, one permit"));
+        });
+        if (kind.startsWith("chunked")) {
+            ConnectionHandler connection = mock(ConnectionHandler.class);
+            when(connection.getMaxMessageSize()).thenReturn(1_000);
+            doReturn(connection).when(producer).getConnectionHandler();
+        }
+        List<ByteBuf> compressed = new ArrayList<>();
+        doAnswer(invocation -> {
+            ByteBuf result = (ByteBuf) invocation.callRealMethod();
+            compressed.add(result);
+            return result;
+        }).when(producer).applyCompression(any());
+        CompletableFuture<MessageId> batched = send("a", 10);
+
+        MessageImpl<?> message = unbatchedMessage(kind);
+        CompletableFuture<MessageId> unbatched = sendMessage(message);
+
+        SoftAssertions softly = new SoftAssertions();
+        softly.assertThat(unbatched).as("unbatched").isCompletedExceptionally();
+        softly.assertThatThrownBy(unbatched::get).hasMessageContaining("Failed to flush the previous batch");
+        softly.assertThat(message.getDataBuffer().refCnt()).as("references to its payload").isZero();
+        if (kind.equals("compressed")) {
+            softly.assertThat(compressed).as("compressed message and batch").hasSize(2);
+        }
+        softly.assertThat(compressed).as("compressed payloads").allSatisfy(b -> assertThat(b.refCnt()).isZero());
+        softly.assertThat(batched).as("batched").isNotDone();
+        softly.assertThat(producer.pendingMessages.size()).as("queued").isZero();
+        softly.assertThat(producer.availableSendPermitsForTesting()).as("permits").isEqualTo(PERMITS - 1);
+        CompletableFuture<Void> flushed = producer.flushAsync();
+        softly.assertThat(flushed).as("flush before the receipt of the batch").isNotDone();
+        flushAndAcknowledge(softly);
+        softly.assertThat(flushed).as("flush").isCompleted();
+        softly.assertThat(batched).as("batched").isCompleted();
+        assertReleased(softly);
+
+        CompletableFuture<MessageId> again = sendMessage(unbatchedMessage(kind));
+        softly.assertThat(producer.pendingMessages.size()).as("queued again").isPositive();
+        softly.assertThat(again).as("sent again").isNotDone();
+        producer.failPendingMessages(null, new PulsarClientException.TimeoutException("timed out"));
+        assertReleased(softly);
+        softly.assertAll();
+    }
+
+    @DataProvider
+    public Object[][] buildersAndUnbatchedMessages() {
+        return Stream.of("delayed", "compressed", "chunked", "chunked, one permit", "unregistered schema")
+                .flatMap(kind -> Stream.of(builders()).map(b -> new Object[] {b[0], b[1], kind}))
+                .toArray(Object[][]::new);
+    }
+
+    private MessageImpl<?> unbatchedMessage(String kind) {
+        TypedMessageBuilder<?> builder = kind.equals("unregistered schema")
+                ? producer.newMessage(Schema.STRING).value("value")
+                : producer.newMessage().value(new byte[kind.startsWith("chunked") ? 5_000 : 100]).deliverAt(1);
+        return (MessageImpl<?>) ((TypedMessageBuilderImpl<?>) builder.key("a")).getMessage();
+    }
+
+    @SuppressWarnings("unchecked")
+    private CompletableFuture<MessageId> sendMessage(MessageImpl<?> message) {
+        return producer.sendAsync((MessageImpl<byte[]>) message);
+    }
+
     @DataProvider
     public Object[][] multiBuildersAndRecovery() {
         return new Object[][] {{"key", BatcherBuilder.KEY_BASED, true}, {"key", BatcherBuilder.KEY_BASED, false},
@@ -615,10 +731,15 @@ public class ProducerBatchFailureTest {
         create(builder, crypto, memory, null);
     }
 
+    private void create(BatcherBuilder builder, MessageCrypto<?, ?> crypto, MemoryLimitController controller,
+                        ProducerInterceptors interceptors) {
+        create(builder, crypto, controller, interceptors, conf -> { });
+    }
+
     /** A producer that has lost its connection, so that its sends stay in the client. */
     @SuppressWarnings("unchecked")
     private void create(BatcherBuilder builder, MessageCrypto<?, ?> crypto, MemoryLimitController controller,
-                        ProducerInterceptors interceptors) {
+                        ProducerInterceptors interceptors, Consumer<ProducerConfigurationData> configuration) {
         memory.releaseMemory(Math.max(0, memory.currentUsage()));
         memory.forceReserveMemory(Math.max(0, -memory.currentUsage()));
         PulsarClientImpl client = mock(PulsarClientImpl.class);
@@ -647,6 +768,7 @@ public class ProducerBatchFailureTest {
             conf.setEncryptionKeys(new TreeSet<>(Set.of("key")));
             conf.setCryptoKeyReader(mock(CryptoKeyReader.class));
         }
+        configuration.accept(conf);
         producer = mock(ProducerImpl.class, withSettings()
                 .useConstructor(client, "persistent://public/default/batch-failure-test", conf,
                         new CompletableFuture<>(), 0, Schema.BYTES, interceptors, Optional.empty())
