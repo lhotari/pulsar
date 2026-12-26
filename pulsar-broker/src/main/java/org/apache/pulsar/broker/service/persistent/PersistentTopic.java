@@ -4997,19 +4997,24 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     public CompletableFuture<MessageId> terminate() {
-        CompletableFuture<MessageId> future = new CompletableFuture<>();
+        return transactionBuffer.terminate(this::terminateLedger).thenApply(lastPosition -> {
+            producers.values().forEach(Producer::disconnect);
+            subscriptions.forEach((name, sub) -> sub.topicTerminated());
+
+            MessageId messageId = new MessageIdImpl(lastPosition.getLedgerId(), lastPosition.getEntryId(), -1);
+
+            log.info().attr("messageId", messageId).log("Topic terminated at");
+            brokerService.onTopicTerminated(this);
+            return messageId;
+        });
+    }
+
+    private CompletableFuture<Position> terminateLedger() {
+        CompletableFuture<Position> future = new CompletableFuture<>();
         ledger.asyncTerminate(new TerminateCallback() {
             @Override
             public void terminateComplete(Position lastCommittedPosition, Object ctx) {
-                producers.values().forEach(Producer::disconnect);
-                subscriptions.forEach((name, sub) -> sub.topicTerminated());
-
-                Position lastPosition = lastCommittedPosition;
-                MessageId messageId = new MessageIdImpl(lastPosition.getLedgerId(), lastPosition.getEntryId(), -1);
-
-                log.info().attr("messageId", messageId).log("Topic terminated at");
-                brokerService.onTopicTerminated(PersistentTopic.this);
-                future.complete(messageId);
+                future.complete(lastCommittedPosition);
             }
 
             @Override
