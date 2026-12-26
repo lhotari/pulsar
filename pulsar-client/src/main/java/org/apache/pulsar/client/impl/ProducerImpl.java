@@ -689,16 +689,15 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         // that waited for further permits could wait for those that its own thread has to release, or that another
         // waiting send holds, and the chunks must not be separated by a wait.
         final boolean onePermitPerMessage = blockIfQueueFull;
-        if (!onePermitPerMessage) {
-            for (int i = 0; i < (totalChunks - 1); i++) {
-                if (!canEnqueueRequest(callback, message.getSequenceId(), 0 /* The memory was already reserved */,
-                        blockIfQueueFull)) {
-                    compressedPayload.release();
-                    client.getMemoryLimitController().releaseMemory(uncompressedSize);
-                    semaphoreRelease(i + 1);
-                    return;
-                }
-            }
+        if (!onePermitPerMessage && totalChunks > 1
+                && !semaphore.map(permits -> permits.tryAcquire(totalChunks - 1)).orElse(true)) {
+            pendingQueueFullCounter.incrementAndGet();
+            compressedPayload.release();
+            // Gives the first permit and the memory back before the callback, which can send again
+            completeCallbackAndReleaseSemaphore(uncompressedSize, callback,
+                    new PulsarClientException.ProducerQueueIsFullError("Producer send queue is full",
+                            message.getSequenceId()));
+            return;
         }
 
         try {

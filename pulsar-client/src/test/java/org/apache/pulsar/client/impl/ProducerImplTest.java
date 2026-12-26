@@ -68,7 +68,6 @@ import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -2346,23 +2345,28 @@ public class ProducerImplTest {
         }
     }
 
-    /** All chunks of a message share its schema, so all of them fail with it. */
-    @Test(dataProvider = "blockIfQueueFull", timeOut = 20_000)
-    public void incompatibleSchemaFailsTheSendWithTheLastChunk(boolean blockIfQueueFull) throws Exception {
+    @DataProvider
+    public Object[][] messagesWithIncompatibleSchema() {
+        // blockIfQueueFull, size, chunks
+        return new Object[][] {{true, 2500, 3}, {false, 2500, 3}, {true, 10, 1}, {false, 10, 1}};
+    }
+
+    /**
+     * All chunks of a message share its schema, so all of them fail with it. This checks that the callback can send
+     * again, not that its message is written.
+     */
+    @Test(dataProvider = "messagesWithIncompatibleSchema", timeOut = 20_000)
+    public void incompatibleSchemaFailsTheSendWithNothingHeld(boolean blockIfQueueFull, int size, int chunks)
+            throws Exception {
         try (SchemaRetryFixture fixture = chunkingFixture(blockIfQueueFull)) {
             SendAgainCallback callback = new SendAgainCallback(fixture.producer, true);
-            fixture.producer.sendAsync(newUnsentMessage(2500, Schema.STRING), callback);
-            assertThat(fixture.producer.pendingMessages.size()).isEqualTo(3);
+            fixture.producer.sendAsync(newUnsentMessage(size, Schema.STRING), callback);
+            assertThat(fixture.producer.pendingMessages.size()).isEqualTo(chunks);
 
             fixture.rejectSchema();
 
             callback.assertFailedOnceWithNothingHeld(PulsarClientException.IncompatibleSchemaException.class);
         }
-    }
-
-    @DataProvider
-    public Object[][] blockIfQueueFull() {
-        return new Object[][] {{true}, {false}};
     }
 
     /** The application can change the builder's configuration, which the producer shares, during a send. */
@@ -2377,18 +2381,16 @@ public class ProducerImplTest {
         })) {
             ProducerImpl<byte[]> producer = fixture.producer;
             assertThat(producer.getConfiguration()).isSameAs(shared.get());
-            Semaphore permits = producer.getSemaphore().orElseThrow();
+            SendAgainCallback callback = new SendAgainCallback(producer, true);
             // After the first permit of the message
             doAnswer(invocation -> {
                 shared.get().setBlockIfQueueFull(true);
                 return invocation.callRealMethod();
             }).when(producer).populateMessageSchema(any(), any());
-            SendCallback callback = mock(SendCallback.class);
 
             producer.sendAsync(newUnsentMessage(2500, Schema.BYTES), callback);
 
-            verify(callback).sendComplete(any(PulsarClientException.ProducerQueueIsFullError.class), any());
-            assertThat(permits.availablePermits()).isEqualTo(2);
+            callback.assertFailedOnceWithNothingHeld(PulsarClientException.ProducerQueueIsFullError.class);
         }
     }
 
