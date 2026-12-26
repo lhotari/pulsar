@@ -23,6 +23,7 @@ import io.netty.channel.Channel;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
@@ -44,6 +45,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.InjectedClientCnxClientBuilder;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -80,7 +82,8 @@ public class InterleavedChunksTest extends ProducerConsumerBase {
         topic = newTopicName();
     }
 
-    @AfterMethod(alwaysRun = true)
+    // With a deadlock in the producer, the close would never end
+    @AfterMethod(alwaysRun = true, timeOut = 120_000)
     @Override
     protected void cleanup() throws Exception {
         super.internalCleanup();
@@ -88,13 +91,15 @@ public class InterleavedChunksTest extends ProducerConsumerBase {
 
     @DataProvider
     public Object[][] interleavings() {
-        // deduplication, chunks of the first message, chunks of the second one, delayed write of the second one
+        // deduplication, chunks of the first message, chunks of the second one, delayed write of the second one,
+        // second one in a batch
         return new Object[][] {
-                {true, 2, 1, false},
-                {true, 3, 2, false},
-                {true, 2, 1, true},
-                {false, 2, 1, false},
-                {false, 3, 2, false},
+                {true, 2, 1, false, false},
+                {true, 3, 2, false, false},
+                {true, 2, 1, true, false},
+                {true, 2, 1, false, true},
+                {false, 2, 1, false, false},
+                {false, 3, 2, false, false},
         };
     }
 
@@ -104,16 +109,15 @@ public class InterleavedChunksTest extends ProducerConsumerBase {
      */
     @Test(dataProvider = "interleavings", timeOut = 60_000)
     public void testMessageOfAnotherThreadWhileWaitingForPermit(boolean deduplication, int firstChunks,
-                                                                int secondChunks, boolean delaySecondWrite)
-            throws Exception {
+                                                                int secondChunks, boolean delaySecondWrite,
+                                                                boolean batching) throws Exception {
         admin.namespaces().setDeduplicationStatus("my-property/my-ns", deduplication);
         @Cleanup
         Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
                 .subscribe();
         @Cleanup
-        ProducerImpl<String> producer = (ProducerImpl<String>) pulsarClient.newProducer(Schema.STRING).topic(topic)
-                .enableBatching(false).enableChunking(true).chunkMaxMessageSize(CHUNK_MAX_MESSAGE_SIZE)
-                .maxPendingMessages(MAX_PENDING_MESSAGES).blockIfQueueFull(true).create();
+        ProducerImpl<String> producer = batching ? createBatchingAndChunkingProducer()
+                : createBlockingProducer(MAX_PENDING_MESSAGES, CompressionType.NONE);
         String first = "a".repeat(firstChunks * PAYLOAD_PER_CHUNK);
         String second = "b".repeat(secondChunks * PAYLOAD_PER_CHUNK);
 
@@ -122,7 +126,10 @@ public class InterleavedChunksTest extends ProducerConsumerBase {
         Semaphore permits = producer.getSemaphore().orElseThrow();
         permits.acquire(MAX_PENDING_MESSAGES);
         // Wait for the permits in this order: the first message, this test, the second message
-        CompletableFuture<MessageId> firstSend = sendInThread(threads, producer, first);
+        // A message with a delivery time doesn't go into a batch, so it is sent in chunks also with batching
+        CompletableFuture<MessageId> firstSend = CompletableFuture.supplyAsync(() -> batching
+                ? producer.newMessage().value(first).deliverAt(1).sendAsync() : producer.sendAsync(first), threads)
+                .thenCompose(send -> send);
         awaitWaiting(permits, 1);
         Future<?> testPermit = threads.submit(() -> {
             permits.acquire();
@@ -379,6 +386,19 @@ public class InterleavedChunksTest extends ProducerConsumerBase {
         return (ProducerImpl<String>) pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
                 .enableChunking(true).chunkMaxMessageSize(CHUNK_MAX_MESSAGE_SIZE).compressionType(compressionType)
                 .maxPendingMessages(maxPendingMessages).blockIfQueueFull(true).create();
+    }
+
+    /** Like a producer of the V5 client: the builder of the v4 client refuses batching together with chunking. */
+    private ProducerImpl<String> createBatchingAndChunkingProducer() throws Exception {
+        ProducerBuilderImpl<String> builder = (ProducerBuilderImpl<String>) pulsarClient.newProducer(Schema.STRING)
+                .topic(topic).enableBatching(true).chunkMaxMessageSize(CHUNK_MAX_MESSAGE_SIZE)
+                .maxPendingMessages(MAX_PENDING_MESSAGES).blockIfQueueFull(true);
+        builder.getConf().setChunkingEnabled(true);
+        CompletableFuture<Producer<String>> created = new CompletableFuture<>();
+        ProducerImpl<String> producer = new ProducerImpl<>((PulsarClientImpl) pulsarClient, topic, builder.getConf(),
+                created, -1, Schema.STRING, null, Optional.empty());
+        created.get(10, TimeUnit.SECONDS);
+        return producer;
     }
 
     private static void holdReceipts(ProducerImpl<String> producer) throws Exception {
