@@ -31,6 +31,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
@@ -2133,22 +2134,29 @@ public class ProducerImplTest {
         assertEquals(memoryLimitController.currentUsage(), 200);
     }
 
+    @DataProvider
+    public Object[][] failingChunks() {
+        // blockIfQueueFull, max pending messages, failing chunk (-1: the last one, null: none)
+        return new Object[][] {
+                {false, 100, 0}, {false, 100, 5}, {false, 100, -1}, {false, 100, null},
+                {true, 100, 0}, {true, 100, 5}, {true, 100, -1}, {true, 100, null},
+                {true, 2, 0}, {true, 2, 5}, {true, 2, -1}, {true, 2, null},
+        };
+    }
+
     /**
-     * In blocking mode the per-chunk canEnqueueRequest only fails on interruption, before taking that chunk's
-     * permit and after the whole message's memory was reserved once. The failure branch used to release only
-     * uncompressedSize - readStartIndex (leaking the already-chunked bytes on the memory gauge, since the
-     * earlier chunk ops carry no share) and N - chunkId permits that were never acquired in blocking mode.
-     * Triggered by setting the interrupt flag while chunk 0's command is being built: Semaphore.acquire()
-     * throws immediately on an interrupt flag even with permits available.
+     * With blockIfQueueFull a chunked message has one permit, without it one for each chunk. Each must be given back
+     * exactly once, wherever the building of the chunks fails.
      */
-    @Test
-    public void chunkedBlockingInterruptionReleasesTheWholeReservationAndNoForeignPermits() throws Exception {
+    @Test(dataProvider = "failingChunks")
+    public void chunkedSendGivesPermitsAndMemoryBackOnce(boolean blockIfQueueFull, int maxPendingMessages,
+                                                         Integer failingChunk) throws Exception {
         ProducerConfigurationData conf = new ProducerConfigurationData();
         conf.setBatchingEnabled(false);
         conf.setChunkingEnabled(true);
         conf.setCompressMinMsgBodySize(0);
-        conf.setMaxPendingMessages(100);
-        conf.setBlockIfQueueFull(true);
+        conf.setMaxPendingMessages(maxPendingMessages);
+        conf.setBlockIfQueueFull(blockIfQueueFull);
         PulsarClientImpl client = mockedPulsarClient();
         MemoryLimitController memoryLimitController = new MemoryLimitController(1024 * 1024);
         when(client.getMemoryLimitController()).thenReturn(memoryLimitController);
@@ -2160,11 +2168,13 @@ public class ProducerImplTest {
         doReturn(connectionHandler).when(producer).getConnectionHandler();
         doAnswer(invocation -> invocation.getArgument(0)).when(producer).applyCompression(any());
         doAnswer(invocation -> invocation.getArgument(1)).when(producer).encryptMessage(any(), any());
-        AtomicInteger sendCalls = new AtomicInteger();
+        AtomicInteger totalChunks = new AtomicInteger();
         doAnswer(invocation -> {
-            if (sendCalls.incrementAndGet() == 1) {
-                // Chunk 0 is built normally; chunk 1's enqueue must observe the interrupt flag.
-                Thread.currentThread().interrupt();
+            MessageMetadata metadata = invocation.getArgument(4);
+            totalChunks.set(metadata.getNumChunksFromMsg());
+            if (failingChunk != null
+                    && metadata.getChunkId() == (failingChunk < 0 ? totalChunks.get() - 1 : failingChunk)) {
+                throw new RuntimeException("mocked chunk serialization failure");
             }
             ByteBuf payload = invocation.getArgument(5);
             ByteBuf header = Unpooled.buffer();
@@ -2177,25 +2187,23 @@ public class ProducerImplTest {
             ops.add(invocation.getArgument(0));
             return null;
         }).when(producer).processOpSendMsg(any());
-
-        int maxPermits = producer.availableSendPermitsForTesting();
         SendCallback callback = mock(SendCallback.class);
-        try {
-            producer.sendAsync(newMessage(new byte[10 * 1024]), callback);
-        } finally {
-            // canEnqueueRequest's interrupt handler restores the interrupt status; don't leak it to other tests.
-            Thread.interrupted();
-        }
 
-        assertEquals(ops.size(), 1, "chunk 0 must have been built before the interruption failed chunk 1");
-        verify(callback).sendComplete(any(), any());
-        assertEquals(memoryLimitController.currentUsage(), 0,
-                "the whole memory reservation must be released, including the already-chunked bytes");
-        assertEquals(producer.availableSendPermitsForTesting(), maxPermits - 1,
-                "only the built chunk's permit may still be held (by its own operation)");
-        producer.releaseSemaphoreForSendOp(ops.get(0));
-        assertEquals(producer.availableSendPermitsForTesting(), maxPermits,
-                "completing the built chunk's op must return the queue to its starting point");
+        producer.sendAsync(newMessage(new byte[10 * 1024]), callback);
+
+        assertTrue(totalChunks.get() > 6, "chunks: " + totalChunks.get());
+        int builtChunks = failingChunk == null ? totalChunks.get()
+                : failingChunk < 0 ? totalChunks.get() - 1 : failingChunk;
+        assertEquals(ops.size(), builtChunks);
+        verify(callback, times(failingChunk == null ? 0 : 1)).sendComplete(any(), any());
+        int heldPermits = !blockIfQueueFull ? builtChunks : failingChunk == null ? 1 : 0;
+        assertEquals(producer.availableSendPermitsForTesting(), maxPendingMessages - heldPermits);
+        assertEquals(memoryLimitController.currentUsage(), failingChunk == null ? 10 * 1024 : 0);
+
+        // The receipts of the chunks that were built
+        ops.forEach(producer::releaseSemaphoreForSendOp);
+        assertEquals(producer.availableSendPermitsForTesting(), maxPendingMessages);
+        assertEquals(memoryLimitController.currentUsage(), 0);
         ops.forEach(op -> ReferenceCountUtil.safeRelease(op.cmd));
     }
 

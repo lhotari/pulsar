@@ -45,7 +45,6 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -307,7 +306,9 @@ public class ProducerMemoryLeakTest extends SharedPulsarBaseTest {
                     assertEquals(builtChunks.get(), rejectedChunk + 1);
                     assertEquals(callbacks.get(), 1);
                     assertEquals(producer.getPendingQueueSize(), rejectedChunk);
-                    assertEquals(producer.availableSendPermitsForTesting(), 10 - rejectedChunk);
+                    // With blockIfQueueFull the message had one permit, which it has given back
+                    assertEquals(producer.availableSendPermitsForTesting(),
+                            blockIfQueueFull ? 10 : 10 - rejectedChunk);
                     assertEquals(client.getMemoryLimitController().currentUsage(), 0L);
                     cnx.channel().config().setAutoRead(true);
                     producer.close();
@@ -332,72 +333,50 @@ public class ProducerMemoryLeakTest extends SharedPulsarBaseTest {
     }
 
     @Test
-    public void testInterruptedChunkedSendReleasesUnbuiltChunks() throws Exception {
+    public void testInterruptedChunkedSendCanBeRepeated() throws Exception {
         try (PulsarClientImpl client = (PulsarClientImpl) newPulsarClient()) {
             String topic = newTopicName();
-            ProducerBuilderImpl<byte[]> builder = (ProducerBuilderImpl<byte[]>) client.newProducer()
+            try (ProducerImpl<byte[]> producer = (ProducerImpl<byte[]>) client.newProducer()
                     .topic(topic).enableBatching(false).enableChunking(true).chunkMaxMessageSize(100)
-                    .maxPendingMessages(1).blockIfQueueFull(true);
-            CompletableFuture<Producer<byte[]>> created = new CompletableFuture<>();
-            CountDownLatch firstChunkQueued = new CountDownLatch(1);
-            AtomicReference<ProducerImpl.ChunkedMessageCtx> context = new AtomicReference<>();
-            try (ProducerImpl<byte[]> producer = new ProducerImpl<>(client, topic, builder.getConf(), created,
-                    -1, Schema.BYTES, null, Optional.empty()) {
-                @Override
-                protected void processOpSendMsg(OpSendMsg op) {
-                    context.set(op.chunkedMessageCtx);
-                    super.processOpSendMsg(op);
-                    firstChunkQueued.countDown();
-                }
-            }) {
-                created.get(10, TimeUnit.SECONDS);
+                    .maxPendingMessages(1).blockIfQueueFull(true).create()) {
                 ClientCnx cnx = producer.getClientCnx();
-                cnx.channel().config().setAutoRead(false);
+                // On the connection's thread, so that no read is under way that could still get the receipt
+                cnx.channel().eventLoop().submit(() -> cnx.channel().config().setAutoRead(false))
+                        .get(10, TimeUnit.SECONDS);
+                // Holds the only permit
+                CompletableFuture<MessageId> pending = producer.sendAsync(new byte[10]);
                 MsgPayloadTouchableMessageBuilder<byte[]> message = newMessage(producer);
-                CompletableFuture<MessageId> sendResult = new CompletableFuture<>();
+                AtomicReference<CompletableFuture<MessageId>> send = new AtomicReference<>();
                 AtomicBoolean interruptPreserved = new AtomicBoolean();
                 Thread sender = new Thread(() -> {
-                    try {
-                        CompletableFuture<MessageId> send = message.value(new byte[250]).sendAsync();
-                        interruptPreserved.set(Thread.currentThread().isInterrupted());
-                        send.whenComplete((id, error) -> {
-                            if (error != null) {
-                                sendResult.completeExceptionally(error);
-                            } else {
-                                sendResult.complete(id);
-                            }
-                        });
-                    } catch (Throwable error) {
-                        sendResult.completeExceptionally(error);
-                    }
+                    send.set(message.value(new byte[250]).sendAsync());
+                    interruptPreserved.set(Thread.currentThread().isInterrupted());
                 }, "interrupted-chunk-sender");
                 try {
                     sender.start();
-                    assertTrue(firstChunkQueued.await(10, TimeUnit.SECONDS));
                     Awaitility.await().until(() -> sender.getState() == Thread.State.WAITING);
                     sender.interrupt();
+                    sender.join(10_000);
+                    assertFalse(sender.isAlive());
                     try {
-                        sendResult.get(10, TimeUnit.SECONDS);
-                        fail("Expected interruption while acquiring the second chunk's permit");
+                        send.get().get(10, TimeUnit.SECONDS);
+                        fail("Expected interruption while acquiring the message's permit");
                     } catch (ExecutionException expected) {
                         assertTrue(expected.getCause().getCause() instanceof InterruptedException);
                     }
                     assertTrue(interruptPreserved.get());
+                    assertEquals(message.payload.refCnt(), 1);
+                    message.release();
                     cnx.channel().config().setAutoRead(true);
-                    producer.close();
-                    cnx.channel().eventLoop().submit(() -> { }).get(10, TimeUnit.SECONDS);
-                    assertEquals(context.get().refCnt(), 0);
+                    pending.get(10, TimeUnit.SECONDS);
+
+                    message.sendAsync().get(10, TimeUnit.SECONDS);
                     assertEquals(producer.availableSendPermitsForTesting(), 1);
                     assertEquals(client.getMemoryLimitController().currentUsage(), 0L);
-                    assertEquals(message.payload.refCnt(), 1);
                 } finally {
                     sender.interrupt();
-                    sender.join(10_000);
-                    assertFalse(sender.isAlive());
                     cnx.channel().config().setAutoRead(true);
-                    if (message.payload != null) {
-                        message.release();
-                    }
+                    message.release();
                 }
             }
         }
