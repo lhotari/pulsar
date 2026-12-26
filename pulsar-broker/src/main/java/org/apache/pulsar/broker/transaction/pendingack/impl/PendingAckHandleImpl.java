@@ -134,6 +134,12 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     private final PersistentSubscription persistentSubscription;
 
+    /**
+     * Whether the cursor keeps acks of a part of a batch. If not, only {@link #individualAckPositions} has those of
+     * committed transactions and those without a transaction, so it can't be built again without losing them.
+     */
+    private final boolean cursorKeepsBatchIndexAcks;
+
     private CompletableFuture<PendingAckStore> pendingAckStoreFuture;
 
     private final CompletableFuture<PendingAckHandle> pendingAckHandleCompletableFuture = new CompletableFuture<>();
@@ -176,6 +182,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         var pulsar = persistentSubscription.getTopic().getBrokerService().getPulsar();
         internalPinnedExecutor = pulsar.getTransactionExecutorProvider().getExecutor(this);
 
+        this.cursorKeepsBatchIndexAcks = pulsar.getConfig().isAcknowledgmentAtBatchIndexLevelEnabled();
         this.handleStats = PendingAckHandleStats.create(
                 topicName, subName, pulsar.getConfig().isExposeTopicLevelMetricsInPrometheus());
 
@@ -762,7 +769,12 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             return Collections.emptyList();
         }
         var individualAcks = individualAckOfTransaction.get(txnId);
-        individualAckAbortCommon(txnId, individualAcks);
+        if (cursorKeepsBatchIndexAcks) {
+            removeIndividualTransaction(txnId);
+            releaseIndividualAcks(individualAcks.keySet());
+        } else {
+            individualAckAbortCommon(txnId, individualAcks);
+        }
         return new ArrayList<>(individualAcks.keySet());
     }
 
@@ -853,9 +865,10 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         // when one position is ack by transaction the batch size is for `and` operation.
         if (!individualAckPositions.containsKey(position)) {
             this.individualAckPositions.put(position, new MutablePair<>(position, 0));
-        } else {
+        } else if (getAckSetArrayOrNull(this.individualAckPositions.get(position).left) != null) {
             andAckSet(this.individualAckPositions.get(position).left, position);
         }
+        // A pending ack of the whole message covers the part, which only the cursor has to know
     }
 
     @Override
@@ -910,6 +923,11 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
+    /**
+     * For the replay, and if the cursor doesn't keep batch index acks. The bits of an aborted ack without a batch size
+     * stay. The replay needs them until its end, since older versions decided about the later acks with them. An ack
+     * that they rejected must not be restored: a commit would acknowledge it.
+     */
     private void individualAckAbortCommon(TxnID txnID, Map<Position, MutablePair<Position, Integer>> currentTxn) {
         for (Position position : currentTxn.keySet()) {
             long[] entryValueAckSet = getAckSetArrayOrNull(position);
@@ -936,6 +954,46 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             }
         }
         removeIndividualTransaction(txnID);
+    }
+
+    /**
+     * Without the batch size, the bits of an aborted ack can't be told from those above the end of the batch, and
+     * another transaction can have the same ones. Therefore, the merged acks are built again from what the cursor and
+     * the other transactions have.
+     */
+    private void releaseIndividualAcks(Set<Position> positions) {
+        // No other transaction has a message that isn't in a batch, or the same whole batch
+        List<Position> partsOfBatches = positions.stream().filter(AckSetStateUtil::hasAckSet).toList();
+        if (partsOfBatches.isEmpty()) {
+            positions.forEach(individualAckPositions::remove);
+            return;
+        }
+        Map<Position, MutablePair<Position, Integer>> remaining = new HashMap<>();
+        for (var txnAcks : individualAckOfTransaction.values()) {
+            for (Position position : partsOfBatches) {
+                var ack = txnAcks.get(position);
+                if (ack != null) {
+                    mergeIndividualAckPosition(remaining, ack);
+                }
+            }
+        }
+        for (Position position : partsOfBatches) {
+            long[] ackSet = persistentSubscription.getCursor().getBatchPositionAckSet(position);
+            if (ackSet != null) {
+                var merged = remaining.get(position);
+                mergeIndividualAckPosition(remaining, MutablePair.of(createPositionWithAckSet(position.getLedgerId(),
+                        position.getEntryId(), ackSet), merged == null ? 0 : merged.right));
+            }
+        }
+        for (Position position : positions) {
+            // The dispatcher reads the map without the lock, so the entry is replaced in one step
+            var merged = remaining.get(position);
+            if (merged == null) {
+                individualAckPositions.remove(position);
+            } else {
+                individualAckPositions.put(position, merged);
+            }
+        }
     }
 
     private void removeIndividualTransaction(TxnID txnID) {
@@ -1160,6 +1218,13 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
+    /** Releases what is left of the aborted acks: from here on, only those of the open transactions count. */
+    synchronized void completeReplayOfIndividualAcks() {
+        if (cursorKeepsBatchIndexAcks) {
+            rebuildIndividualAckPositions();
+        }
+    }
+
     @Override
     public synchronized void rebuildIndividualAckPositionsAfterReset() {
         // A successful reset supersedes all ACKs submitted during replay. Their cursor callbacks
@@ -1168,6 +1233,11 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             replayedIndividualCommits.forEach(individualAckOfTransaction::remove);
             replayedIndividualCommits = null;
         }
+        rebuildIndividualAckPositions();
+    }
+
+    /** Keeps the commits of the replay that the cursor hasn't answered yet: only a reset replaces them. */
+    private void rebuildIndividualAckPositions() {
         var previous = individualAckPositions;
         if (previous == null) {
             return;
@@ -1189,7 +1259,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                     .attr("droppedPositions", previous.size() - retained)
                     .attr("retainedPositions", retained)
                     .attr("restoredPositions", rebuilt.size() - retained)
-                    .log("Rebuilt individual pending acks after cursor reset");
+                    .log("Rebuilt individual pending acks");
         });
     }
 

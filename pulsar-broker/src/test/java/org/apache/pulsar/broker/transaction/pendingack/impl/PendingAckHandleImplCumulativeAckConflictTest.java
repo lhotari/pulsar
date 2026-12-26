@@ -159,6 +159,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         when(pulsar.getTransactionExecutorProvider().getExecutor(any(PendingAckHandleImpl.class)))
                 .thenReturn(pinnedExecutor);
         when(pulsar.getTransactionPendingAckStoreProvider()).thenReturn(provider);
+        when(pulsar.getConfig().isAcknowledgmentAtBatchIndexLevelEnabled()).thenReturn(true);
 
         handle = new PendingAckHandleImpl(subscription);
         handle.pendingAckHandleFuture().get(10, TimeUnit.SECONDS);

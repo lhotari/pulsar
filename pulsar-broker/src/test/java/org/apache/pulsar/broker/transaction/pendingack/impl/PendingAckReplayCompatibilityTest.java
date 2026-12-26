@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -91,6 +92,7 @@ public class PendingAckReplayCompatibilityTest {
         when(pulsar.getTransactionExecutorProvider().getExecutor(any(PendingAckHandleImpl.class)))
                 .thenReturn(pinnedExecutor);
         when(pulsar.getTransactionPendingAckStoreProvider()).thenReturn(provider);
+        cursorKeepsBatchIndexAcks(true);
         load();
     }
 
@@ -151,18 +153,94 @@ public class PendingAckReplayCompatibilityTest {
         reload();
     }
 
+    @DataProvider
+    public Object[][] endsOfRejectedAck() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /**
+     * Older versions kept the aborted ack of transaction 1, since transaction 2 has no batch size, and therefore
+     * rejected the ack of transaction 3. Its record is still in the log, and the client can commit in spite of that.
+     */
+    @Test(dataProvider = "endsOfRejectedAck")
+    public void testAckRejectedAfterAbortNextToAckWithoutBatchSize(boolean commit) throws Exception {
+        log.appendIndividualAck(TXN1, List.of(part(2, 0b10)));
+        log.appendIndividualAck(TXN2, List.of(part(0, 0b01)));
+        log.appendAbortMark(TXN1, AckType.Individual);
+        log.appendIndividualAck(TXN3, List.of(part(2, 0b10), Y));
+        if (commit) {
+            log.appendCommitMark(TXN3, AckType.Individual);
+        } else {
+            log.appendIndividualAck(TXN4, List.of(Y));
+            log.appendAbortMark(TXN3, AckType.Individual);
+        }
+
+        load();
+
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+        if (commit) {
+            assertThat(pending()).containsOnly(Map.entry(BATCH, "[1]"));
+        } else {
+            assertThat(commit(TXN4)).containsOnlyKeys(Y.left);
+        }
+        // The aborted ack is released after the replay
+        accept(new TxnID(0, 5), part(2, 0b10));
+    }
+
     @Test
-    public void testAckRejectedAfterAbortNextToAckWithoutBatchSize() throws Exception {
+    public void testAckAfterAbortNextToAckWithoutBatchSize() throws Exception {
         accept(TXN1, part(2, 0b10));
         accept(TXN2, part(0, 0b01));
         abort(TXN1);
-        reject(TXN3, part(2, 0b10), Y);
-        accept(TXN4, Y);
-        abort(TXN3);
+        assertThat(pending()).containsOnly(Map.entry(BATCH, "[1]"));
+        accept(TXN3, part(2, 0b10));
+        assertThat(commit(TXN3)).containsOnlyKeys(BATCH);
+    }
 
+    /**
+     * A known limit: the replay takes the ack of transaction 3 for one that an older version rejected. The messages are
+     * delivered again, although transaction 3 commits.
+     */
+    @Test
+    public void testReloadAfterAckAfterAbortNextToAckWithoutBatchSize() throws Exception {
+        accept(TXN1, part(2, 0b10));
+        accept(TXN2, part(0, 0b01));
+        abort(TXN1);
+        accept(TXN3, part(2, 0b10), Y);
+        load();
+        assertThat(pending()).containsOnly(Map.entry(BATCH, "[1]"));
+        handle.commitTxn(TXN3, Map.of(), 0).get(10, TimeUnit.SECONDS);
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    /** Only the pending acks have the ack of the committed transaction 1, which must stay after an abort and a load. */
+    @Test
+    public void testAbortIfCursorDoesNotKeepBatchIndexAcks() throws Exception {
+        cursorKeepsBatchIndexAcks(false);
+        load();
+        accept(TXN1, part(3, 0b110));
+        accept(TXN2, part(3, 0b101));
+        accept(TXN3, part(3, 0b011));
+        commit(TXN1);
+        abort(TXN2);
+        assertThat(pending()).containsOnly(Map.entry(BATCH, "[2]"));
         reload();
+        abort(TXN3);
+        assertThat(pending()).containsOnly(Map.entry(BATCH, "[6]"));
+        reload();
+    }
 
-        assertThat(commit(TXN4)).containsOnlyKeys(Y.left);
+    /** Neither the cursor nor the log has the plain ack. The first ack of a transaction opens the empty log. */
+    @Test
+    public void testPlainAckBeforeLogIsOpenedIfCursorDoesNotKeepBatchIndexAcks() throws Exception {
+        cursorKeepsBatchIndexAcks(false);
+        TransactionPendingAckStoreProvider provider =
+                subscription.getTopic().getBrokerService().getPulsar().getTransactionPendingAckStoreProvider();
+        when(provider.checkInitializedBefore(subscription)).thenReturn(CompletableFuture.completedFuture(false));
+        load();
+        handle.syncBatchPositionAckSetForTransaction(part(3, 0b110).left);
+        accept(TXN1, Y);
+        assertThat(pending()).containsKey(Y.left).containsEntry(BATCH, "[6]");
     }
 
     @Test
@@ -276,6 +354,11 @@ public class PendingAckReplayCompatibilityTest {
     private static String ackSet(Position position) {
         long[] ackSet = AckSetStateUtil.getAckSetArrayOrNull(position);
         return ackSet == null ? "whole" : Arrays.toString(ackSet);
+    }
+
+    private void cursorKeepsBatchIndexAcks(boolean enabled) {
+        when(subscription.getTopic().getBrokerService().getPulsar().getConfig()
+                .isAcknowledgmentAtBatchIndexLevelEnabled()).thenReturn(enabled);
     }
 
     /** The replay must restore the same pending acks. */

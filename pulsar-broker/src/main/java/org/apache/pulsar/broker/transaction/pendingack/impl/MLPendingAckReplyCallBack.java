@@ -58,6 +58,7 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
         try {
             pendingAckHandle.getInternalPinnedExecutor().execute(() -> {
                 log.info("Pending ack state reply success");
+                pendingAckHandle.completeReplayOfIndividualAcks();
 
                 if (pendingAckHandle.changeToReadyState()) {
                     pendingAckHandle.completeHandleFuture();
