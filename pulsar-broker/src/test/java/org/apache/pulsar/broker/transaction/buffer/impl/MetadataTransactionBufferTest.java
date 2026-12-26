@@ -413,9 +413,9 @@ public class MetadataTransactionBufferTest {
 
         abortTxn(txnId);
         txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TxnIds.toKey(txnId), TxnState.ABORTED)).get();
-        // The reconcile triggered by the event reads the header (the first read is the append's) and queues the
-        // outcome behind the watermark write
-        verify(spyStore, timeout(10_000).atLeast(2)).getHeader(TxnIds.toKey(txnId));
+        // The reconcile triggered by the event reads the header (the first read is the append's, the second one the
+        // check after the first op record) and queues the outcome behind the watermark write
+        verify(spyStore, timeout(10_000).atLeast(3)).getHeader(TxnIds.toKey(txnId));
         CompletableFuture<Void> deleted = tb.clearSnapshotAndClose();
         watermarkWrite.complete(new Stat(TxnPaths.segmentWatermarkPath(SEGMENT), 0, 0, 0, false, true));
         deleted.get();
