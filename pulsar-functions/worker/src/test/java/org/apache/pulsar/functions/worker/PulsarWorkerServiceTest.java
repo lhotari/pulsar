@@ -21,8 +21,10 @@ package org.apache.pulsar.functions.worker;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -31,6 +33,7 @@ import java.net.URI;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.common.conf.InternalConfigurationData;
 import org.apache.pulsar.functions.worker.PulsarWorkerService.PulsarClientCreator;
+import org.mockito.MockedStatic;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -47,7 +50,24 @@ public class PulsarWorkerServiceTest {
         WorkerConfig workerConfig = new WorkerConfig();
         workerConfig.setFunctionsWorkerEnablePackageManagement(enabled);
 
-        assertThat(initAsStandalone(workerConfig, "oxia://localhost:6648/broker")).isNull();
+        assertThat(initAsStandalone(workerConfig, "oxia://localhost:6648/broker", null)).isNull();
+        assertThat(initAsStandalone(workerConfig, "oxia://localhost:6648/broker",
+                "metadata-store:oxia://localhost:6648/bookkeeper")).isNull();
+        workerConfig.setInitializedDlogMetadata(true);
+        assertThat(initAsStandalone(workerConfig, "oxia://localhost:6648/broker", null)).isNull();
+    }
+
+    /** DistributedLog uses the ZooKeeper of BookKeeper then, whatever the brokers use. */
+    @Test
+    public void testStandaloneWorkerWithZooKeeperForBookKeeper() throws Exception {
+        URI uri = URI.create("distributedlog://localhost:2181/pulsar/functions");
+        try (MockedStatic<WorkerUtils> utils = mockStatic(WorkerUtils.class, CALLS_REAL_METHODS)) {
+            // Don't connect to ZooKeeper
+            utils.when(() -> WorkerUtils.initializeDlogNamespace(any())).thenReturn(uri);
+
+            assertThat(initAsStandalone(new WorkerConfig(), "oxia://localhost:6648/broker",
+                    "zk+hierarchical://localhost:2181/ledgers")).isEqualTo(uri);
+        }
     }
 
     @Test
@@ -56,7 +76,7 @@ public class PulsarWorkerServiceTest {
         // Don't connect to ZooKeeper
         workerConfig.setInitializedDlogMetadata(true);
 
-        assertThat(initAsStandalone(workerConfig, "zk:localhost:2181"))
+        assertThat(initAsStandalone(workerConfig, "zk:localhost:2181", null))
                 .isEqualTo(URI.create("distributedlog://localhost:2181/pulsar/functions"));
     }
 
@@ -71,12 +91,14 @@ public class PulsarWorkerServiceTest {
                 .isInstanceOf(IOException.class).hasMessageContaining(message);
     }
 
-    private static URI initAsStandalone(WorkerConfig workerConfig, String metadataStoreUrl) throws Exception {
+    private static URI initAsStandalone(WorkerConfig workerConfig, String metadataStoreUrl,
+                                        String bookkeeperMetadataServiceUri) throws Exception {
         workerConfig.setPulsarFunctionsNamespace("public/functions");
         workerConfig.setPulsarFunctionsCluster("test");
         PulsarAdmin admin = mock(PulsarAdmin.class, RETURNS_DEEP_STUBS);
         when(admin.brokers().getInternalConfigurationData()).thenReturn(
-                new InternalConfigurationData(metadataStoreUrl, metadataStoreUrl, "/ledgers", null, null));
+                new InternalConfigurationData(metadataStoreUrl, metadataStoreUrl, "/ledgers",
+                        bookkeeperMetadataServiceUri, null));
         PulsarClientCreator clientCreator = mock(PulsarClientCreator.class);
         when(clientCreator.newPulsarAdmin(any(), any())).thenReturn(admin);
         PulsarWorkerService workerService = new PulsarWorkerService(clientCreator);

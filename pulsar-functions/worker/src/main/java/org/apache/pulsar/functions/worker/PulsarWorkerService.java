@@ -279,8 +279,12 @@ public class PulsarWorkerService implements WorkerService {
             admin.close();
         }
 
-        if (!MetadataStoreFactory.isBasedOnZookeeper(internalConf.getMetadataStoreUrl())) {
-            // DistributedLog needs ZooKeeper, so packages can't be stored in BookKeeper
+        // DistributedLog needs ZooKeeper. This is where the namespace is initialized below: BookKeeper can still use
+        // ZooKeeper if the brokers don't.
+        String bookkeeperMetadataServiceUri = internalConf.getBookkeeperMetadataServiceUri();
+        String dlogMetadataUrl = workerConfig.isInitializedDlogMetadata() || bookkeeperMetadataServiceUri == null
+                ? internalConf.getMetadataStoreUrl() : bookkeeperMetadataServiceUri;
+        if (!MetadataStoreFactory.isBasedOnZookeeper(dlogMetadataUrl)) {
             return null;
         }
 
@@ -482,6 +486,13 @@ public class PulsarWorkerService implements WorkerService {
                             .log("Failed to initialize dlog namespace for storing function packages");
                     throw new RuntimeException(e);
                 }
+            } else if (workerConfig.isFunctionsWorkerEnablePackageManagement()) {
+                log.info("Function packages can't be stored in BookKeeper without ZooKeeper. The package management is"
+                        + " used for them");
+            } else {
+                log.warn("Function packages can't be stored in BookKeeper without ZooKeeper, so uploads will fail. To"
+                        + " use the package management with another storage provider, set"
+                        + " functionsWorkerEnablePackageManagement=true");
             }
 
             // create the state storage provider for accessing function state

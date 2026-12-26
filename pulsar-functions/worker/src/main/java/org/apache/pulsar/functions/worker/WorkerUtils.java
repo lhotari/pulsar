@@ -89,7 +89,7 @@ public final class WorkerUtils {
     private static void checkBookKeeperStorage(Namespace dlogNamespace) throws IOException {
         if (dlogNamespace == null) {
             throw new IOException("This functions worker can't store packages in BookKeeper, because that needs"
-                    + " ZooKeeper as the metadata store. Enable the package management with another storage provider,"
+                    + " ZooKeeper. Enable the package management with another storage provider,"
                     + " and set functionsWorkerEnablePackageManagement=true");
         }
     }
