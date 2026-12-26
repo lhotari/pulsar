@@ -2434,6 +2434,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     @Override
+    public synchronized boolean isReopenRequired() {
+        // The closed ledgers can have entries that no add has counted: the recovery of a ledger keeps the entries that
+        // the bookies have stored, although the failed close had failed their adds, and so does a close when the
+        // response to an add arrives after its timeout
+        return terminationPositionReady
+                && ledgers.values().stream().mapToLong(LedgerInfo::getEntries).sum() > getNumberOfEntries();
+    }
+
+    @Override
     public boolean isMigrated() {
         // The property API can remove the marker after migration completes.
         return migrated && propertiesMap.containsKey(MIGRATION_STATE_PROPERTY);

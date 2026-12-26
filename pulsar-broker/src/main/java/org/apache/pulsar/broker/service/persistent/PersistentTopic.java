@@ -317,6 +317,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     @Getter
     private volatile boolean isClosingOrDeleting = false;
 
+    // Guarded by this. The termination in progress, or the last one
+    private CompletableFuture<MessageId> terminationFuture;
+
     private ScheduledFuture<?> fencedTopicMonitoringTask = null;
 
     @Getter
@@ -4993,16 +4996,46 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return !shadowReplicators.isEmpty();
     }
 
+    /**
+     * Terminates the topic. All calls share one termination, unless it failed: then the next call tries again.
+     *
+     * <p>The ledgers of a terminated topic can have messages whose publish had failed. The topic is closed then:
+     * loading it again accounts for them in all of its state, such as the backlog of the subscriptions, the
+     * deduplication and the transaction buffer. The termination completes after the close, so that nobody who waited
+     * for it goes on with the incomplete state of this instance.
+     */
     public CompletableFuture<MessageId> terminate() {
-        CompletableFuture<MessageId> future = new CompletableFuture<>();
+        final CompletableFuture<MessageId> future;
+        synchronized (this) {
+            if (terminationFuture != null && !terminationFuture.isCompletedExceptionally()) {
+                return terminationFuture;
+            }
+            future = terminationFuture = new CompletableFuture<>();
+        }
         ledger.asyncTerminate(new TerminateCallback() {
             @Override
             public void terminateComplete(Position lastCommittedPosition, Object ctx) {
+                try {
+                    handleTerminated(lastCommittedPosition);
+                } catch (Throwable t) {
+                    // The next call has to try again, instead of waiting for this future
+                    future.completeExceptionally(t);
+                }
+            }
+
+            private void handleTerminated(Position lastPosition) {
+                MessageId messageId = new MessageIdImpl(lastPosition.getLedgerId(), lastPosition.getEntryId(), -1);
+
+                if (ledger.isReopenRequired()) {
+                    log.info().attr("messageId", messageId)
+                            .log("Topic terminated with messages of failed publishes, closing it to load them");
+                    FutureUtil.completeAfter(future,
+                            FutureUtil.supplySafely(PersistentTopic.this::close).thenApply(__ -> messageId));
+                    return;
+                }
+
                 producers.values().forEach(Producer::disconnect);
                 subscriptions.forEach((name, sub) -> sub.topicTerminated());
-
-                Position lastPosition = lastCommittedPosition;
-                MessageId messageId = new MessageIdImpl(lastPosition.getLedgerId(), lastPosition.getEntryId(), -1);
 
                 log.info().attr("messageId", messageId).log("Topic terminated at");
                 brokerService.onTopicTerminated(PersistentTopic.this);
@@ -5011,6 +5044,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
             @Override
             public void terminateFailed(ManagedLedgerException exception, Object ctx) {
+                if (ledger.isReopenRequired()) {
+                    // The last ledger is closed, but storing the termination failed, and there may be no retry. Closing
+                    // fences the topic before the future completes.
+                    FutureUtil.supplySafely(PersistentTopic.this::close);
+                }
                 future.completeExceptionally(exception);
             }
         }, null);

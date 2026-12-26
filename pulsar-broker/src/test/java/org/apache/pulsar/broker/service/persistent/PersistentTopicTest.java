@@ -28,7 +28,9 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -57,7 +59,9 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.PulsarMockLedgerHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -91,7 +95,9 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
+import org.apache.pulsar.common.api.proto.ProducerAccessMode;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
@@ -801,6 +807,189 @@ public class PersistentTopicTest extends BrokerTestBase {
 
         doReturn(false).when(replicator).hasBacklog();
         assertThat(topic.shouldProducerMigrate()).as("resource initialization needs another check").isFalse();
+    }
+
+    /**
+     * Closing the ledger fails while a publish is in flight, and the retry of the termination recovers the ledger,
+     * which has the message of that publish.
+     */
+    @Test(timeOut = 60000)
+    public void testTerminationReloadsTopicWhenRecoveryFindsMessageOfFailedPublish() throws Exception {
+        String topicName = "persistent://prop/ns-abc/terminate-recovery-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topicPolicies().setDeduplicationStatus(topicName, true);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        Awaitility.await().untilAsserted(() -> assertThat(topic.isDeduplicationEnabled()).isTrue());
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topicName)
+                .subscriptionName("sub").subscribe();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName)
+                .producerName("producer").enableBatching(false).create();
+        MessageIdImpl first = (MessageIdImpl) producer.newMessage().sequenceId(1).value("stored").send();
+        assertThat(consumer.receive(10, TimeUnit.SECONDS).getValue()).isEqualTo("stored");
+
+        PulsarMockLedgerHandle ledger =
+                pulsarTestContext.getMockBookKeeper().getLedgerMap().get(first.getLedgerId());
+        ledger.failCloseAndAddsInFlight(BKException.Code.MetaStoreException);
+        CompletableFuture<MessageId> inFlight =
+                producer.newMessage().sequenceId(2).value("in flight").sendAsync();
+        Awaitility.await().untilAsserted(
+                () -> assertThat(ledger.getLastAddConfirmed()).isEqualTo(first.getEntryId() + 1));
+        assertThat(topic.terminate()).failsWithin(Duration.ofSeconds(10));
+        assertThat(inFlight).failsWithin(Duration.ofSeconds(10));
+
+        // Whoever waited for the termination must not go on with this instance of the topic
+        org.apache.pulsar.broker.service.Producer attaching = mock(org.apache.pulsar.broker.service.Producer.class);
+        doReturn(topic).when(attaching).getTopic();
+        doReturn("attaching").when(attaching).getProducerName();
+        doReturn(ProducerAccessMode.Shared).when(attaching).getAccessMode();
+        CompletableFuture<Optional<Long>> attached = new CompletableFuture<>();
+        CompletableFuture<Boolean> stillServed = new CompletableFuture<>();
+        CompletableFuture<MessageId> terminated = topic.terminate().whenComplete((__, ___) -> {
+            stillServed.complete(pulsar.getBrokerService().getTopicReference(topicName).orElse(null) == topic);
+            FutureUtil.completeAfter(attached, topic.addProducer(attaching, new CompletableFuture<>()));
+        });
+        assertThat(terminated).succeedsWithin(Duration.ofSeconds(10))
+                .isEqualTo(new MessageIdImpl(first.getLedgerId(), first.getEntryId() + 1, -1));
+        assertThat(stillServed.get(10, TimeUnit.SECONDS)).isFalse();
+        assertThatThrownBy(() -> attached.get(10, TimeUnit.SECONDS))
+                .cause().isInstanceOf(BrokerServiceException.TopicFencedException.class);
+
+        PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        assertThat(reloaded).isNotSameAs(topic);
+        assertThat(reloaded.getManagedLedger().isTerminated()).isTrue();
+        assertThat(reloaded.getLastPublishedSequenceId("producer"))
+                .as("the deduplication knows the message found by the recovery").isEqualTo(2);
+        assertThat(reloaded.getSubscription("sub").getNumberOfEntriesInBacklog(false)).isEqualTo(2);
+        // The recovery can wake the waiting read of the closed instance, which then delivers the recovered message
+        // early. The reloaded topic delivers both messages, and only then the end of the topic
+        Message<String> next = consumer.receive(10, TimeUnit.SECONDS);
+        if (next != null && next.getValue().equals("in flight")) {
+            next = consumer.receive(10, TimeUnit.SECONDS);
+        }
+        for (String value : List.of("stored", "in flight")) {
+            Message<String> msg = next != null ? next : consumer.receive(10, TimeUnit.SECONDS);
+            next = null;
+            assertThat(msg).as(value).isNotNull();
+            assertThat(msg.getValue()).isEqualTo(value);
+            consumer.acknowledge(msg);
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(consumer.hasReachedEndOfTopic()).isTrue());
+    }
+
+    /**
+     * The timed deduplication snapshot runs after the recovery of the ledger, while the termination is being stored.
+     */
+    @Test(timeOut = 60000)
+    public void testDeduplicationSnapshotDuringTerminationKeepsMessageOfFailedPublish() throws Exception {
+        String topicName = "persistent://prop/ns-abc/terminate-snapshot-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topicPolicies().setDeduplicationStatus(topicName, true);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        Awaitility.await().untilAsserted(() -> assertThat(topic.isDeduplicationEnabled()).isTrue());
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName)
+                .producerName("producer").enableBatching(false).create();
+        MessageIdImpl first = (MessageIdImpl) producer.newMessage().sequenceId(1).value("stored").send();
+
+        PulsarMockLedgerHandle ledger =
+                pulsarTestContext.getMockBookKeeper().getLedgerMap().get(first.getLedgerId());
+        ledger.failCloseAndAddsInFlight(BKException.Code.MetaStoreException);
+        CompletableFuture<MessageId> inFlight =
+                producer.newMessage().sequenceId(2).value("in flight").sendAsync();
+        Awaitility.await().untilAsserted(
+                () -> assertThat(ledger.getLastAddConfirmed()).isEqualTo(first.getEntryId() + 1));
+        assertThat(topic.terminate()).failsWithin(Duration.ofSeconds(10));
+        assertThat(inFlight).failsWithin(Duration.ofSeconds(10));
+
+        String ledgerPath = "/managed-ledgers/" + topic.getManagedLedger().getName();
+        CompletableFuture<Void> storing = new CompletableFuture<>();
+        mockZooKeeper.delayMulti(3000, (operation, path) -> operation == MockZooKeeper.Op.SET
+                && path.equals(ledgerPath) && (storing.complete(null) || storing.isDone()));
+        CompletableFuture<MessageId> terminated = topic.terminate();
+        assertThat(storing).succeedsWithin(Duration.ofSeconds(10));
+        assertThat(topic.getLastPosition().getEntryId()).isEqualTo(first.getEntryId() + 1);
+        topic.checkDeduplicationSnapshot();
+        assertThat(terminated).as("the snapshot was due during the termination").isNotDone();
+        assertThat(terminated).succeedsWithin(Duration.ofSeconds(20));
+
+        PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        assertThat(reloaded.getLastPublishedSequenceId("producer"))
+                .as("the deduplication knows the message found by the recovery").isEqualTo(2);
+    }
+
+    @Test
+    public void testFailedTerminationClosesTopicThatRequiresReopen() throws Exception {
+        ManagedLedger ledger = mock(ManagedLedger.class);
+        doReturn(new ManagedLedgerConfig()).when(ledger).getConfig();
+        PersistentTopic topic = spy(new PersistentTopic("persistent://prop/ns-abc/terminate-" + UUID.randomUUID(),
+                ledger, pulsar.getBrokerService()));
+        List<Boolean> completedBeforeClose = new ArrayList<>();
+        doAnswer(invocation -> {
+            // The termination in progress
+            completedBeforeClose.add(topic.terminate().isDone());
+            return CompletableFuture.completedFuture(null);
+        }).when(topic).close();
+        ManagedLedgerException failure = new ManagedLedgerException("failed to store the termination");
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.TerminateCallback>getArgument(0).terminateFailed(failure, null);
+            return null;
+        }).when(ledger).asyncTerminate(any(), any());
+
+        assertThatThrownBy(() -> topic.terminate().get(3, TimeUnit.SECONDS)).cause().isSameAs(failure);
+        verify(topic, never()).close();
+
+        doReturn(true).when(ledger).isReopenRequired();
+        assertThatThrownBy(() -> topic.terminate().get(3, TimeUnit.SECONDS)).cause().isSameAs(failure);
+        verify(topic).close();
+        assertThat(completedBeforeClose).as("the close, which fences the topic, comes first").containsExactly(false);
+    }
+
+    @Test
+    public void testTerminationsShareOneAttemptUntilItFails() throws Exception {
+        ManagedLedger ledger = mock(ManagedLedger.class);
+        doReturn(new ManagedLedgerConfig()).when(ledger).getConfig();
+        PersistentTopic topic = new PersistentTopic("persistent://prop/ns-abc/terminate-" + UUID.randomUUID(),
+                ledger, pulsar.getBrokerService());
+        org.apache.pulsar.broker.service.Producer producer = mock(org.apache.pulsar.broker.service.Producer.class);
+        topic.getProducers().put("producer", producer);
+        List<AsyncCallbacks.TerminateCallback> attempts = new ArrayList<>();
+        doAnswer(invocation -> attempts.add(invocation.getArgument(0))).when(ledger).asyncTerminate(any(), any());
+
+        CompletableFuture<MessageId> failed = topic.terminate();
+        assertThat(topic.terminate()).isSameAs(failed);
+        assertThat(attempts).hasSize(1);
+        attempts.get(0).terminateFailed(new ManagedLedgerException("failed to terminate"), null);
+        assertThat(failed).isCompletedExceptionally();
+
+        CompletableFuture<MessageId> terminated = topic.terminate();
+        assertThat(attempts).as("a failed termination is tried again").hasSize(2);
+        attempts.get(1).terminateComplete(PositionFactory.create(1, 2), null);
+        assertThat(terminated).isCompletedWithValue(new MessageIdImpl(1, 2, -1));
+        assertThat(topic.terminate()).isSameAs(terminated);
+        assertThat(attempts).hasSize(2);
+        verify(producer).disconnect();
+    }
+
+    @Test
+    public void testTerminationIsTriedAgainAfterUnexpectedException() throws Exception {
+        ManagedLedger ledger = mock(ManagedLedger.class);
+        doReturn(new ManagedLedgerConfig()).when(ledger).getConfig();
+        PersistentTopic topic = new PersistentTopic("persistent://prop/ns-abc/terminate-" + UUID.randomUUID(),
+                ledger, pulsar.getBrokerService());
+        org.apache.pulsar.broker.service.Producer producer = mock(org.apache.pulsar.broker.service.Producer.class);
+        doThrow(new IllegalStateException("unexpected")).doReturn(CompletableFuture.completedFuture(null))
+                .when(producer).disconnect();
+        topic.getProducers().put("producer", producer);
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.TerminateCallback>getArgument(0)
+                    .terminateComplete(PositionFactory.create(1, 2), null);
+            return null;
+        }).when(ledger).asyncTerminate(any(), any());
+
+        assertThat(topic.terminate()).isCompletedExceptionally();
+        assertThat(topic.terminate()).isCompletedWithValue(new MessageIdImpl(1, 2, -1));
     }
 
     @Test

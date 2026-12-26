@@ -811,6 +811,13 @@ public class MessageDeduplication {
         if (position == null) {
             return;
         }
+        // The position of a terminated ledger can cover an entry whose add had failed, and whose sequence ID the map
+        // lacks. The topic is loaded again then, and has to replay that entry. Check this after reading the position,
+        // since the ledger can be terminated in between.
+        if (managedLedger.isReopenRequired()) {
+            log.debug("Skipping deduplication snapshot, since the topic has to be loaded again");
+            return;
+        }
         // Don't snapshot while a non-marker write is still in flight: the last confirmed entry can already cover
         // an entry whose sequence id recordMessagePersisted has not run for yet. Snapshotting at it would store a
         // map that misses that sequence id, so a resend of it would not be recognised as a duplicate after

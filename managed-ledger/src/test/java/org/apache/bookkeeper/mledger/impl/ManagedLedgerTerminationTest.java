@@ -30,6 +30,8 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -598,9 +600,112 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         assertThat(terminateAsync(ledger).get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
         assertThat(writeHandle.getAsyncCloseCount()).as("Retries recover the ledger instead of closing it again")
                 .hasValue(1);
+        assertThat(ledger.isReopenRequired()).as("the recovery found no other entries").isFalse();
         assertTerminatedAt(factory, ledger, lastPosition);
         // The recovered handle replaced the write handle, whose close would still fail
         ledger.close();
+    }
+
+    /**
+     * The recovery of the ledger can keep the entry of a failed add, which none of the state that an add updates
+     * accounts for: the managed ledger tells that it has to be opened again, which does.
+     */
+    @Test(timeOut = 20000)
+    public void terminateRequiresReopenAfterRecoveringEntryOfFailedAdd() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ManagedCursor cursor = ledger.openCursor("c1");
+        Position p0 = ledger.addEntry("entry-0".getBytes());
+        Position p1 = ledger.addEntry("entry-1".getBytes());
+        cursor.delete(p1);
+
+        PulsarMockLedgerHandle writeHandle = bkc.getLedgerMap().get(p1.getLedgerId());
+        writeHandle.failCloseAndAddsInFlight(BKException.Code.MetaStoreException);
+        CompletableFuture<Position> failedAdd = addEntryAsync(ledger, "entry-2");
+        Awaitility.await().untilAsserted(() -> assertEquals(writeHandle.getLastAddConfirmed(), 2));
+        assertThat(terminateAsync(ledger)).failsWithin(5, TimeUnit.SECONDS);
+        assertFailedWithTerminated(failedAdd);
+        assertThat(ledger.isReopenRequired()).as("the ledger has not been recovered yet").isFalse();
+
+        Position p2 = PositionFactory.create(p1.getLedgerId(), 2);
+        assertThat(terminateAsync(ledger).get(5, TimeUnit.SECONDS)).isEqualTo(p2);
+        assertThat(ledger.isReopenRequired()).isTrue();
+
+        ledger.close();
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        assertThat(reopened.isReopenRequired()).isFalse();
+        assertTerminatedAt(factory, reopened, p2);
+        ManagedCursor reopenedCursor = reopened.openCursor("c1");
+        assertThat(reopenedCursor.getNumberOfEntriesInBacklog(true)).isEqualTo(2);
+        assertThat(reopenedCursor.getNumberOfEntriesInBacklog(false)).isEqualTo(2);
+        List<Entry> entries = reopenedCursor.readEntries(10);
+        assertThat(entries).extracting(Entry::getPosition).containsExactly(p0, p2);
+        entries.forEach(Entry::release);
+    }
+
+    /**
+     * An add times out, and its entry stays in the ledger, which closes normally: the add is repeated on the next one.
+     */
+    @Test(timeOut = 20000)
+    public void terminateRequiresReopenAfterTimeoutOfStoredAdd() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setAddEntryTimeoutSeconds(1);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ledger.openCursor("c1");
+        Position p0 = ledger.addEntry("entry-0".getBytes());
+        CompletableFuture<Void> responseGate = bkc.addEntryResponseGate();
+        Position repeated = addEntryAsync(ledger, "entry-1").get(10, TimeUnit.SECONDS);
+        responseGate.complete(null);
+        assertThat(repeated.getLedgerId()).isGreaterThan(p0.getLedgerId());
+
+        assertThat(terminateAsync(ledger).get(5, TimeUnit.SECONDS)).isEqualTo(repeated);
+        assertThat(ledger.isReopenRequired()).isTrue();
+
+        ledger.close();
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        assertThat(reopened.isReopenRequired()).isFalse();
+        ManagedCursor cursor = reopened.openCursor("c1");
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(3);
+        assertThat(cursor.getNumberOfEntriesInBacklog(false)).isEqualTo(3);
+        List<Entry> entries = cursor.readEntries(10);
+        assertThat(entries).extracting(Entry::getPosition)
+                .containsExactly(p0, PositionFactory.create(p0.getLedgerId(), 1), repeated);
+        entries.forEach(Entry::release);
+    }
+
+    @DataProvider(name = "entriesBeforeTermination")
+    public Object[][] entriesBeforeTermination() {
+        return new Object[][] {{0, 0}, {0, 25}, {4, 0}, {5, 0}, {5, 25}};
+    }
+
+    /**
+     * With an empty or trimmed ledger, and with adds and rollovers in progress.
+     */
+    @Test(timeOut = 20000, dataProvider = "entriesBeforeTermination")
+    public void ordinaryTerminationDoesNotRequireReopen(int consumed, int inFlight) throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2);
+        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        config.setRetentionTime(0, TimeUnit.MILLISECONDS);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ManagedCursor cursor = ledger.openCursor("c1");
+        for (int i = 0; i < consumed; i++) {
+            cursor.markDelete(ledger.addEntry("consumed".getBytes()));
+        }
+        if (consumed > 0) {
+            Awaitility.await().untilAsserted(() -> {
+                ledger.trimConsumedLedgersInBackground(new CompletableFuture<>());
+                assertThat(ledger.getNumberOfEntries()).as("trimmed").isLessThan(consumed);
+            });
+        }
+        List<CompletableFuture<Position>> adds = new ArrayList<>();
+        for (int i = 0; i < inFlight; i++) {
+            adds.add(addEntryAsync(ledger, "in flight"));
+        }
+
+        terminateAsync(ledger).get(10, TimeUnit.SECONDS);
+        assertThat(ledger.isReopenRequired()).isFalse();
+        adds.forEach(add -> assertThat(add.handle((position, error) -> true)).succeedsWithin(Duration.ofSeconds(10)));
+        assertThat(ledger.isReopenRequired()).isFalse();
+        assertThat(cursor.getNumberOfEntriesInBacklog(false)).isEqualTo(cursor.getNumberOfEntriesInBacklog(true));
     }
 
     @Test(timeOut = 20000)
@@ -618,6 +723,7 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
 
         Position lastPosition = ledger.terminate();
         assertEquals(lastPosition, p1);
+        assertFalse(((ManagedLedgerImpl) ledger).isReopenRequired());
 
         // Cursor can keep reading
         entries = c1.readEntries(1);
