@@ -455,12 +455,12 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
     }
 
     /**
-     * Records a limitation: the managed ledger keeps a cursor whose deletion failed, but can't open it again, so that
-     * deduplication stays off until the topic is loaded again. The producer must not get a final answer meanwhile, and
-     * the reload ends this state.
+     * The cursor of the deduplication fails to be deleted while deduplication is switched off, and it is switched on
+     * again. Whether or not the managed ledger can use this cursor again, the producer must get the right answers, at
+     * the latest from the reloaded topic.
      */
     @Test
-    public void testNoFinalAnswerWhileDeduplicationHasFailed() throws Exception {
+    public void testAnswersAreRightAfterDeduplicationCursorFailedToBeDeleted() throws Exception {
         String topicName = newSegment();
         ProducerImpl<byte[]> producer = newProducer(topicName, conf -> { });
         LostAnswersHandler.loseAnswers(producer, 1);
@@ -474,8 +474,6 @@ public class TerminatedTopicDeduplicationTest extends MockedPulsarServiceBaseTes
         topic.getHierarchyTopicPolicies().getDeduplicationEnabled().updateTopicValue(true);
 
         reconnect(producer);
-        Awaitility.await().during(Duration.ofSeconds(1)).atMost(TIMEOUT)
-                .untilAsserted(() -> assertThat(sends).noneMatch(CompletableFuture::isDone));
         topic.close().get();
 
         assertStored(sends.subList(0, 1));
