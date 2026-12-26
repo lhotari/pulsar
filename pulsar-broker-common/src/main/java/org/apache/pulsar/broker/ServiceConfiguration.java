@@ -3155,10 +3155,16 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean managedLedgerTraceTaskExecution = true;
 
     @FieldContext(category = CATEGORY_STORAGE_ML,
-            doc = "New entries check delay for the cursor under the managed ledger. \n"
-                    + "If no new messages in the topic, the cursor will try to check again after the delay time. \n"
-                    + "For consumption latency sensitive scenario, can set to a smaller value or set to 0.\n"
-                    + "Of course, this may degrade consumption throughput. Default is 10ms.")
+            doc = "How long a subscription that has read all messages of a topic waits before it checks for "
+                    + "new ones, in milliseconds. If there are still none after this delay, it is notified as "
+                    + "soon as the next message arrives.\n"
+                    + "The delay lets messages that arrive close together be dispatched together. It can add up "
+                    + "to its own length to the end-to-end latency of consumers that keep up with the topic.\n"
+                    + "A smaller value lowers that latency, but messages are dispatched in smaller groups. This "
+                    + "can cost more CPU in the broker and in the consuming applications, the more so the more "
+                    + "subscriptions a topic has, and may degrade consumption throughput.\n"
+                    + "With 0, there is no such delay, and a new message is dispatched without waiting for others. "
+                    + "Default is 10.")
     private int managedLedgerNewEntriesCheckDelayInMillis = 10;
 
     @FieldContext(category = CATEGORY_STORAGE_ML,
