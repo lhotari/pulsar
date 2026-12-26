@@ -41,6 +41,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import lombok.CustomLog;
 import lombok.Getter;
@@ -375,6 +376,11 @@ public class MetadataCacheImpl<T> implements MetadataCache<T>, Consumer<Notifica
     @Override
     public void invalidate(String path) {
         objCache.synchronous().invalidate(path);
+    }
+
+    /** Drops the values of the matching paths, including those that are being read. */
+    public void invalidateIf(Predicate<String> paths) {
+        objCache.asMap().keySet().removeIf(paths);
     }
 
     @Override

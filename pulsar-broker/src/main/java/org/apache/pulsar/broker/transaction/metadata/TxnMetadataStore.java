@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.transaction.metadata;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -26,9 +27,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -66,8 +72,15 @@ public class TxnMetadataStore {
     private static final Option.SequenceKeysDeltas APPEND_DELTAS =
             new Option.SequenceKeysDeltas(List.of(1L));
 
+    /** Every so many events of a participant, the older ones are deleted. */
+    static final int EVENTS_PER_TRIM = 1000;
+
+    /** The events before the latest that a trim covers, so that it also deletes what the last nine missed. */
+    private static final int TRIMMED_EVENTS = 10 * EVENTS_PER_TRIM;
+
     private final MetadataStore store;
     private final BooleanSupplier publishToOutcomes;
+    private final Executor trimExecutor;
 
     /**
      * A {@code /txn/op} record collected to be deleted: its path, the txn it belongs to, and the version it was read
@@ -86,8 +99,32 @@ public class TxnMetadataStore {
      *                          older brokers don't subscribe to. Read for each event.
      */
     public TxnMetadataStore(MetadataStore store, BooleanSupplier publishToOutcomes) {
+        this(store, publishToOutcomes, trim -> { });
+    }
+
+    /**
+     * @param publishToOutcomes see {@link #TxnMetadataStore(MetadataStore, BooleanSupplier)}
+     * @param trimExecutor      deletes old events, each task blocks until its delete is done. It may drop tasks, but
+     *                          must not run them on the calling thread, which can be one that completes the requests
+     *                          of the metadata store.
+     */
+    public TxnMetadataStore(MetadataStore store, BooleanSupplier publishToOutcomes, Executor trimExecutor) {
         this.store = store;
         this.publishToOutcomes = publishToOutcomes;
+        this.trimExecutor = trimExecutor;
+    }
+
+    /**
+     * An executor for the deletes of old events, one at a time. Its thread ends when there are none.
+     *
+     * @param maxWaiting how many deletes can wait. More are dropped: a participant's next one makes up for it.
+     */
+    public static ExecutorService newTrimExecutor(int maxWaiting) {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 60, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(maxWaiting), new DefaultThreadFactory("pulsar-txn-v5-trim"),
+                new ThreadPoolExecutor.DiscardPolicy());
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
     }
 
     // ---- Header CRUD -------------------------------------------------------
@@ -435,9 +472,48 @@ public class TxnMetadataStore {
     /** Append an event to one of the two paths, both of which the participant subscribes to. */
     private CompletableFuture<Stat> publishEvent(String eventsParent, String outcomesParent, String partitionKey,
                                                  TxnEvent event) {
-        String parent = publishToOutcomes.getAsBoolean() ? outcomesParent : eventsParent;
-        return store.put(parent, toJson(event), Optional.empty(),
-                Set.of(new Option.PartitionKey(partitionKey), APPEND_DELTAS));
+        boolean toOutcomes = publishToOutcomes.getAsBoolean();
+        Option.PartitionKey pk = new Option.PartitionKey(partitionKey);
+        CompletableFuture<Stat> published = store.put(toOutcomes ? outcomesParent : eventsParent, toJson(event),
+                Optional.empty(), Set.of(pk, APPEND_DELTAS));
+        if (toOutcomes) {
+            published.thenAccept(stat -> trimOutcomes(outcomesParent, stat.getPath(), pk));
+        }
+        return published;
+    }
+
+    /**
+     * Every {@link #EVENTS_PER_TRIM} events, delete the ones before {@code latest}, on {@link #trimExecutor}. A
+     * participant needs only the latest event: it reads the headers of all its open txns at any of them, and gets the
+     * latest when it subscribes again. The latest is kept, so the numbers only grow and a late trim can't delete a
+     * later event.
+     *
+     * <p>Only for the outcome paths: at the others, records of another participant can be in between.
+     */
+    private void trimOutcomes(String parent, String latest, Option.PartitionKey pk) {
+        long number = TxnPaths.sequenceOfPath(latest);
+        if (number % EVENTS_PER_TRIM != trimOffset(parent)) {
+            return;
+        }
+        trimExecutor.execute(() -> {
+            try {
+                store.deleteSequenceRange(parent, Math.max(0, number - TRIMMED_EVENTS), number, Set.of(pk)).get();
+            } catch (InterruptedException e) {
+                // The broker is closing
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                Throwable cause = FutureUtil.unwrapCompletionException(e);
+                if (!(cause instanceof MetadataStoreException.AlreadyClosedException)) {
+                    log.warn().attr("latest", latest).exceptionMessage(cause)
+                            .log("Failed to delete old transaction events, left to the next time");
+                }
+            }
+        });
+    }
+
+    /** Spreads the trims, since participants that share their transactions reach a number at the same time. */
+    static int trimOffset(String parent) {
+        return Math.floorMod(parent.hashCode(), EVENTS_PER_TRIM);
     }
 
     /**
