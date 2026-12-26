@@ -33,12 +33,15 @@ import static org.testng.AssertJUnit.assertEquals;
 import static org.testng.AssertJUnit.assertNotNull;
 import io.netty.buffer.ByteBuf;
 import java.lang.reflect.Field;
+import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -59,6 +62,7 @@ import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
+import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService;
 import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService.ReferenceCountedWriter;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -92,6 +96,7 @@ import org.awaitility.reflect.WhiteboxImpl;
 import org.mockito.ArgumentCaptor;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
+import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -110,10 +115,16 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
         setUpBase(1, 1, null, 0);
         this.pulsarService = getPulsarServiceList().get(0);
         this.pulsarService.getConfig().setTransactionBufferSegmentedSnapshotEnabled(true);
-        this.pulsarService.getConfig().setTransactionBufferSnapshotSegmentSize(8 + PROCESSOR_TOPIC.length()
-                + SEGMENT_SIZE * 3);
+        setSegmentSize();
         admin.topics().createNonPartitionedTopic(PROCESSOR_TOPIC);
         assertTrue(getSnapshotAbortedTxnProcessor(PROCESSOR_TOPIC) instanceof SnapshotSegmentAbortedTxnProcessorImpl);
+    }
+
+    /** The tests with another topic change it. */
+    @AfterMethod(alwaysRun = true)
+    public void setSegmentSize() {
+        this.pulsarService.getConfig().setTransactionBufferSnapshotSegmentSize(8 + PROCESSOR_TOPIC.length()
+                + SEGMENT_SIZE * 3);
     }
 
     @Override
@@ -414,6 +425,96 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
         verifySnapshotSegmentsSize(PROCESSOR_TOPIC, 0);
         verifySnapshotSegmentsIndexSize(PROCESSOR_TOPIC, 1);
         processor.closeAsync().get(5, TimeUnit.SECONDS);
+    }
+
+    /** The deletion of a segment is written to the topic that the clearing reads. */
+    @Test
+    public void testClearSnapshotWithSegments() throws Exception {
+        String topicName = newTopicInNewNamespace();
+        // The size of a segment depends on the length of the name
+        String otherName = topicName.replaceAll("/topic$", "/other");
+        admin.topics().createNonPartitionedTopic(otherName);
+        AbortedTxnProcessor processor = newProcessorWithTwoSegments(topicName);
+        AbortedTxnProcessor other = newProcessorWithTwoSegments(otherName);
+        // A repeated deletion reads the deletions of the first one
+        AbortedTxnProcessor next = new SnapshotSegmentAbortedTxnProcessorImpl(getPersistentTopic(topicName));
+        try {
+            processor.clearAbortedTxnSnapshot().get(10, TimeUnit.SECONDS);
+            assertNull(readLatestIndex(topicName));
+            assertEquals(countSegments(topicName), 0);
+
+            next.clearAbortedTxnSnapshot().get(10, TimeUnit.SECONDS);
+            assertNull(readLatestIndex(topicName));
+            assertEquals(countSegments(topicName), 0);
+
+            assertEquals(readLatestIndex(otherName).getIndexList().size(), 2);
+            assertEquals(countSegments(otherName), 2);
+        } finally {
+            processor.closeAsync().get(10, TimeUnit.SECONDS);
+            other.closeAsync().get(10, TimeUnit.SECONDS);
+            next.closeAsync().get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    private AbortedTxnProcessor newProcessorWithTwoSegments(String topicName) throws Exception {
+        AbortedTxnProcessor processor = new SnapshotSegmentAbortedTxnProcessorImpl(getPersistentTopic(topicName));
+        for (int i = 0; i < SEGMENT_SIZE * 2; i++) {
+            processor.putAbortedTxnAndPosition(new TxnID(0, i), PositionFactory.create(0, i));
+        }
+        // Refused until the segments are written. After it, the processor has nothing under way.
+        Awaitility.await().ignoreExceptions().untilAsserted(() ->
+                processor.takeAbortedTxnsSnapshot(PositionFactory.create(0, SEGMENT_SIZE * 2))
+                        .get(10, TimeUnit.SECONDS));
+        assertEquals(readLatestIndex(topicName).getIndexList().size(), 2);
+        assertEquals(countSegments(topicName), 2);
+        return processor;
+    }
+
+    private String newTopicInNewNamespace() throws Exception {
+        String namespace = TENANT + "/ns-" + UUID.randomUUID();
+        admin.namespaces().createNamespace(namespace);
+        String topicName = "persistent://" + namespace + "/topic";
+        // Read when the topic is loaded
+        this.pulsarService.getConfig().setTransactionBufferSnapshotSegmentSize(
+                8 + topicName.length() + SEGMENT_SIZE * 3);
+        admin.topics().createNonPartitionedTopic(topicName);
+        return topicName;
+    }
+
+    private TransactionBufferSnapshotIndexes readLatestIndex(String topicName) throws Exception {
+        return readLatestValues(pulsarService.getTransactionBufferSnapshotServiceFactory()
+                .getTxnBufferSnapshotIndexService(), topicName).get(topicName);
+    }
+
+    private long countSegments(String topicName) throws Exception {
+        return readLatestValues(pulsarService.getTransactionBufferSnapshotServiceFactory()
+                .getTxnBufferSnapshotSegmentService(), topicName).values().stream()
+                .filter(segment -> topicName.equals(segment.getTopicName())).count();
+    }
+
+    /** The values in the system topic of the topic's namespace by their keys, without the deleted ones. */
+    private static <T> Map<String, T> readLatestValues(SystemTopicTxnBufferSnapshotService<T> service,
+                                                       String topicName) throws Exception {
+        SystemTopicClient.Reader<T> reader = service.createReader(TopicName.get(topicName)).get(10, TimeUnit.SECONDS);
+        Map<String, T> values = new HashMap<>();
+        try {
+            while (reader.hasMoreEvents()) {
+                Message<T> message = reader.readNextAsync().get(10, TimeUnit.SECONDS);
+                try {
+                    T value = message.getValue();
+                    if (value == null) {
+                        values.remove(message.getKey());
+                    } else {
+                        values.put(message.getKey(), value);
+                    }
+                } finally {
+                    message.release();
+                }
+            }
+        } finally {
+            reader.closeAsync().get(10, TimeUnit.SECONDS);
+        }
+        return values;
     }
 
     @Test
