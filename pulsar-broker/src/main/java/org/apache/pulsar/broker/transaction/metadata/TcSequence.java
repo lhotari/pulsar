@@ -19,12 +19,13 @@
 package org.apache.pulsar.broker.transaction.metadata;
 
 /**
- * Per-tcId txnId-sequence counter. Stored at {@code /txn/tc-seq/<tcId>} and CAS-incremented
- * by the v5 TC for each {@code newTxn}. The yielded value becomes a transaction's
- * {@code leastSigBits} — monotonic per tcId so {@link org.apache.pulsar.client.api.transaction.TxnID}
- * is never reused (avoiding aborted-set key collisions in the participant-side visibility state).
+ * Per-tcId txnId-sequence counter, stored at {@code /txn/tc-seq/<tcId>}. The v5 TC reserves txnIds in blocks: a
+ * conditional update moves the counter past the block, and the TC hands out the ids of the block for {@code newTxn}
+ * as a transaction's {@code leastSigBits}. A {@link org.apache.pulsar.client.api.transaction.TxnID} is never reused
+ * (avoiding aborted-set key collisions in the participant-side visibility state). The ids can have gaps, and they are
+ * only in ascending order within the broker that hands them out.
  *
- * @param next the next {@code leastSigBits} to assign (the most recently issued value + 1)
+ * @param next the first {@code leastSigBits} that isn't reserved yet
  */
 public record TcSequence(long next) {
 }

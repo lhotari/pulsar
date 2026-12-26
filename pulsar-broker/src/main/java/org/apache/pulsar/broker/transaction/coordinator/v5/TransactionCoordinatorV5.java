@@ -36,6 +36,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.transaction.exception.coordinator.TransactionCoordinatorException;
@@ -122,6 +123,8 @@ public class TransactionCoordinatorV5 {
     private final AtomicBoolean timeoutSweepRunning = new AtomicBoolean(false);
     private final AtomicBoolean gcSweepRunning = new AtomicBoolean(false);
 
+    /** The txnIds of each partition (0..partitionCount-1). */
+    private final List<TxnIdAllocator> txnIdAllocators;
     /** Per-partition leader-election controllers, keyed by partition (0..partitionCount-1). */
     private final Map<Integer, LeaderElection<TcLeader>> elections = new ConcurrentHashMap<>();
     /** The persisted leader values for assignment watches, shared by their snapshots. */
@@ -145,6 +148,11 @@ public class TransactionCoordinatorV5 {
         this.gcRetentionMs = TimeUnit.SECONDS.toMillis(
                 config.getTransactionCoordinatorScalableTopicsGcRetentionSeconds());
         this.assignmentLeaders = pulsar.getLocalMetadataStore().getMetadataCache(TcLeader.class);
+        Duration reservationTimeout = Duration.ofSeconds(config.getMetadataStoreOperationTimeoutSeconds());
+        this.txnIdAllocators = IntStream.range(0, partitionCount)
+                .mapToObj(partition -> new TxnIdAllocator(
+                        () -> txnStore.reserveTxnSequence(partition, TxnIdAllocator.BLOCK_SIZE), reservationTimeout))
+                .toList();
     }
 
     // ---- Lifecycle --------------------------------------------------------
@@ -239,6 +247,9 @@ public class TransactionCoordinatorV5 {
     /** Stop the sweeps and release every leader-election lease. Idempotent. */
     public synchronized void close() {
         closed = true;
+        for (int partition = 0; partition < partitionCount; partition++) {
+            txnIdAllocators.get(partition).close(coordinatorNotFound(partition));
+        }
         if (cancelAssignmentMetadataListener != null) {
             cancelAssignmentMetadataListener.run();
             cancelAssignmentMetadataListener = null;
@@ -270,9 +281,16 @@ public class TransactionCoordinatorV5 {
         return election != null && election.getState() == LeaderElectionState.Leading;
     }
 
-    /** Fire every assignment-watch listener — a leader changed somewhere, so the map moved. */
+    /**
+     * Fire every assignment-watch listener — a leader changed somewhere, so the map moved. If this broker doesn't lead
+     * the partition, its reserved txnIds are dropped, and the requests that wait for one fail with an error after which
+     * the client connects again and repeats them. Runs while the election's lock is held.
+     */
     private void onElectionStateChange(int partition, LeaderElectionState state) {
         log.debug().attr("partition", partition).attr("state", state).log("v5 TC election state changed");
+        if (state != LeaderElectionState.Leading) {
+            txnIdAllocators.get(partition).reset(coordinatorNotFound(partition));
+        }
         notifyAssignmentChange();
     }
 
@@ -447,19 +465,27 @@ public class TransactionCoordinatorV5 {
     // ---- newTransaction ---------------------------------------------------
 
     /**
-     * Create a new transaction header at {@code /txn/id/<tcId>_<seq>}. The {@code leastSigBits}
-     * is drawn from the per-tcId monotonic sequence counter ({@link TxnMetadataStore#nextTxnSequence})
-     * so txnIds are never reused — the participant-side aborted-set is keyed by txnId, and reuse
-     * would break that.
+     * Create a new transaction header at {@code /txn/id/<tcId>_<seq>}. The {@code leastSigBits} comes from the
+     * partition's {@link TxnIdAllocator}, so txnIds are never reused — the participant-side aborted-set is keyed by
+     * txnId, and reuse would break that. They aren't consecutive, and a txnId of an earlier leader of the partition can
+     * be higher than one of a later leader.
      */
     public CompletableFuture<TxnID> newTransaction(TransactionCoordinatorID tcId, long timeoutInMillis,
                                                    String owner) {
-        return txnStore.nextTxnSequence(tcId.getId()).thenCompose(seq -> {
-            TxnID txnId = new TxnID(tcId.getId(), seq);
+        long partition = tcId.getId();
+        if (partition < 0 || partition >= partitionCount) {
+            return CompletableFuture.failedFuture(coordinatorNotFound(partition));
+        }
+        return txnIdAllocators.get((int) partition).nextId().thenCompose(seq -> {
+            TxnID txnId = new TxnID(partition, seq);
             TxnHeader header = new TxnHeader(TxnState.OPEN,
                     Duration.ofMillis(timeoutInMillis), Instant.now(), null, owner);
             return txnStore.createHeader(TxnIds.toKey(txnId), header).thenApply(stat -> txnId);
         });
+    }
+
+    private static CoordinatorException coordinatorNotFound(long partition) {
+        return new CoordinatorException.CoordinatorNotFoundException(TransactionCoordinatorID.get(partition));
     }
 
     /**
