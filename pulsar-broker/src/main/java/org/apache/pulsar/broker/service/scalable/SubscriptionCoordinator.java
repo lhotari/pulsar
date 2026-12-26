@@ -574,7 +574,7 @@ public class SubscriptionCoordinator {
      * next check lands at {@link #drainInitialDelay} rather than at whatever long backoff
      * we'd settled into during a quiet period.
      */
-    private synchronized void resetAndRearmDrainPoll() {
+    synchronized void resetAndRearmDrainPoll() {
         drainBackoff.reset();
         if (drainPollTask != null) {
             drainPollTask.cancel(false);
