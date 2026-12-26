@@ -27,6 +27,7 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.MultiBrokerBaseTest;
@@ -164,7 +165,8 @@ public class TopicDeleteOwnershipCheckTest extends MultiBrokerBaseTest {
                 .when(viewAfterTransfer).get(bundle);
         channel.setTableView(viewAfterTransfer);
         try {
-            assertThat(pulsar.getBrokerService().deleteTopic(topic, true)).failsWithin(Duration.ofSeconds(30));
+            assertThat(pulsar.getBrokerService().deleteTopic(topic, true)).failsWithin(Duration.ofSeconds(30))
+                    .withThrowableOfType(ExecutionException.class);
         } finally {
             channel.setTableView(view);
         }
