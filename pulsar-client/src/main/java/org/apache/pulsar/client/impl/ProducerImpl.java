@@ -947,9 +947,17 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 // Hold on to the payload until the deferred command is built; if the op is failed before
                 // that happens, recycle() releases it instead of orphaning the buffer.
                 op.pendingPayload = encryptedPayload;
-                final MessageMetadata finalMsgMetadata = msgMetadata;
-                op.rePopulate = () -> buildDeferredCommand(op, finalMsgMetadata, producerId, sequenceId,
-                        numMessages, messageId, chunkId);
+                // The chunks of a message share its metadata, and the next one sets its own chunk id and encryption
+                // parameters before this one's command is built.
+                final MessageMetadata commandMetadata =
+                        totalChunks > 1 ? new MessageMetadata().copyFrom(msgMetadata) : msgMetadata;
+                op.rePopulate = () -> {
+                    if (commandMetadata != msgMetadata && msgMetadata.hasSchemaVersion()) {
+                        // Set on the message once its schema is registered
+                        commandMetadata.setSchemaVersion(msgMetadata.getSchemaVersion());
+                    }
+                    buildDeferredCommand(op, commandMetadata, producerId, sequenceId, numMessages, messageId);
+                };
             }
             op.setNumMessagesInBatch(numMessages);
             op.setBatchSizeByte(encryptedPayload.readableBytes());
@@ -1207,13 +1215,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
      * from the same buffer; {@code recycle()} releases it when the op is failed instead.
      */
     void buildDeferredCommand(OpSendMsg op, MessageMetadata msgMetadata, long producerId, long sequenceId,
-                              int numMessages, MessageId messageId, int chunkId) {
-        if (msgMetadata.hasChunkId()) {
-            // The message metadata is shared between all chunks in a large message. We need to reset the
-            // chunk id for each call of this method. It's safe to do that because there is only 1 thread
-            // to manipulate this message metadata.
-            msgMetadata.setChunkId(chunkId);
-        }
+                              int numMessages, MessageId messageId) {
         op.cmd = sendMessage(producerId, sequenceId, numMessages, messageId, msgMetadata, op.pendingPayload);
         op.pendingPayload = null;
     }

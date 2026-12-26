@@ -1766,7 +1766,7 @@ public class ProducerImplTest {
         op.pendingPayload = payload;
 
         // First construction fails: the payload must stay with the op for the retry.
-        assertThatThrownBy(() -> producer.buildDeferredCommand(op, new MessageMetadata(), 1, 1, 1, null, -1))
+        assertThatThrownBy(() -> producer.buildDeferredCommand(op, new MessageMetadata(), 1, 1, 1, null))
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("mocked header allocation failure");
         assertEquals(payload.refCnt(), 1, "the payload must stay alive for the next resend");
@@ -1774,7 +1774,7 @@ public class ProducerImplTest {
         assertNull(op.cmd);
 
         // The resend after reconnect rebuilds from the same buffer and hands it to the command.
-        producer.buildDeferredCommand(op, new MessageMetadata(), 1, 1, 1, null, -1);
+        producer.buildDeferredCommand(op, new MessageMetadata(), 1, 1, 1, null);
         assertEquals(op.cmd, builtCmd, "the retry must rebuild the command");
         assertNull(op.pendingPayload, "the payload's ownership moved into the command");
         // Recycling the op now must not release the payload again.
