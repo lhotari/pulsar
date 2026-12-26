@@ -70,12 +70,17 @@ public class MigrationCoordinator implements AutoCloseable {
     private final Duration preparationTimeout;
     private final Duration startTimeout;
     private final long startDeadlineNanos;
+    private final MigrationBookieCheck bookieCheck;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     private static final int MAX_PENDING_OPS = 1000;
     private static final Duration DEFAULT_PREPARATION_TIMEOUT = Duration.ofSeconds(60);
     private static final Duration DEFAULT_START_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration RECOVERY_TIMEOUT = Duration.ofSeconds(10);
+
+    private static final String STATE_CHANGED_MESSAGE =
+            "The migration state was changed at the same time, for example by another start."
+                    + " Check the migration status.";
 
     private static final String FAILED_BEFORE_MESSAGE = """
             The last migration failed. Before another attempt: \
@@ -110,14 +115,24 @@ public class MigrationCoordinator implements AutoCloseable {
         this(sourceStore, targetUrl, DEFAULT_PREPARATION_TIMEOUT);
     }
 
+    @VisibleForTesting
+    static MigrationCoordinator withStartTimeout(MetadataStore sourceStore, String targetUrl, Duration startTimeout)
+            throws MetadataStoreException {
+        return withStartTimeout(sourceStore, targetUrl, startTimeout, false);
+    }
+
     /**
      * Create a coordinator for a migration that has to start within a time limit, which begins now.
      *
+     * @param brokerUsesOtherDriver whether the BookKeeper client of this broker uses another metadata driver than
+     *                              Pulsar's. Then the source must not have any bookies.
      * @throws MigrationStartTimeoutException if the target can't be reached in time
      */
     public static MigrationCoordinator withStartTimeout(MetadataStore sourceStore, String targetUrl,
-                                                        Duration startTimeout) throws MetadataStoreException {
-        return new MigrationCoordinator(sourceStore, targetUrl, DEFAULT_PREPARATION_TIMEOUT, startTimeout, null);
+                                                        Duration startTimeout, boolean brokerUsesOtherDriver)
+            throws MetadataStoreException {
+        return new MigrationCoordinator(sourceStore, targetUrl, DEFAULT_PREPARATION_TIMEOUT, startTimeout,
+                brokerUsesOtherDriver, null);
     }
 
     @VisibleForTesting
@@ -126,13 +141,19 @@ public class MigrationCoordinator implements AutoCloseable {
         this(sourceStore, targetUrl, preparationTimeout, DEFAULT_START_TIMEOUT, null);
     }
 
+    @VisibleForTesting
+    MigrationCoordinator(MetadataStore sourceStore, String targetUrl, Duration preparationTimeout,
+                         Duration startTimeout, AsyncOxiaClient oxiaClient) throws MetadataStoreException {
+        this(sourceStore, targetUrl, preparationTimeout, startTimeout, false, oxiaClient);
+    }
+
     /**
      * @param oxiaClient the Oxia client for the target store, or {@code null} to create one from {@code targetUrl}.
      *                   The coordinator takes ownership of the client and closes it in {@link #close()}.
      */
-    @VisibleForTesting
-    MigrationCoordinator(MetadataStore sourceStore, String targetUrl, Duration preparationTimeout,
-                         Duration startTimeout, AsyncOxiaClient oxiaClient) throws MetadataStoreException {
+    private MigrationCoordinator(MetadataStore sourceStore, String targetUrl, Duration preparationTimeout,
+                                 Duration startTimeout, boolean brokerUsesOtherDriver,
+                                 AsyncOxiaClient oxiaClient) throws MetadataStoreException {
         // Work on the source store directly: a DualMetadataStore rejects writes while the migration is in progress, and
         // the coordinator has to keep updating the migration state
         this.dualStore = sourceStore instanceof DualMetadataStore store ? store : null;
@@ -150,6 +171,7 @@ public class MigrationCoordinator implements AutoCloseable {
         if (oxiaClient != null) {
             this.oxiaResources = null;
             this.oxiaClient = oxiaClient;
+            this.bookieCheck = new MigrationBookieCheck(this.sourceStore, oxiaClient, brokerUsesOtherDriver);
             return;
         }
         this.oxiaResources = SharedResources.builder().build();
@@ -162,6 +184,7 @@ public class MigrationCoordinator implements AutoCloseable {
             }
             throw t;
         }
+        this.bookieCheck = new MigrationBookieCheck(this.sourceStore, this.oxiaClient, brokerUsesOtherDriver);
     }
 
     /**
@@ -211,7 +234,10 @@ public class MigrationCoordinator implements AutoCloseable {
         onStarted.run();
 
         // 2. Wait for participants to prepare
-        version = runStep(version, this::waitForPreparation, MigrationPhase.COPYING);
+        version = runStep(version, () -> {
+            waitForPreparation();
+            bookieCheck.checkRegisteredInTarget();
+        }, MigrationPhase.COPYING);
 
         // 3. Copy persistent data and set state to completed
         runStep(version, this::copyPersistentData, MigrationPhase.COMPLETED);
@@ -250,6 +276,8 @@ public class MigrationCoordinator implements AutoCloseable {
                         + " source metadata store, such as brokers and bookies, before another attempt.");
             }
 
+            checkBookies(expectedVersion.get());
+
             // Check the target between the read of the state and the write on its version. Another attempt that writes
             // to the target meanwhile also changes the state, so this one is refused then.
             checkTargetIsEmpty();
@@ -260,16 +288,32 @@ public class MigrationCoordinator implements AutoCloseable {
             return writePhase(MigrationPhase.PREPARATION, expectedVersion).get().getVersion();
         } catch (MetadataStoreException e) {
             throw e;
+        } catch (TimeoutException e) {
+            throw new MigrationStartTimeoutException(startTimeout);
         } catch (ExecutionException e) {
             if (e.getCause() instanceof MetadataStoreException.BadVersionException) {
                 // It can also be this coordinator's own write, if the source store repeated it after a lost response
-                throw new MigrationRefusedException(
-                        "The migration state was changed at the same time, for example by another start."
-                                + " Check the migration status.");
+                throw new MigrationRefusedException(STATE_CHANGED_MESSAGE);
             }
             throw new MetadataStoreException(e);
         } catch (Exception e) {
             throw new MetadataStoreException(e);
+        }
+    }
+
+    private void checkBookies(long stateVersion) throws ExecutionException, InterruptedException, TimeoutException,
+            MetadataStoreException {
+        try {
+            bookieCheck.checkBeforeStart(startDeadlineNanos);
+        } catch (MigrationRefusedException e) {
+            // In another migration that has started meanwhile, the participants disappear when they are prepared
+            awaitBeforeStart(sourceStore.sync(MigrationState.MIGRATION_FLAG_PATH));
+            long currentVersion = awaitBeforeStart(sourceStore.get(MigrationState.MIGRATION_FLAG_PATH))
+                    .map(state -> state.getStat().getVersion()).orElse(-1L);
+            if (currentVersion != stateVersion) {
+                throw new MigrationRefusedException(STATE_CHANGED_MESSAGE);
+            }
+            throw e;
         }
     }
 

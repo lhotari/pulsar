@@ -28,6 +28,7 @@ import io.oxia.testcontainers.OxiaContainer;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -39,9 +40,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import lombok.Cleanup;
+import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.meta.zk.ZKMetadataClientDriver;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.admin.v2.MetadataMigration;
+import org.apache.pulsar.broker.storage.BookkeeperManagedLedgerStorageClass;
+import org.apache.pulsar.broker.storage.ManagedLedgerStorage;
 import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.policies.data.ErrorData;
@@ -51,6 +56,7 @@ import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option;
+import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
 import org.awaitility.Awaitility;
@@ -98,6 +104,7 @@ public class MetadataMigrationConcurrentStartTest {
         @Cleanup("shutdownNow")
         ExecutorService executor = Executors.newCachedThreadPool();
         PulsarService pulsar = mock(PulsarService.class);
+        when(pulsar.getManagedLedgerStorage()).thenReturn(mock(ManagedLedgerStorage.class));
         when(pulsar.getLocalMetadataStore()).thenReturn(store);
         when(pulsar.getConfiguration()).thenReturn(new ServiceConfiguration());
         when(pulsar.getConfig()).thenReturn(new ServiceConfiguration());
@@ -126,6 +133,35 @@ public class MetadataMigrationConcurrentStartTest {
         assertThat(readPhase(sourceStore)).isEqualTo(MigrationPhase.COMPLETED);
     }
 
+    @Test(timeOut = 120000)
+    public void testBrokerWithOtherBookKeeperDriver() throws Exception {
+        @Cleanup
+        OxiaContainer server = OxiaTestServer.start(1);
+        @Cleanup
+        SourceStore sourceStore = new SourceStore();
+        @Cleanup
+        DualMetadataStore store = new DualMetadataStore(sourceStore, MetadataStoreConfig.builder().build());
+        store.put("/ledgers/available/bookie", new byte[0], Optional.empty(), EnumSet.of(CreateOption.Ephemeral)).get();
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newCachedThreadPool();
+        PulsarService pulsar = mock(PulsarService.class);
+        when(pulsar.getManagedLedgerStorage()).thenReturn(mock(ManagedLedgerStorage.class));
+        ServiceConfiguration conf = new ServiceConfiguration();
+        BookkeeperManagedLedgerStorageClass storageClass = mock(BookkeeperManagedLedgerStorageClass.class);
+        BookKeeper bookKeeper = mock(BookKeeper.class);
+        when(pulsar.getManagedLedgerStorage().getDefaultStorageClass()).thenReturn(storageClass);
+        when(storageClass.getBookKeeperClient()).thenReturn(bookKeeper);
+        when(bookKeeper.getMetadataClientDriver()).thenReturn(new ZKMetadataClientDriver());
+        when(pulsar.getLocalMetadataStore()).thenReturn(store);
+        when(pulsar.getConfiguration()).thenReturn(conf);
+        when(pulsar.getConfig()).thenReturn(conf);
+        when(pulsar.getMetadataMigrationExecutor()).thenReturn(executor);
+
+        assertRefused(start(pulsar, "oxia://" + server.getServiceAddress()),
+                "The BookKeeper client of this broker doesn't use Pulsar's metadata driver");
+        assertThat(sourceStore.get(MigrationState.MIGRATION_FLAG_PATH).get()).isEmpty();
+    }
+
     /** After a failure, the state has to be set back and the broker has to be restarted. */
     @Test(timeOut = 120000)
     public void testStartAfterFailure() throws Exception {
@@ -137,6 +173,7 @@ public class MetadataMigrationConcurrentStartTest {
         @Cleanup("shutdownNow")
         ExecutorService executor = Executors.newCachedThreadPool();
         PulsarService pulsar = mock(PulsarService.class);
+        when(pulsar.getManagedLedgerStorage()).thenReturn(mock(ManagedLedgerStorage.class));
         when(pulsar.getConfiguration()).thenReturn(new ServiceConfiguration());
         when(pulsar.getConfig()).thenReturn(new ServiceConfiguration());
         when(pulsar.getMetadataMigrationExecutor()).thenReturn(executor);
