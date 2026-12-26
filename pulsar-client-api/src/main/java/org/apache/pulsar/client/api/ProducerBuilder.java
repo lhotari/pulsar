@@ -187,8 +187,8 @@ public interface ProducerBuilder<T> extends Cloneable {
      * <p>What a limit above 0 counts for a chunked message ({@link #enableChunking(boolean)}) depends on
      * {@link #blockIfQueueFull(boolean)}: without it, each chunk counts as a message, and a message with more chunks
      * than {@code maxPendingMessages} can't be sent. With it, the whole message counts as one, whatever its number of
-     * chunks. With a value of 10, ten large messages can then be pending with all their chunks. To bound the memory of
-     * large messages, use the client memory limit, which counts each message with its full size.
+     * chunks. With a value of 10, ten large messages can then be pending with all their chunks, so this setting doesn't
+     * bound their memory. Use the client memory limit for that: it counts each message with its full size.
      *
      * @param maxPendingMessages
      *            the max size of the pending messages queue for the producer
