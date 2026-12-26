@@ -43,6 +43,9 @@ workloads:
       producer:
         ioThreads: 4
         listenerThreads: 4
+        # One thread that sends for all gateways limits the scalable topic more than its control, since a send costs the
+        # V5 client more CPU. The scenarios that extend this one have the same four.
+        sendThreads: 4
         # Each device's messages go to the partition with the index of the segment that they would go to
         keyRouting: segmentRanges
     applications:

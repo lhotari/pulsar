@@ -480,6 +480,10 @@ comparable, which the scenarios inherit:
   topic, segments have several when there are fewer than 4, and the producers then batch the messages of each bucket
   separately and several stream consumers share a segment, neither of which a partition has.
 - `topicStats` samples both in the same way, see [Stats and layout](#stats-and-layout).
+- Without a rate limit, `gateways.producer.sendThreads: 4` sends from four threads. A send costs the V5 client more CPU
+  than the v4 one, so a single thread that sends for all the gateways limits the segments more than the partitions, and
+  the comparison then shows the load generator's limit. Results of these four scenarios from before they had the setting,
+  with one thread, aren't comparable. The pair at 5,000 msg/s keeps one thread.
 
 Run both with the same segments and
 partitions, consumer type and payload:
