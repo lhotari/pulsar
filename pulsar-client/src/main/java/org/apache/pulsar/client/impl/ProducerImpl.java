@@ -138,8 +138,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     private volatile long producerDeadline = 0; // gets set on first successful connection
 
     private final BatchMessageContainerBase batchMessageContainer;
-    // Sends that failed during a flush, see deferFailedSends(). Guarded by this producer's lock, as are the next two.
+    // Sends that failed during a flush, see completeFailedSends(). This and the next two are guarded by the lock.
     private ArrayDeque<Runnable> failedSends;
+    // Set for the duration of a flush. The flush restores it itself, before any call that could fail
     private boolean deferringFailedSends;
     // The sends whose callbacks are running, innermost first: a callback can send again and fail further sends
     private CompletingSends completingSends;
@@ -727,7 +728,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                     return;
                 }
                 synchronized (this) {
-                    final boolean alreadyDeferring = deferFailedSends();
+                    final boolean alreadyDeferring = deferringFailedSends;
+                    deferringFailedSends = true;
                     try {
                         // Update the message metadata before computing the payload chunk size
                         // to avoid a large message cannot be split into chunks.
@@ -777,7 +779,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         }
                         readStartIndex = ((chunkId + 1) * payloadChunkSize);
                     } finally {
-                        completeFailedSends(alreadyDeferring);
+                        deferringFailedSends = alreadyDeferring;
+                        completeFailedSends();
                     }
                 }
             }
@@ -2864,7 +2867,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     public CompletableFuture<Void> flushAsync() {
         final LastSendFutureWrapper lastSend;
         synchronized (ProducerImpl.this) {
-            final boolean alreadyDeferring = deferFailedSends();
+            final boolean alreadyDeferring = deferringFailedSends;
+            deferringFailedSends = true;
             try {
                 if (isBatchMessagingEnabled()) {
                     batchMessageAndSend(false);
@@ -2876,7 +2880,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 // A callback of a failed send can send and flush again. This flush doesn't wait for that.
                 lastSend = this.lastSendFutureWrapper;
             } finally {
-                completeFailedSends(alreadyDeferring);
+                deferringFailedSends = alreadyDeferring;
+                completeFailedSends();
             }
         }
 
@@ -2887,11 +2892,13 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     protected void triggerFlush() {
         if (isBatchMessagingEnabled()) {
             synchronized (ProducerImpl.this) {
-                final boolean alreadyDeferring = deferFailedSends();
+                final boolean alreadyDeferring = deferringFailedSends;
+                deferringFailedSends = true;
                 try {
                     batchMessageAndSend(false);
                 } finally {
-                    completeFailedSends(alreadyDeferring);
+                    deferringFailedSends = alreadyDeferring;
+                    completeFailedSends();
                 }
             }
         }
@@ -2931,11 +2938,13 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             lastBatchSendNanoTime = System.nanoTime();
             scheduleBatchFlushTask(conf.getBatchingMaxPublishDelayMicros());
         } else {
-            final boolean alreadyDeferring = deferFailedSends();
+            final boolean alreadyDeferring = deferringFailedSends;
+            deferringFailedSends = true;
             try {
                 batchMessageAndSend(true);
             } finally {
-                completeFailedSends(alreadyDeferring);
+                deferringFailedSends = alreadyDeferring;
+                completeFailedSends();
             }
         }
     }
@@ -3038,26 +3047,14 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     }
 
     /**
-     * Until {@link #completeFailedSends(boolean)}, the operations that fail in {@link #processOpSendMsg} are only
+     * Completes the sends that failed during a flush, at the end of the synchronized block that covers the flush.
+     * While {@link #deferringFailedSends} is set, the operations that fail in {@link #processOpSendMsg} are only
      * collected. A send's callback is application code and can send again. Its message must find the batch container
      * empty or complete, and must not get ahead of a message that already has its sequence ID: neither of the other
-     * operations of the flush, nor of the message that caused it. Call this and complete the sends in the same
-     * synchronized block, which covers the whole flush.
-     *
-     * @return whether the failed sends were already collected, to be passed to {@link #completeFailedSends(boolean)}
+     * operations of the flush, nor of the message that caused it.
      */
-    private boolean deferFailedSends() {
-        final boolean alreadyDeferring = deferringFailedSends;
-        deferringFailedSends = true;
-        return alreadyDeferring;
-    }
-
-    private void completeFailedSends(boolean alreadyDeferring) {
-        if (alreadyDeferring) {
-            return;
-        }
-        deferringFailedSends = false;
-        if (failedSends != null) {
+    private void completeFailedSends() {
+        if (!deferringFailedSends && failedSends != null) {
             final ArrayDeque<Runnable> sends = failedSends;
             failedSends = null;
             completeSends(sends);
@@ -3093,7 +3090,10 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         }
     }
 
-    /** Completes what is left when a callback closes the producer: the close must not finish before these sends. */
+    /**
+     * Completes the other detached operations and batches when a callback closes the producer, before the close ends.
+     * It can't reach the messages of the batch whose callbacks are running: they are completed after the callback.
+     */
     private static void completeRemainingSends(CompletingSends completing) {
         if (completing != null) {
             completeRemainingSends(completing.outer());
