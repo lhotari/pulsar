@@ -1351,7 +1351,12 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 if (semaphore.isPresent()) {
                     semaphore.get().acquire();
                 }
-                client.getMemoryLimitController().reserveMemory(payloadSize);
+                try {
+                    client.getMemoryLimitController().reserveMemory(payloadSize);
+                } catch (InterruptedException e) {
+                    semaphore.ifPresent(Semaphore::release);
+                    throw e;
+                }
             } else {
                 if (!semaphore.map(Semaphore::tryAcquire).orElse(true)) {
                     pendingQueueFullCounter.incrementAndGet();
