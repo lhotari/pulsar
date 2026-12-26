@@ -145,7 +145,7 @@ public class ScalableTopicControllerFailoverTest {
         ScalableTopicController leader = broker1.newController();
         leader.initialize().get();
         leader.registerConsumer("sub", "consumer-1", 1L, ScalableConsumerType.STREAM,
-                mock(TransportCnx.class)).get();
+                activeCnx()).get();
         ScalableTopicController follower = broker2.newController();
         follower.initialize().get();
         assertThat(follower.isLeader()).as("broker 2, following broker 1").isFalse();
@@ -166,7 +166,7 @@ public class ScalableTopicControllerFailoverTest {
         // consumer-1 is restored from its persisted session: it keeps one of the two segments it can be
         // assigned until the sealed segment drains, and consumer-2 gets the other one.
         ConsumerAssignment assignment = follower.registerConsumer("sub", "consumer-2", 2L,
-                ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+                ScalableConsumerType.STREAM, activeCnx()).get();
         assertThat(assignment.assignedSegments())
                 .as("segments assigned to consumer-2 next to the restored consumer-1")
                 .hasSize(1);
@@ -192,7 +192,7 @@ public class ScalableTopicControllerFailoverTest {
             assertThat(first.isLeader()).as("broker 1, which lost the controller lock").isFalse();
         });
         assertThatThrownBy(() -> first.registerConsumer("sub", "consumer-1", 1L,
-                ScalableConsumerType.STREAM, mock(TransportCnx.class)))
+                ScalableConsumerType.STREAM, activeCnx()))
                 .hasMessageContaining("not the leader");
     }
 
@@ -469,7 +469,7 @@ public class ScalableTopicControllerFailoverTest {
     public void testConsumersOfADeposedLeaderSubscribeAgainWithTheNewOne() throws Exception {
         ScalableTopicController first = broker1.newController();
         first.initialize().get();
-        TransportCnx cnx1 = mock(TransportCnx.class);
+        TransportCnx cnx1 = activeCnx();
         first.registerConsumer("sub", "consumer-1", 1L, ScalableConsumerType.STREAM, cnx1).get();
         ScalableTopicController second = broker2.newController();
         second.initialize().get();
@@ -478,7 +478,7 @@ public class ScalableTopicControllerFailoverTest {
 
         Awaitility.await().untilAsserted(() -> verify(cnx1).closeScalableConsumerSession(1L));
         Awaitility.await().until(second::isLeader);
-        TransportCnx cnx2 = mock(TransportCnx.class);
+        TransportCnx cnx2 = activeCnx();
         ConsumerAssignment assignment = second.registerConsumer("sub", "consumer-1", 2L,
                 ScalableConsumerType.STREAM, cnx2).get();
         assertThat(assignment.assignedSegments()).as("segments assigned to consumer-1").hasSize(SEGMENTS);
@@ -497,7 +497,7 @@ public class ScalableTopicControllerFailoverTest {
     public void testConsumersSubscribeAgainAfterALeadershipBlip() throws Exception {
         ScalableTopicController controller = broker1.newController();
         controller.initialize().get();
-        TransportCnx cnx = mock(TransportCnx.class);
+        TransportCnx cnx = activeCnx();
         controller.registerConsumer("sub", "consumer-1", 1L, ScalableConsumerType.STREAM, cnx).get();
         ScalableTopicController other = broker2.newController();
         other.initialize().get();
@@ -509,7 +509,7 @@ public class ScalableTopicControllerFailoverTest {
 
         verify(cnx).closeScalableConsumerSession(1L);
         ConsumerAssignment assignment = controller.registerConsumer("sub", "consumer-1", 2L,
-                ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+                ScalableConsumerType.STREAM, activeCnx()).get();
         assertThat(assignment.assignedSegments()).as("segments assigned to consumer-1").hasSize(SEGMENTS);
         assertThat(broker1.resources.listConsumersAsync(topic, "sub").get())
                 .as("registered consumers").containsExactly("consumer-1");
@@ -685,5 +685,11 @@ public class ScalableTopicControllerFailoverTest {
             store.close();
             scheduler.shutdownNow();
         }
+    }
+
+    private static TransportCnx activeCnx() {
+        TransportCnx cnx = mock(TransportCnx.class);
+        when(cnx.isActive()).thenReturn(true);
+        return cnx;
     }
 }

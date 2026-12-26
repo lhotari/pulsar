@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service.scalable;
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
 import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
+import jakarta.ws.rs.core.Response;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -47,6 +48,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 import lombok.Getter;
@@ -58,9 +60,11 @@ import org.apache.pulsar.broker.resources.ScalableTopicMetadata.PendingLayoutTra
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.AbstractReplicator;
 import org.apache.pulsar.broker.service.BrokerService;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
@@ -2002,6 +2006,12 @@ public class ScalableTopicController {
     private CompletableFuture<ConsumerAssignment> registerConsumerInOrder(
             String subscription, String consumerName, long consumerId, ScalableConsumerType consumerType,
             TransportCnx cnx) {
+        if (!cnx.isActive()) {
+            // It closed while the subscribe was authorized. Its close has been reported already, so nothing would end
+            // this registration, and the consumer may have registered again on another connection.
+            return CompletableFuture.failedFuture(new BrokerServiceException.ConnectionClosedException(
+                    "The connection of consumer " + consumerName + " closed before it was registered"));
+        }
         SubscriptionCoordinator coordinator;
         synchronized (this) {
             // Under the monitor: stopping to serve in between would miss the coordinator.
@@ -2036,14 +2046,14 @@ public class ScalableTopicController {
      * persisted session entry and rebalances remaining consumers.
      */
     public CompletableFuture<Void> unregisterConsumer(String subscription, String consumerName,
-                                                      long consumerId) {
+                                                      long consumerId, TransportCnx cnx) {
         checkLeader();
         return serializeSessionChange(() -> {
             SubscriptionCoordinator coordinator = subscriptions.get(subscription);
             if (coordinator == null) {
                 return CompletableFuture.completedFuture(null);
             }
-            return coordinator.unregisterConsumer(consumerName, consumerId)
+            return coordinator.unregisterConsumer(consumerName, consumerId, cnx)
                     .thenCompose(__ -> retireEmptyCoordinator(subscription, coordinator));
         });
     }
@@ -2106,8 +2116,8 @@ public class ScalableTopicController {
      */
     public CompletableFuture<Void> createSubscription(String subscription,
             org.apache.pulsar.broker.resources.SubscriptionType type) {
-        checkLeader();
-        return serializeSubscriptionMutation(() -> resources.createSubscriptionAsync(topicName, subscription, type)
+        return serializeSubscriptionMutation(operationTerm -> resources
+                .createSubscriptionAsync(topicName, subscription, type)
                 .exceptionally(ex -> {
                     Throwable cause = org.apache.pulsar.common.util.FutureUtil.unwrapCompletionException(ex);
                     if (cause instanceof org.apache.pulsar.metadata.api.MetadataStoreException.AlreadyExistsException) {
@@ -2119,41 +2129,139 @@ public class ScalableTopicController {
     }
 
     /**
-     * Delete a subscription from the scalable topic. Unregisters any in-memory consumers on
-     * this leader, deletes the persisted {@code SubscriptionMetadata} (and all its consumer
-     * registration children), and removes the subscription from every segment topic.
+     * Delete a subscription from the scalable topic. Removes the subscription from every segment
+     * topic, unregisters its disconnected consumers on this leader, and deletes the persisted
+     * {@code SubscriptionMetadata} (and all its consumer registration children).
+     *
+     * <p>First, it checks for connected consumers: the registered ones, and those attached to a segment. If it finds
+     * one, it fails with {@code 412 Precondition Failed}. If the check fails, so does the delete. This attempt hasn't
+     * started to delete then. A registered consumer that has lost its connection or asked to leave doesn't count,
+     * nor does one restored after a change of the leader, until it registers again.
+     *
+     * <p>A segment topic or a segment's subscription that doesn't exist counts as deleted. Any other failure of a
+     * segment fails the delete once the other segments are done. The subscription may then be partly deleted: on a
+     * segment without its cursor, a consumer starts at its initial position. The subscription's record, if it has one,
+     * is kept until all segments are done, so that the delete can be repeated.
+     *
+     * <p>It doesn't prevent consumers from attaching meanwhile. One that attaches after the check can make its
+     * segment refuse the delete, or create the subscription again on a segment that is done. The checks of the
+     * leadership between the steps aren't atomic with them either.
      */
     public CompletableFuture<Void> deleteSubscription(String subscription) {
-        checkLeader();
-        return serializeSubscriptionMutation(() -> {
-            // Remove in-memory coordinator first so no new consumers attach during teardown.
-            SubscriptionCoordinator coordinator = subscriptions.remove(subscription);
-            CompletableFuture<Void> coordinatorClosed = coordinator == null
-                    ? CompletableFuture.completedFuture(null) : dropAllConsumers(coordinator);
-            return coordinatorClosed
-                    .thenCompose(__ -> resources.deleteSubscriptionAsync(topicName, subscription))
-                    .thenCompose(__ -> deleteSubscriptionOnAllSegments(subscription));
+        return serializeSubscriptionMutation(operationTerm -> {
+            SegmentLayout layout = currentLayout;
+            SubscriptionCoordinator coordinator = subscriptions.get(subscription);
+            // Consumers can't register while this runs, so checking the sessions once is enough.
+            checkNoConnectedSessions(coordinator, subscription);
+            return checkNoConsumersOnSegments(layout, subscription)
+                    .thenCompose(__ -> {
+                        // The next leader may have changed the layout, and registered consumers.
+                        checkCurrentTerm(operationTerm);
+                        return deleteSubscriptionWithoutConsumers(layout, subscription, coordinator, operationTerm);
+                    });
         });
     }
 
+    private CompletableFuture<Void> deleteSubscriptionWithoutConsumers(SegmentLayout layout, String subscription,
+            SubscriptionCoordinator coordinator, long operationTerm) {
+        return deleteSubscriptionOnAllSegments(layout, subscription)
+                .thenCompose(__ -> {
+                    checkCurrentTerm(operationTerm);
+                    if (coordinator != null && subscriptions.remove(subscription, coordinator)) {
+                        // Its grace timers must not remove a consumer that registers again with the same name.
+                        coordinator.close();
+                    }
+                    // Deletes the consumer registrations too.
+                    return resources.deleteSubscriptionAsync(topicName, subscription);
+                })
+                .exceptionally(ex -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    String message = "Subscription " + subscription + " of " + topicName + " may be partly deleted,"
+                            + " stop its consumers and repeat the delete: " + cause.getMessage();
+                    // Always a server error: 412 tells the caller that this attempt hasn't deleted anything.
+                    throw FutureUtil.wrapToCompletionException(new PulsarAdminException(message, cause, message,
+                            Response.Status.INTERNAL_SERVER_ERROR.getStatusCode()));
+                });
+    }
+
+    private void checkCurrentTerm(long operationTerm) {
+        if (!isCurrentTerm(operationTerm)) {
+            throw new IllegalStateException("Lost scalable topic leadership: " + topicName);
+        }
+    }
+
+    /**
+     * Fails if a registered consumer is connected. The segments can't tell: they have no consumer of a CHECKPOINT
+     * group, nor of a STREAM member without a segment.
+     */
+    private void checkNoConnectedSessions(SubscriptionCoordinator coordinator, String subscription) {
+        if (coordinator == null) {
+            return;
+        }
+        for (ConsumerSession session : coordinator.getConsumers()) {
+            if (session.isInUse()) {
+                throw new RestException(Response.Status.PRECONDITION_FAILED, "Subscription " + subscription + " of "
+                        + topicName + " has the connected consumer " + session.getConsumerName());
+            }
+        }
+    }
+
+    /**
+     * Fails if a consumer is attached to the subscription on any segment. The sessions of this controller can't tell:
+     * QUEUE consumers don't register.
+     */
+    private CompletableFuture<Void> checkNoConsumersOnSegments(SegmentLayout layout, String subscription) {
+        CompletableFuture<?>[] futures = layout.getAllSegments().values().stream()
+                .map(segment -> fetchStatsOfExistingSegment(segment)
+                        .thenAccept(stats -> {
+                            SegmentTopicStats.SubscriptionStats sub =
+                                    stats == null ? null : stats.getSubscriptions().get(subscription);
+                            if (sub != null && !sub.getConsumers().isEmpty()) {
+                                throw new RestException(Response.Status.PRECONDITION_FAILED,
+                                        "Subscription " + subscription + " has active consumers on segment "
+                                                + segment.segmentId() + " of " + topicName);
+                            }
+                        }))
+                .toArray(CompletableFuture[]::new);
+        return CompletableFuture.allOf(futures);
+    }
+
+    /**
+     * The stats of a segment, or {@code null} if its managed ledger doesn't exist. A segment that isn't found can
+     * still exist: its owner may use an old cached layout, or this broker an old cached absence of the topic.
+     */
+    private CompletableFuture<SegmentTopicStats> fetchStatsOfExistingSegment(SegmentInfo segment) {
+        return fetchSegmentStats(segment)
+                .exceptionally(ex -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (cause instanceof PulsarAdminException.NotFoundException) {
+                        return null;
+                    }
+                    throw FutureUtil.wrapToCompletionException(cause);
+                })
+                .thenCompose(stats -> stats != null ? CompletableFuture.completedFuture(stats)
+                        : segmentDurableSubscriptions(segment).thenApply(durable -> {
+                            if (durable.isPresent()) {
+                                throw new RestException(Response.Status.INTERNAL_SERVER_ERROR,
+                                        "Segment " + segment.segmentId() + " of " + topicName
+                                                + " exists, but its owner didn't find it");
+                            }
+                            return null;
+                        }));
+    }
+
     /** New subscriptions must see either all predecessors or all successors of a transition. */
-    private CompletableFuture<Void> serializeSubscriptionMutation(Supplier<CompletableFuture<Void>> action) {
+    private CompletableFuture<Void> serializeSubscriptionMutation(LongFunction<CompletableFuture<Void>> action) {
         long operationTerm;
         synchronized (this) {
+            // Together: a leadership lost in between would give the operation the term of a follower.
+            checkLeader();
             operationTerm = term;
         }
         return layoutMutations.sequential(() -> recoverPendingLayoutTransition(operationTerm)
-                        .thenCompose(__ -> FutureUtil.supplySafely(action))
+                        .thenCompose(__ -> FutureUtil.supplySafely(() -> action.apply(operationTerm)))
                         .thenApply(__ -> currentLayout))
                 .thenApply(__ -> null);
-    }
-
-    private CompletableFuture<Void> dropAllConsumers(SubscriptionCoordinator coordinator) {
-        CompletableFuture<?>[] futures = coordinator.getConsumers().stream()
-                .map(session -> coordinator.unregisterConsumer(
-                        session.getConsumerName(), session.getConsumerId()))
-                .toArray(CompletableFuture[]::new);
-        return CompletableFuture.allOf(futures);
     }
 
     private CompletableFuture<Void> createSubscriptionOnActiveSegments(String subscription) {
@@ -2163,10 +2271,10 @@ public class ScalableTopicController {
         return CompletableFuture.allOf(futures);
     }
 
-    private CompletableFuture<Void> deleteSubscriptionOnAllSegments(String subscription) {
+    private CompletableFuture<Void> deleteSubscriptionOnAllSegments(SegmentLayout layout, String subscription) {
         // Delete from every segment in the DAG, including sealed ones, so catch-up readers
         // aren't left with orphaned cursors.
-        CompletableFuture<?>[] futures = currentLayout.getAllSegments().values().stream()
+        CompletableFuture<?>[] futures = layout.getAllSegments().values().stream()
                 .map(segment -> deleteSubscriptionOnSegment(segment, subscription))
                 .toArray(CompletableFuture[]::new);
         return CompletableFuture.allOf(futures);
@@ -2317,7 +2425,7 @@ public class ScalableTopicController {
                         log.warn().attr("subscription", subscription)
                                 .attr("segment", segmentTopicName).exceptionMessage(cause)
                                 .log("Failed to delete subscription from segment");
-                        return null;
+                        throw FutureUtil.wrapToCompletionException(cause);
                     });
         } catch (PulsarServerException e) {
             return CompletableFuture.failedFuture(e);

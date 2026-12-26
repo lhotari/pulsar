@@ -379,8 +379,21 @@ public interface ScalableTopics {
                                                      ScalableSubscriptionType type);
 
     /**
-     * Delete a subscription from a scalable topic. Unregisters all consumers and removes
-     * the subscription from every segment topic.
+     * Delete a subscription from a scalable topic. Removes the subscription from every segment topic and
+     * unregisters its disconnected consumers.
+     *
+     * <p>Stop the consumers of the subscription first. A consumer that attaches meanwhile can make
+     * the call fail, or create the subscription again.
+     *
+     * <p>The broker first checks for connected consumers of any type. If it finds one, the call
+     * fails with {@link PulsarAdminException.PreconditionFailedException}, and this request hasn't
+     * started to delete. After any other failure, the subscription may be partly deleted. A consumer
+     * that uses it can then get messages again or miss some. Repeat the call in this case.
+     *
+     * <p>A subscription that doesn't exist counts as deleted. Stream and checkpoint consumers that have
+     * lost their connection don't make the call fail. They are unregistered. The same goes
+     * for connected ones that haven't registered again yet after the topic's controller has moved to
+     * another broker.
      *
      * @param topic        Topic name in the format "tenant/namespace/topic"
      * @param subscription Name of the subscription to delete

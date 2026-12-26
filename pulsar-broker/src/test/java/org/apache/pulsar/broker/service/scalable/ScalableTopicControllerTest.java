@@ -65,6 +65,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -78,10 +80,12 @@ import org.apache.pulsar.broker.resources.SubscriptionMetadata;
 import org.apache.pulsar.broker.resources.SubscriptionType;
 import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.broker.service.TransportCnx;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.ScalableTopics;
@@ -106,6 +110,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.coordination.CoordinationService;
+import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
@@ -697,8 +702,8 @@ public class ScalableTopicControllerTest {
         assertThrows(IllegalStateException.class, () -> controller.deleteSubscription("sub"));
         assertThrows(IllegalStateException.class,
                 () -> controller.registerConsumer(
-                        "sub", "c1", 1L, ScalableConsumerType.STREAM, mock(TransportCnx.class)));
-        assertThrows(IllegalStateException.class, () -> controller.unregisterConsumer("sub", "c1", 1L));
+                        "sub", "c1", 1L, ScalableConsumerType.STREAM, activeCnx()));
+        assertThrows(IllegalStateException.class, () -> controller.unregisterConsumer("sub", "c1", 1L, activeCnx()));
     }
 
     // --- Consumer registration ---
@@ -707,7 +712,7 @@ public class ScalableTopicControllerTest {
     public void testRegisterConsumerPersistsAndAssigns() throws Exception {
         controller.initialize().get();
         ConsumerAssignment assignment = controller.registerConsumer(
-                "sub-a", "c1", 1L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+                "sub-a", "c1", 1L, ScalableConsumerType.STREAM, activeCnx()).get();
 
         assertEquals(assignment.assignedSegments().size(), INITIAL_SEGMENTS,
                 "single consumer owns all active segments");
@@ -747,7 +752,7 @@ public class ScalableTopicControllerTest {
                 .thenReturn(CompletableFuture.completedFuture(1L))
                 .thenReturn(CompletableFuture.completedFuture(0L));
 
-        controller.registerConsumer("sub", "c1", 1L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+        controller.registerConsumer("sub", "c1", 1L, ScalableConsumerType.STREAM, activeCnx()).get();
         // Falling backlog still backs off to the cap. Observing zero resets the next delay.
         long[] expectedDelaysMs = {3000, 6000, 8000, 8000, 3000};
         for (int i = 0; i < expectedDelaysMs.length; i++) {
@@ -764,7 +769,7 @@ public class ScalableTopicControllerTest {
         controller.initialize().get();
         for (String subscription : List.of(".", "..")) {
             assertThat(controller.registerConsumer(subscription, "c1", 1L, ScalableConsumerType.STREAM,
-                    mock(TransportCnx.class)))
+                    activeCnx()))
                     .failsWithin(Duration.ofSeconds(10))
                     .withThrowableOfType(ExecutionException.class)
                     .withCauseInstanceOf(IllegalArgumentException.class);
@@ -776,10 +781,10 @@ public class ScalableTopicControllerTest {
     public void testRegisterConsumerReconnectDoesNotDuplicate() throws Exception {
         controller.initialize().get();
         controller.registerConsumer(
-                "sub-a", "c1", 1L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+                "sub-a", "c1", 1L, ScalableConsumerType.STREAM, activeCnx()).get();
         // Reconnect: same name, new consumerId.
         ConsumerAssignment assignment = controller.registerConsumer(
-                "sub-a", "c1", 99L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+                "sub-a", "c1", 99L, ScalableConsumerType.STREAM, activeCnx()).get();
 
         assertEquals(assignment.assignedSegments().size(), INITIAL_SEGMENTS);
         // Still just one persisted registration.
@@ -802,7 +807,7 @@ public class ScalableTopicControllerTest {
         try {
             restored.initialize().get();
             ConsumerAssignment assignment = restored.registerConsumer("group", "member-1", 1L,
-                    ScalableConsumerType.CHECKPOINT, mock(TransportCnx.class)).get();
+                    ScalableConsumerType.CHECKPOINT, activeCnx()).get();
 
             assertEquals(assignment.assignedSegments().size(), 1);
             assertTrue(assignment.assignedSegments().get(0).bucketRanges().isEmpty(),
@@ -815,11 +820,12 @@ public class ScalableTopicControllerTest {
     @Test
     public void testUnregisterConsumerDeletesPersistedEntry() throws Exception {
         controller.initialize().get();
-        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
-        controller.registerConsumer("sub-a", "c2", 2L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+        TransportCnx cnx = activeCnx();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, cnx).get();
+        controller.registerConsumer("sub-a", "c2", 2L, ScalableConsumerType.STREAM, activeCnx()).get();
         assertEquals(resources.listConsumersAsync(topicName, "sub-a").get().size(), 2);
 
-        controller.unregisterConsumer("sub-a", "c1", 1L).get();
+        controller.unregisterConsumer("sub-a", "c1", 1L, cnx).get();
         assertEquals(resources.listConsumersAsync(topicName, "sub-a").get(),
                 List.of("c2"));
     }
@@ -840,13 +846,13 @@ public class ScalableTopicControllerTest {
         when(pulsar.getConfig()).thenReturn(config);
         controller.initialize().get();
         String path = createGroupDirectories("group");
-        TransportCnx cnx = mock(TransportCnx.class);
+        TransportCnx cnx = activeCnx();
         controller.registerConsumer("group", "a", 1L, ScalableConsumerType.CHECKPOINT, cnx).get();
         controller.registerConsumer("group", "b", 2L, ScalableConsumerType.CHECKPOINT, cnx).get();
         clearInvocations(scalableTopics);
         controller.splitSegment(0).get();
         verify(scalableTopics, times(2)).createSegmentAsync(anyString(), argThat(List::isEmpty));
-        controller.unregisterConsumer("group", "a", 1L).get();
+        controller.unregisterConsumer("group", "a", 1L, cnx).get();
         assertThat(resources.listConsumersAsync(topicName, "group").get()).containsExactly("b");
         controller.runGcTickAsync().get();
         assertThat(controller.getLayout().get().getAllSegments()).containsKey(0L);
@@ -866,8 +872,9 @@ public class ScalableTopicControllerTest {
         controller.initialize().get();
         controller.createSubscription("explicit", SubscriptionType.STREAM).get();
         managedLedgers.put(managedLedgerOf(0), List.of("durable"));
+        TransportCnx cnx = activeCnx();
         for (String name : List.of("explicit", "durable", "group")) {
-            controller.registerConsumer(name, "a", 1L, ScalableConsumerType.CHECKPOINT, mock(TransportCnx.class)).get();
+            controller.registerConsumer(name, "a", 1L, ScalableConsumerType.CHECKPOINT, cnx).get();
         }
         clearInvocations(scalableTopics);
         CompletableFuture<Void> sealing = new CompletableFuture<>();
@@ -880,7 +887,7 @@ public class ScalableTopicControllerTest {
         CompletableFuture.anyOf(sealing, split).get(5, TimeUnit.SECONDS);
         verify(scalableTopics, times(2)).createSegmentAsync(anyString(),
                 argThat(subs -> subs.size() == 2 && subs.containsAll(List.of("explicit", "durable"))));
-        CompletableFuture<Void> leave = controller.unregisterConsumer("group", "a", 1L);
+        CompletableFuture<Void> leave = controller.unregisterConsumer("group", "a", 1L, cnx);
         assertThat(leave).isNotDone();
         seal.complete(null);
         CompletableFuture.allOf(split, leave).get(5, TimeUnit.SECONDS);
@@ -901,8 +908,9 @@ public class ScalableTopicControllerTest {
         controller = newController(topicName);
         controller.initialize().get();
         String path = createGroupDirectories("group");
-        controller.registerConsumer("group", "a", 1L, ScalableConsumerType.CHECKPOINT, mock(TransportCnx.class)).get();
-        CompletableFuture<Void> leave = controller.unregisterConsumer("group", "a", 1L);
+        TransportCnx cnx = activeCnx();
+        controller.registerConsumer("group", "a", 1L, ScalableConsumerType.CHECKPOINT, cnx).get();
+        CompletableFuture<Void> leave = controller.unregisterConsumer("group", "a", 1L, cnx);
         CompletableFuture.anyOf(cleaning, leave).get(5, TimeUnit.SECONDS);
         clearInvocations(scalableTopics);
         CompletableFuture<SegmentLayout> merge = controller.mergeSegments(0, 1);
@@ -931,12 +939,12 @@ public class ScalableTopicControllerTest {
         controller = newController(topicName);
         controller.initialize().get();
         createGroupDirectories("group");
-        TransportCnx cnx = mock(TransportCnx.class);
+        TransportCnx cnx = activeCnx();
         controller.registerConsumer("group", "a", 1L, ScalableConsumerType.CHECKPOINT, cnx).get();
         controller.onConsumerDisconnect("group", "a", cnx);
         deleting.get(5, TimeUnit.SECONDS);
         var rejoin = controller.registerConsumer("group", "a", 2L, ScalableConsumerType.CHECKPOINT,
-                mock(TransportCnx.class));
+                activeCnx());
         assertThat(rejoin).isNotDone();
         resume.complete(null);
         assertThat(rejoin.get(5, TimeUnit.SECONDS).assignedSegments()).hasSize(INITIAL_SEGMENTS);
@@ -957,7 +965,7 @@ public class ScalableTopicControllerTest {
         });
         CompletableFuture<Void> gc = controller.runGcTickAsync();
         CompletableFuture.anyOf(checking, gc).get(5, TimeUnit.SECONDS);
-        controller.registerConsumer("group", "a", 1L, ScalableConsumerType.CHECKPOINT, mock(TransportCnx.class)).get();
+        controller.registerConsumer("group", "a", 1L, ScalableConsumerType.CHECKPOINT, activeCnx()).get();
         stats.complete(segmentTopicStats());
         gc.get();
         assertThat(controller.getLayout().get().getAllSegments()).containsKey(0L);
@@ -968,14 +976,14 @@ public class ScalableTopicControllerTest {
     public void testUnregisterConsumerUnknownSubscriptionIsNoop() throws Exception {
         controller.initialize().get();
         // No subscription 'ghost' exists; call should complete without error.
-        controller.unregisterConsumer("ghost", "c1", 1L).get();
+        controller.unregisterConsumer("ghost", "c1", 1L, activeCnx()).get();
     }
 
     @Test
     public void testOnConsumerDisconnectUnknownSubscriptionIsNoop() throws Exception {
         controller.initialize().get();
         // Should not throw even though 'ghost' has no coordinator.
-        controller.onConsumerDisconnect("ghost", "c1", mock(TransportCnx.class));
+        controller.onConsumerDisconnect("ghost", "c1", activeCnx());
     }
 
     // --- createSubscription / deleteSubscription ---
@@ -1030,11 +1038,394 @@ public class ScalableTopicControllerTest {
     public void testDeleteSubscriptionRemovesInMemoryCoordinator() throws Exception {
         controller.initialize().get();
         controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
-        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+        TransportCnx cnx = activeCnx();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, cnx).get();
+        // In its grace period, it doesn't count as connected
+        controller.onConsumerDisconnect("sub-a", "c1", cnx);
 
         controller.deleteSubscription("sub-a").get();
         // After delete, the persisted consumer entries should be gone.
         assertEquals(resources.listConsumersAsync(topicName, "sub-a").get().size(), 0);
+    }
+
+    @DataProvider
+    public Object[][] registeredConsumerTypes() {
+        return new Object[][]{{ScalableConsumerType.STREAM}, {ScalableConsumerType.CHECKPOINT}};
+    }
+
+    /** No segment knows the members of a CHECKPOINT group, nor the STREAM members without a segment. */
+    @Test(dataProvider = "registeredConsumerTypes")
+    public void testDeleteSubscriptionRefusedWithConnectedSession(ScalableConsumerType type) throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        // Members are added until one gets no segment. The others lose their connection.
+        String idle = null;
+        for (int i = 0; idle == null; i++) {
+            assertThat(i).as("members that all have a segment").isLessThan(100);
+            TransportCnx cnx = activeCnx();
+            String name = "c" + i;
+            if (controller.registerConsumer("sub-a", name, i, type, cnx).get().assignedSegments().isEmpty()) {
+                idle = name;
+            } else {
+                controller.onConsumerDisconnect("sub-a", name, cnx);
+            }
+        }
+        List<String> members = resources.listConsumersAsync(topicName, "sub-a").get();
+
+        assertDeleteRefusedByConnectedConsumer("sub-a", idle);
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).containsExactlyInAnyOrderElementsOf(members);
+    }
+
+    /** The client doesn't repeat a failed unregister, and its connection stays open for its other consumers. */
+    @Test
+    public void testDeleteSubscriptionAfterFailedUnregister() throws Exception {
+        controller.close().get();
+        resources = spy(resources);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("session expired")))
+                .when(resources).unregisterConsumerAsync(topicName, "sub-a", "c1");
+        controller = newController(topicName);
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        TransportCnx cnx = activeCnx();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.CHECKPOINT, cnx).get();
+        assertThatThrownBy(() -> controller.unregisterConsumer("sub-a", "c1", 1L, cnx).get())
+                .hasMessageContaining("session expired");
+
+        controller.deleteSubscription("sub-a").get();
+
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isEmpty();
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).isEmpty();
+    }
+
+    /** It asked to leave, but registered again with the same name. */
+    @Test
+    public void testDeleteSubscriptionRefusedIfConsumerRegistersAgainAfterFailedUnregister() throws Exception {
+        controller.close().get();
+        resources = spy(resources);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("session expired")))
+                .when(resources).unregisterConsumerAsync(topicName, "sub-a", "c1");
+        controller = newController(topicName);
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        TransportCnx cnx = activeCnx();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.CHECKPOINT, cnx).get();
+        assertThatThrownBy(() -> controller.unregisterConsumer("sub-a", "c1", 1L, cnx).get())
+                .hasMessageContaining("session expired");
+        controller.registerConsumer("sub-a", "c1", 2L, ScalableConsumerType.CHECKPOINT, activeCnx()).get();
+
+        assertDeleteRefusedByConnectedConsumer("sub-a", "c1");
+    }
+
+    /** The connection has closed, and the controller hasn't got the disconnect yet. */
+    @Test
+    public void testDeleteSubscriptionWithSessionOnClosedConnection() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        TransportCnx cnx = activeCnx();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.CHECKPOINT, cnx).get();
+        when(cnx.isActive()).thenReturn(false);
+
+        controller.deleteSubscription("sub-a").get();
+
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isEmpty();
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).isEmpty();
+    }
+
+    /** The IDs of consumers are unique only per client. The first client's request to leave arrives late. */
+    @Test
+    public void testDeleteSubscriptionRefusedAfterLateUnregisterOfReplacedConsumer() throws Exception {
+        controller.close().get();
+        resources = spy(resources);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("session expired")))
+                .when(resources).unregisterConsumerAsync(topicName, "sub-a", "c1");
+        controller = newController(topicName);
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        TransportCnx replaced = activeCnx();
+        controller.registerConsumer("sub-a", "c1", 0L, ScalableConsumerType.CHECKPOINT, replaced).get();
+        controller.registerConsumer("sub-a", "c1", 0L, ScalableConsumerType.CHECKPOINT, activeCnx()).get();
+
+        controller.unregisterConsumer("sub-a", "c1", 0L, replaced).handle((__, ex) -> null).get();
+
+        assertDeleteRefusedByConnectedConsumer("sub-a", "c1");
+        verify(resources, never()).unregisterConsumerAsync(any(), anyString(), anyString());
+    }
+
+    /** The authorization of a subscribe ends after its connection closed. The consumer has reconnected meanwhile. */
+    @Test
+    public void testDeleteSubscriptionRefusedAfterLateRegistrationOnClosedConnection() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.CHECKPOINT, activeCnx()).get();
+        TransportCnx closed = mock(TransportCnx.class);
+        when(closed.isActive()).thenReturn(false);
+
+        assertThatThrownBy(() -> controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.CHECKPOINT,
+                closed).get()).hasCauseInstanceOf(BrokerServiceException.ConnectionClosedException.class);
+
+        assertDeleteRefusedByConnectedConsumer("sub-a", "c1");
+    }
+
+    private void assertDeleteRefusedByConnectedConsumer(String subscription, String consumer) throws Exception {
+        assertThatThrownBy(() -> controller.deleteSubscription(subscription).get())
+                .hasMessageContaining("the connected consumer " + consumer)
+                .cause()
+                .isInstanceOfSatisfying(RestException.class,
+                        e -> assertThat(e.getResponse().getStatus()).isEqualTo(412));
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, subscription).get()).isPresent();
+    }
+
+    private static TransportCnx activeCnx() {
+        TransportCnx cnx = mock(TransportCnx.class);
+        when(cnx.isActive()).thenReturn(true);
+        return cnx;
+    }
+
+    /**
+     * One segment fails: the delete reports it, and keeps the subscription and its consumers registered, so that a
+     * repeated delete finds it, also on a new leader.
+     */
+    @Test
+    public void testDeleteSubscriptionReportsFailedSegmentAndCanBeRepeated() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        TransportCnx cnx = activeCnx();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, cnx).get();
+        controller.onConsumerDisconnect("sub-a", "c1", cnx);
+        String failing = backingTopicOf(1);
+        PulsarAdminException failure = new PulsarAdminException("cursor delete failed");
+        when(scalableTopics.deleteSegmentSubscriptionAsync(failing, "sub-a"))
+                .thenReturn(FutureUtil.failedFuture(failure));
+
+        assertThatThrownBy(() -> controller.deleteSubscription("sub-a").get())
+                .isInstanceOf(ExecutionException.class)
+                .hasMessageContaining("may be partly deleted, stop its consumers and repeat the delete:"
+                        + " cursor delete failed")
+                .hasRootCause(failure);
+        // The other segments aren't skipped.
+        verify(scalableTopics, times(INITIAL_SEGMENTS)).deleteSegmentSubscriptionAsync(anyString(), eq("sub-a"));
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).containsExactly("c1");
+
+        when(scalableTopics.deleteSegmentSubscriptionAsync(failing, "sub-a"))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        controller.close().get();
+        controller = newController(topicName);
+        controller.initialize().get();
+        controller.deleteSubscription("sub-a").get();
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isEmpty();
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).isEmpty();
+    }
+
+    /** Nothing may change if a consumer is attached to one segment: the other segments would lose their position. */
+    @Test
+    public void testDeleteSubscriptionRefusedWithConsumerOnSegment() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.QUEUE).get();
+        SegmentTopicStats.SubscriptionStats subscription = new SegmentTopicStats.SubscriptionStats();
+        subscription.getConsumers().add(new SegmentTopicStats.ConsumerStats());
+        SegmentTopicStats stats = segmentTopicStats();
+        stats.getSubscriptions().put("sub-a", subscription);
+        when(scalableTopics.getSegmentStatsAsync(topicName.toString(), 1L))
+                .thenReturn(CompletableFuture.completedFuture(stats));
+
+        assertThatThrownBy(() -> controller.deleteSubscription("sub-a").get())
+                .cause()
+                .isInstanceOfSatisfying(RestException.class,
+                        e -> assertThat(e.getResponse().getStatus()).isEqualTo(412));
+
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+    }
+
+    /** A segment that can't tell its consumers fails the delete before anything is deleted. */
+    @Test
+    public void testDeleteSubscriptionFailsWithoutChangeIfConsumersUnknown() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.QUEUE).get();
+        when(scalableTopics.getSegmentStatsAsync(topicName.toString(), 1L))
+                .thenReturn(FutureUtil.failedFuture(new PulsarAdminException("segment not available")));
+
+        assertThatThrownBy(() -> controller.deleteSubscription("sub-a").get())
+                .hasMessageContaining("segment not available");
+
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+    }
+
+    /** The owner of a segment answers 404 while its cached layout doesn't have the segment yet. */
+    @Test
+    public void testDeleteSubscriptionFailsWithoutChangeIfSegmentOwnerHasStaleLayout() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.QUEUE).get();
+        when(scalableTopics.getSegmentStatsAsync(topicName.toString(), 1L))
+                .thenReturn(FutureUtil.failedFuture(new PulsarAdminException.NotFoundException(
+                        new RuntimeException("stale layout"), "Segment 1 not found in scalable topic", 404)));
+
+        assertThatThrownBy(() -> controller.deleteSubscription("sub-a").get())
+                .hasMessageContaining("its owner didn't find it");
+
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+    }
+
+    /** This broker owns the segment, but has an old cached absence of its topic. */
+    @Test
+    public void testDeleteSubscriptionFailsWithoutChangeIfOwnedSegmentIsNotFound() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.QUEUE).get();
+        when(namespaceService.isServiceUnitOwnedAsync(TopicName.get(backingTopicOf(1))))
+                .thenReturn(CompletableFuture.completedFuture(true));
+
+        assertThatThrownBy(() -> controller.deleteSubscription("sub-a").get())
+                .hasMessageContaining("its owner didn't find it");
+
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+    }
+
+    /** The leadership is lost right after the request arrived: it must not go on with the term of a follower. */
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testDeleteSubscriptionFailsIfLeadershipIsLostAsItStarts() throws Exception {
+        controller.close().get();
+        CoordinationService original = coordinationService;
+        AtomicReference<Consumer<LeaderElectionState>> listener = new AtomicReference<>();
+        coordinationService = mock(CoordinationService.class);
+        when(coordinationService.getLeaderElection(any(), anyString(), any())).thenAnswer(inv -> {
+            listener.set(inv.getArgument(2));
+            return original.getLeaderElection((Class<String>) inv.getArgument(0), inv.getArgument(1),
+                    inv.getArgument(2));
+        });
+        controller = newController(topicName);
+        coordinationService = original;
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+
+        CompletableFuture<Void> delete = new CompletableFuture<>();
+        Thread request = new Thread(() -> FutureUtil.supplySafely(() -> controller.deleteSubscription("sub-a"))
+                .whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        delete.completeExceptionally(ex);
+                    } else {
+                        delete.complete(null);
+                    }
+                }), "delete-subscription");
+        synchronized (controller) {
+            request.start();
+            Awaitility.await().until(() -> request.getState() == Thread.State.BLOCKED);
+            listener.get().accept(LeaderElectionState.Following);
+        }
+
+        assertThatThrownBy(() -> delete.get(5, TimeUnit.SECONDS)).hasMessageContaining("not the leader");
+        request.join();
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+    }
+
+    /** What the next leader has registered must stay when the delete of the previous leader goes on. */
+    @Test
+    public void testDeleteSubscriptionStopsIfLeadershipIsLostDuringCheck() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        CompletableFuture<Void> checking = new CompletableFuture<>();
+        CompletableFuture<SegmentTopicStats> stats = new CompletableFuture<>();
+        when(scalableTopics.getSegmentStatsAsync(topicName.toString(), 1L)).thenAnswer(inv -> {
+            checking.complete(null);
+            return stats;
+        });
+        CompletableFuture<Void> delete = controller.deleteSubscription("sub-a");
+        CompletableFuture.anyOf(checking, delete).get(5, TimeUnit.SECONDS);
+        registerWithNextLeader("sub-a", "c1");
+
+        stats.complete(segmentTopicStats());
+
+        assertThatThrownBy(() -> delete.get(5, TimeUnit.SECONDS))
+                .hasMessageContaining("Lost scalable topic leadership");
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).containsExactly("c1");
+    }
+
+    @Test
+    public void testDeleteSubscriptionStopsIfLeadershipIsLostDuringSegmentDeletes() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        CompletableFuture<Void> deleting = new CompletableFuture<>();
+        CompletableFuture<Void> segmentDelete = new CompletableFuture<>();
+        when(scalableTopics.deleteSegmentSubscriptionAsync(backingTopicOf(1), "sub-a")).thenAnswer(inv -> {
+            deleting.complete(null);
+            return segmentDelete;
+        });
+        CompletableFuture<Void> delete = controller.deleteSubscription("sub-a");
+        CompletableFuture.anyOf(deleting, delete).get(5, TimeUnit.SECONDS);
+        registerWithNextLeader("sub-a", "c1");
+
+        segmentDelete.complete(null);
+
+        assertThatThrownBy(() -> delete.get(5, TimeUnit.SECONDS))
+                .hasMessageContaining("may be partly deleted")
+                .hasMessageContaining("Lost scalable topic leadership");
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).containsExactly("c1");
+    }
+
+    private void registerWithNextLeader(String subscription, String consumer) throws Exception {
+        controller.close().get();
+        controller = newController(topicName);
+        controller.initialize().get();
+        controller.registerConsumer(subscription, consumer, 1L, ScalableConsumerType.STREAM, activeCnx())
+                .get();
+    }
+
+    /**
+     * The delete fails at the record, while a consumer is in its grace period. The consumer registers again: the end of
+     * the old grace period must not delete its registration.
+     */
+    @Test
+    public void testFailedDeleteSubscriptionStopsGracePeriodOfRemovedSessions() throws Exception {
+        controller.close().get();
+        resources = spy(resources);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("session expired")))
+                .when(resources).deleteSubscriptionAsync(topicName, "sub-a");
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("session expired")))
+                .doCallRealMethod().when(resources).unregisterConsumerAsync(topicName, "sub-a", "c1");
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setScalableTopicConsumerSessionGracePeriodSeconds(2);
+        when(pulsar.getConfig()).thenReturn(config);
+        controller = newController(topicName);
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        TransportCnx cnx = activeCnx();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, cnx).get();
+        controller.onConsumerDisconnect("sub-a", "c1", cnx);
+        assertThatThrownBy(() -> controller.deleteSubscription("sub-a").get())
+                .hasMessageContaining("session expired");
+
+        controller.registerConsumer("sub-a", "c1", 2L, ScalableConsumerType.STREAM, activeCnx()).get();
+
+        Awaitility.await().during(Duration.ofSeconds(3)).atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            verify(resources, never()).unregisterConsumerAsync(any(), anyString(), anyString());
+            assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).containsExactly("c1");
+        });
+    }
+
+    @Test
+    public void testDeleteSubscriptionMissingOnSegment() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        PulsarAdminException notFound = new PulsarAdminException.NotFoundException(
+                new RuntimeException("not found"), "not found", 404);
+        when(scalableTopics.getSegmentStatsAsync(topicName.toString(), 1L))
+                .thenReturn(FutureUtil.failedFuture(notFound));
+        when(scalableTopics.deleteSegmentSubscriptionAsync(backingTopicOf(1), "sub-a"))
+                .thenReturn(FutureUtil.failedFuture(notFound));
+        managedLedgers.put(managedLedgerOf(1), NO_MANAGED_LEDGER);
+
+        controller.deleteSubscription("sub-a").get();
+
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isEmpty();
     }
 
     // --- splitSegment / mergeSegments ---
@@ -1290,7 +1681,7 @@ public class ScalableTopicControllerTest {
     @Test
     public void testSplitSegmentPropagatesToRegisteredConsumer() throws Exception {
         controller.initialize().get();
-        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, activeCnx()).get();
 
         SegmentLayout after = controller.splitSegment(0).get();
         // consumer still owns everything after split (single consumer).
@@ -1324,8 +1715,8 @@ public class ScalableTopicControllerTest {
         controller.splitSegment(0).get();
         controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
         controller.createSubscription("sub-b", SubscriptionType.QUEUE).get();
-        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
-        TransportCnx c2Cnx = mock(TransportCnx.class);
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, activeCnx()).get();
+        TransportCnx c2Cnx = activeCnx();
         controller.registerConsumer("sub-a", "c2", 2L, ScalableConsumerType.STREAM, c2Cnx).get();
         // c2 drops its connection: within the grace period it stays registered, disconnected.
         controller.onConsumerDisconnect("sub-a", "c2", c2Cnx);
@@ -2172,7 +2563,7 @@ public class ScalableTopicControllerTest {
         resources = spy(resources);
         controller = newController(topicName);
         controller.initialize().get();
-        TransportCnx cnx = mock(TransportCnx.class);
+        TransportCnx cnx = activeCnx();
         controller.registerConsumer("stats-sub", "consumer", 1L, ScalableConsumerType.STREAM, cnx).get();
         IllegalStateException operationFailure = new IllegalStateException(
                 notificationFailure ? "notification failed" : "layout refresh failed");

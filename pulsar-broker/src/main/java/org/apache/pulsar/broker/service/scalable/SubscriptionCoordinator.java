@@ -287,14 +287,16 @@ public class SubscriptionCoordinator {
      * in-flight delete: a re-register attaches a new consumer id to the session, so if the
      * id no longer matches when the delete completes, the departed consumer's leave must not
      * take the rejoined consumer down with it — the session is kept and the persisted
-     * registration the delete just erased is restored.
+     * registration the delete just erased is restored. IDs are unique only per client, so {@code cnx}, the connection
+     * the consumer leaves on, guards it too: another client can have registered the same name with the same id.
      */
     public synchronized CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> unregisterConsumer(
-            String consumerName, long expectedConsumerId) {
+            String consumerName, long expectedConsumerId, TransportCnx cnx) {
         ConsumerSession session = sessions.get(consumerName);
-        if (session == null || session.getConsumerId() != expectedConsumerId) {
+        if (session == null || !session.isAttachment(expectedConsumerId, cnx)) {
             return CompletableFuture.completedFuture(snapshotAssignments());
         }
+        session.markLeaving();
         return resources.unregisterConsumerAsync(topicName, subscriptionName, consumerName)
                 .thenApply(__ -> {
                     synchronized (this) {
@@ -302,7 +304,7 @@ public class SubscriptionCoordinator {
                             return Map.<ConsumerSession, ConsumerAssignment>of();
                         }
                         ConsumerSession current = sessions.get(consumerName);
-                        if (current != null && current.getConsumerId() != expectedConsumerId) {
+                        if (current != null && !current.isAttachment(expectedConsumerId, cnx)) {
                             // A same-name consumer rejoined while the delete was in flight
                             // (the reconnect branch attached a new id). Keep it, and restore
                             // the persisted registration the delete just erased so a
