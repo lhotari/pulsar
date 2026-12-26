@@ -26,6 +26,7 @@ import static org.mockito.Mockito.when;
 import io.oxia.client.api.AsyncOxiaClient;
 import io.oxia.client.api.OxiaClientBuilder;
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -80,7 +81,9 @@ public class MigrationDistributedLogCheckTest extends BaseMetadataStoreTest {
                 {"/pulsar/functions/public/default/f/version-1" + SEGMENT,
                         "[/pulsar/functions/public/default/f/version-1]"},
                 {"/pulsar/packages/function/public/default/f/v1/meta" + SEGMENT,
-                        "[/pulsar/packages/function/public/default/f/v1/meta]"}};
+                        "[/pulsar/packages/function/public/default/f/v1/meta]"},
+                {"/pulsar/functions/public/default/f/v1/<default>/ledgers/inprogress_000000000000000001",
+                        "[/pulsar/functions/public/default/f/v1]"}};
     }
 
     @Test(dataProvider = "data", timeOut = 60000)
@@ -120,6 +123,40 @@ public class MigrationDistributedLogCheckTest extends BaseMetadataStoreTest {
         assertThatThrownBy(() -> new MigrationDistributedLogCheck(silentStore)
                 .checkBeforeStart(System.nanoTime() + Duration.ofMillis(100).toNanos()))
                 .isInstanceOf(TimeoutException.class);
+    }
+
+    @Test(timeOut = 60000)
+    public void testDeadlineWithAnswers() {
+        MetadataStore endlessStore = mock(MetadataStore.class);
+        when(endlessStore.sync(any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(endlessStore.getChildrenFromStore(any()))
+                .thenReturn(CompletableFuture.completedFuture(List.of("child")));
+
+        assertThatThrownBy(() -> new MigrationDistributedLogCheck(endlessStore)
+                .checkBeforeStart(System.nanoTime() + Duration.ofMillis(100).toNanos()))
+                .isInstanceOf(TimeoutException.class);
+    }
+
+    /** The packages that were found are the answer, even if the time is up after that. */
+    @Test(timeOut = 60000)
+    public void testBothStorages() throws Exception {
+        put("/pulsar/functions/f" + SEGMENT);
+        put("/pulsar/packages/p" + SEGMENT);
+        MigrationDistributedLogCheck check = new MigrationDistributedLogCheck(store.getSourceStore());
+        assertThatThrownBy(() -> check.checkBeforeStart(System.nanoTime() + Duration.ofSeconds(30).toNanos()))
+                .isInstanceOf(MigrationRefusedException.class)
+                .hasMessageContaining("[/pulsar/functions/f, /pulsar/packages/p]");
+
+        MetadataStore slowStore = mock(MetadataStore.class);
+        when(slowStore.sync(any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(slowStore.getChildrenFromStore(any())).thenAnswer(invocation -> {
+            String path = invocation.getArgument(0);
+            return path.startsWith("/pulsar/functions") ? store.getSourceStore().getChildrenFromStore(path)
+                    : new CompletableFuture<>();
+        });
+        assertThatThrownBy(() -> new MigrationDistributedLogCheck(slowStore)
+                .checkBeforeStart(System.nanoTime() + Duration.ofSeconds(5).toNanos()))
+                .isInstanceOf(MigrationRefusedException.class).hasMessageContaining("[/pulsar/functions/f]");
     }
 
     private void createNodesWithoutData() throws Exception {

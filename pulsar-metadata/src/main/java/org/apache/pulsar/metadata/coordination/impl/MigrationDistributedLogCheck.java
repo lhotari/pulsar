@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata.coordination.impl;
 
+import com.google.common.collect.Lists;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -46,6 +47,9 @@ class MigrationDistributedLogCheck {
     private static final List<String> NAMESPACES =
             List.of("/pulsar/functions", "/pulsar/packages");
 
+    /** The number of nodes that are read at the same time. */
+    private static final int BATCH_SIZE = 500;
+
     private final MetadataStore sourceStore;
 
     MigrationDistributedLogCheck(MetadataStore sourceStore) {
@@ -61,16 +65,23 @@ class MigrationDistributedLogCheck {
             throws ExecutionException, InterruptedException, TimeoutException, MigrationRefusedException {
         List<String> found = new ArrayList<>();
         for (String namespace : NAMESPACES) {
-            String logPath = findLogWithSegments(namespace, deadlineNanos);
-            if (logPath != null) {
-                found.add(logPath);
+            try {
+                String logPath = findLogWithSegments(namespace, deadlineNanos);
+                if (logPath != null) {
+                    found.add(logPath);
+                }
+            } catch (TimeoutException e) {
+                // What was found before says more than that the time is up
+                if (found.isEmpty()) {
+                    throw e;
+                }
             }
         }
         if (!found.isEmpty()) {
             throw new MigrationRefusedException("Packages of functions (/pulsar/functions) or of the package"
                     + " management (/pulsar/packages) are stored in BookKeeper, for example: " + found + ". This"
-                    + " storage can't take part in a migration: the packages couldn't be read any more afterwards, and"
-                    + " new ones would be lost. A migration isn't supported while any of them exists, also if it's an"
+                    + " storage can't take part in a migration: afterwards, the packages can become unreadable, and new"
+                    + " ones can be lost. A migration isn't supported while any of them exists, also if it's an"
                     + " old version that isn't used any more. This request didn't start the migration.");
         }
     }
@@ -85,16 +96,18 @@ class MigrationDistributedLogCheck {
         List<String> level = List.of(namespace);
         while (!level.isEmpty()) {
             List<String> nextLevel = new ArrayList<>();
-            for (Map.Entry<String, List<String>> node : children(level, deadlineNanos).entrySet()) {
-                String path = node.getKey();
-                if (path.endsWith(SEGMENTS_SUFFIX)) {
-                    if (!node.getValue().isEmpty()) {
-                        return path.substring(0, path.length() - SEGMENTS_SUFFIX.length());
+            for (List<String> batch : Lists.partition(level, BATCH_SIZE)) {
+                for (Map.Entry<String, List<String>> node : children(batch, deadlineNanos).entrySet()) {
+                    String path = node.getKey();
+                    if (path.endsWith(SEGMENTS_SUFFIX)) {
+                        if (!node.getValue().isEmpty()) {
+                            return path.substring(0, path.length() - SEGMENTS_SUFFIX.length());
+                        }
+                    } else if (path.endsWith("/" + STREAM_NODE)) {
+                        nextLevel.add(path + "/" + SEGMENTS_NODE);
+                    } else {
+                        node.getValue().forEach(child -> nextLevel.add(path + "/" + child));
                     }
-                } else if (path.endsWith("/" + STREAM_NODE)) {
-                    nextLevel.add(path + "/" + SEGMENTS_NODE);
-                } else {
-                    node.getValue().forEach(child -> nextLevel.add(path + "/" + child));
                 }
             }
             level = nextLevel;
@@ -104,6 +117,10 @@ class MigrationDistributedLogCheck {
 
     private Map<String, List<String>> children(List<String> paths, long deadlineNanos)
             throws ExecutionException, InterruptedException, TimeoutException {
+        if (System.nanoTime() - deadlineNanos >= 0) {
+            // A future that is already complete doesn't time out
+            throw new TimeoutException();
+        }
         // Not from the cache, which can be older
         Map<String, CompletableFuture<List<String>>> futures = new LinkedHashMap<>();
         paths.forEach(path -> futures.put(path, sourceStore.getChildrenFromStore(path)));

@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin.impl;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.Content;
@@ -32,14 +33,17 @@ import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.Response;
 import java.time.Duration;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.storage.BookkeeperManagedLedgerStorageClass;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.bookkeeper.PulsarMetadataClientDriver;
 import org.apache.pulsar.metadata.coordination.impl.MigrationCoordinator;
@@ -64,17 +68,19 @@ public class MetadataMigrationBase extends AdminResource {
 
     /** Not a reason to refuse: other brokers and separate function workers can have other settings. */
     private void warnIfPackagesUseBookKeeper() {
-        boolean functions = pulsar().getWorkerConfig()
-                .filter(worker -> !worker.isFunctionsWorkerEnablePackageManagement()).isPresent();
-        boolean packages = config().isEnablePackagesManagement() && BOOKKEEPER_PACKAGES_STORAGE_PROVIDER
-                .equals(config().getPackagesManagementStorageProvider());
-        if (functions || packages) {
-            log.warn().attr("functionPackages", functions).attr("packageManagement", packages)
-                    .log("This broker stores packages in BookKeeper, which isn't supported with a metadata migration."
-                            + " A package that is stored after the migration, while brokers and function workers still"
-                            + " use the ZooKeeper URL, is lost without an error. Once they use the target URL, storing"
-                            + " a package in BookKeeper fails. Don't store packages until they use another storage");
+        if (storesPackagesInBookKeeper(config(), pulsar().getWorkerConfig())) {
+            log.warn("This broker is configured to store packages in BookKeeper, which isn't supported with a metadata"
+                    + " migration. Don't store packages from now on, until brokers and function workers use another"
+                    + " storage for them. A package that is stored during or after the migration can be lost without"
+                    + " an error");
         }
+    }
+
+    @VisibleForTesting
+    static boolean storesPackagesInBookKeeper(ServiceConfiguration conf, Optional<WorkerConfig> workerConfig) {
+        return workerConfig.filter(worker -> !worker.isFunctionsWorkerEnablePackageManagement()).isPresent()
+                || conf.isEnablePackagesManagement()
+                && BOOKKEEPER_PACKAGES_STORAGE_PROVIDER.equals(conf.getPackagesManagementStorageProvider());
     }
 
     @GET

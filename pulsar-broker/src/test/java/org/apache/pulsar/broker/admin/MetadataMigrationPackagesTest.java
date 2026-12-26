@@ -100,7 +100,7 @@ public class MetadataMigrationPackagesTest extends CanReconnectZKClientPulsarSer
                 .clientId("test-" + UUID.randomUUID()).uri(uri).build();
         WorkerUtils.uploadToBookKeeper(functions, new ByteArrayInputStream("v1".getBytes()), "public/default/f/v1");
         WorkerUtils.uploadToBookKeeper(functions, new ByteArrayInputStream("v2".getBytes()), "public/default/f/v2");
-        // A function was updated and deleted, which deletes only the package of its last version
+        // As after an update and the deletion of the function, which deletes only the package of its last version
         WorkerUtils.deleteFromBookkeeper(functions, "public/default/f/v2");
         assertRefused("[/pulsar/functions/public/default/f/v1]");
         WorkerUtils.deleteFromBookkeeper(functions, "public/default/f/v1");
