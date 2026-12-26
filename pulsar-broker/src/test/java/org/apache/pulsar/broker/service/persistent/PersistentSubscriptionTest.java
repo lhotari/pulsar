@@ -1012,8 +1012,25 @@ public class PersistentSubscriptionTest {
         assertThat(closed).succeedsWithin(5, TimeUnit.SECONDS);
         assertThatThrownBy(() -> reset.get(5, TimeUnit.SECONDS))
                 .hasMessageContaining("The reset has changed nothing on subscription " + subName)
-                .hasMessageContaining("The reset can be tried again when the topic is loaded");
+                .hasMessageContaining("The reset can be tried again after the topic has been unloaded");
         verify(store, never()).saveCursorReset();
+        verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+    }
+
+    /** The topic stays loaded after a failed deletion of the subscription, and only an unload opens the log again. */
+    @Test
+    public void testResetCursorFailsIfDeletionFailedWhilePendingAckLogWasLoading() {
+        CompletableFuture<PendingAckStore> loading = new CompletableFuture<>();
+        PersistentSubscription subscription = newSubscriptionWithPendingAckStore(loading);
+        PendingAckStore store = mock(PendingAckStore.class);
+        doReturn(CompletableFuture.completedFuture(null)).when(store).closeAsync();
+        CompletableFuture<Void> closed = subscription.getPendingAckHandle().closeAsync();
+        loading.complete(store);
+        assertThat(closed).succeedsWithin(5, TimeUnit.SECONDS);
+
+        assertThatThrownBy(() -> subscription.resetCursor(PositionFactory.create(1, 20)).get(5, TimeUnit.SECONDS))
+                .hasMessageContaining("The reset has changed nothing on subscription " + subName)
+                .hasMessageContaining("The reset can be tried again after the topic has been unloaded");
         verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
     }
 

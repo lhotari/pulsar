@@ -1300,8 +1300,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         // Without a store, the subscription has no transactional acks yet, and there is no log.
         FutureUtil.completeAfter(saved, pendingAckHandleCompletableFuture.exceptionally(e -> {
             throw new CompletionException(new BrokerServiceException(checkIfClose()
-                    ? "The subscription was closed while the log was loading. The reset can be tried again when the "
-                            + "topic is loaded"
+                    ? "The subscription was closed while the log was loading. The reset can be tried again after "
+                            + "the topic has been unloaded"
                     : "The log failed to load. The topic has to be unloaded before the reset can be tried again",
                     FutureUtil.unwrapCompletionException(e)));
         }).thenComposeAsync(__ -> pendingAckStoreFuture == null
