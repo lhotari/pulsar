@@ -60,7 +60,8 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
     @Override
     public Producer<T> create() throws PulsarClientException {
         try {
-            return createAsync().join();
+            // Not createAsync(): this can be the thread that would deliver its result.
+            return createProducer(conf.clone()).join();
         } catch (java.util.concurrent.CompletionException e) {
             throw V5ExceptionMappings.toV5Exception(e);
         }
@@ -68,7 +69,16 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
 
     @Override
     public CompletableFuture<Producer<T>> createAsync() {
-        String topicStr = conf.getTopicName();
+        // A copy for each creation: the application can go on with this builder while the layout is looked up.
+        ProducerConfigurationData producerConf = conf.clone();
+        CompletableFuture<Producer<T>> created = createProducer(producerConf);
+        // Only an exclusive producer has segment producers by then.
+        boolean shared = producerConf.getAccessMode() == org.apache.pulsar.client.api.ProducerAccessMode.Shared;
+        return shared || created.isDone() ? created : client.deliverToApplication(created);
+    }
+
+    private CompletableFuture<Producer<T>> createProducer(ProducerConfigurationData producerConf) {
+        String topicStr = producerConf.getTopicName();
         if (topicStr == null || topicStr.isEmpty()) {
             return CompletableFuture.failedFuture(
                     new PulsarClientException.InvalidConfigurationException("Topic name is required"));
@@ -82,8 +92,11 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
         return dagWatch.start()
                 .thenCompose(initialLayout -> {
                     ScalableTopicProducer<T> producer = new ScalableTopicProducer<>(
-                            client, v5Schema, conf, dagWatch, initialLayout);
-                    client.registerProducer(producer);
+                            client, v5Schema, producerConf, dagWatch, initialLayout);
+                    if (!client.registerProducer(producer)) {
+                        return CompletableFuture.failedFuture(
+                                new PulsarClientException.AlreadyClosedException("Client already closed"));
+                    }
                     // For exclusive access modes, claim every active segment up front so
                     // a collision surfaces here instead of being deferred to first send.
                     return producer.eagerAttachInitialAsync()
