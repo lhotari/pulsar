@@ -100,32 +100,13 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
                 break;
             case ACK:
                 if (ackType == AckType.Cumulative) {
-                    PendingAckMetadata pendingAckMetadata =
-                            pendingAckMetadataEntry.getPendingAckMetadatasList().get(0);
                     pendingAckHandle.handleCumulativeAckRecover(txnID,
-                            PositionFactory.create(pendingAckMetadata.getLedgerId(), pendingAckMetadata.getEntryId()));
+                            getPosition(pendingAckMetadataEntry.getPendingAckMetadatasList().get(0)));
                 } else {
                     List<MutablePair<Position, Integer>> positions = new ArrayList<>();
-                    pendingAckMetadataEntry.getPendingAckMetadatasList().forEach(pendingAckMetadata -> {
-                        if (pendingAckMetadata.getAckSetsCount() == 0) {
-                            positions.add(new MutablePair<>(PositionFactory.create(pendingAckMetadata.getLedgerId(),
-                                    pendingAckMetadata.getEntryId()), pendingAckMetadata.getBatchSize()));
-                        } else {
-                            long[] ackSets = null;
-                            if (pendingAckMetadata.getAckSetsCount() > 0) {
-                                ackSets = new long[pendingAckMetadata.getAckSetsCount()];
-                                for (int i = 0; i < pendingAckMetadata.getAckSetsCount(); i++) {
-                                    ackSets[i] = pendingAckMetadata.getAckSetAt(i);
-                                }
-                            } else {
-                                ackSets = new long[0];
-                            }
-                            Position position =
-                                    AckSetStateUtil.createPositionWithAckSet(pendingAckMetadata.getLedgerId(),
-                                            pendingAckMetadata.getEntryId(), ackSets);
-                            positions.add(new MutablePair<>(position, pendingAckMetadata.getBatchSize()));
-                        }
-                    });
+                    pendingAckMetadataEntry.getPendingAckMetadatasList().forEach(pendingAckMetadata ->
+                            positions.add(new MutablePair<>(getPosition(pendingAckMetadata),
+                                    pendingAckMetadata.getBatchSize())));
                     pendingAckHandle.handleIndividualAckRecover(txnID, positions);
                 }
                 break;
@@ -134,5 +115,19 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
                         + "error with illegal state : " + pendingAckMetadataEntry.getPendingAckOp());
 
         }
+    }
+
+    /** The position with the ack set of the batch, if the ack was for a part of a batch. */
+    private static Position getPosition(PendingAckMetadata pendingAckMetadata) {
+        int ackSetsCount = pendingAckMetadata.getAckSetsCount();
+        if (ackSetsCount == 0) {
+            return PositionFactory.create(pendingAckMetadata.getLedgerId(), pendingAckMetadata.getEntryId());
+        }
+        long[] ackSet = new long[ackSetsCount];
+        for (int i = 0; i < ackSetsCount; i++) {
+            ackSet[i] = pendingAckMetadata.getAckSetAt(i);
+        }
+        return AckSetStateUtil.createPositionWithAckSet(pendingAckMetadata.getLedgerId(),
+                pendingAckMetadata.getEntryId(), ackSet);
     }
 }
