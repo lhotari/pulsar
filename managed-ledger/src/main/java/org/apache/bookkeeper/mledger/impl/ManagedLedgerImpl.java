@@ -518,7 +518,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         this.ledgerMetadata = LedgerMetadataUtils.buildBaseManagedLedgerMetadata(name);
         this.digestType = BookKeeper.DigestType.fromApiDigestType(config.getDigestType());
         this.scheduledExecutor = scheduledExecutor;
-        this.newEntriesChecks = new CoalescingDelayedTasks(scheduledExecutor.chooseThread(name));
+        // Benchmarks and tests that don't schedule anything create a ledger without a scheduler
+        this.newEntriesChecks = scheduledExecutor != null
+                ? new CoalescingDelayedTasks(scheduledExecutor.chooseThread(name)) : null;
         // The main worker pool is an OrderedExecutor whose threads implement ThreadBoundExecutor (the BookKeeper client
         // relies on the same cast for its ledger handles). The ledger callbacks are pinned to this thread through
         // withOrderingKey, so their processing can run inline with executeOrRun() instead of re-queueing.
