@@ -126,6 +126,33 @@ dumps](../docs/heap-dumps.md) describes the other settings, such as dumps at giv
   --args='--scenario tests/performance/scenarios/iot-telemetry.yaml --extends configs/heap-dumps-broker'
 ```
 
+### The bookies' journal settings
+
+The scenarios set `journalMaxGroupWaitMSec` to 1, the default of `conf/bookkeeper.conf`: a bookie flushes its journal
+buffer when the oldest waiting add has waited for 1 ms, or earlier when enough adds or bytes are waiting. This isn't an
+upper limit of the latency. The cluster that the integration tests share with this framework sets 0, which flushes as
+soon as no further add is queued.
+
+Means of three runs with each setting, at 30,000 msg/s to a scalable topic of 16 segments:
+
+| | 0 | 1 |
+|---|---|---|
+| Bookies' CPU per message | 171 µs | 147 µs (−14 %) |
+| Producers' CPU per message | 57 µs | 62 µs (+9.9 %) |
+| Broker's CPU per message, essentially unchanged in these runs | 204.5 µs | 204.4 µs |
+| Publish latency, p50 | 2.5 ms | 2.9 ms |
+| Publish latency, p99 | 22 ms | 7 ms |
+
+The runs sent 1 million messages before the measurement. During a part of it, the bookies still had many page faults,
+and single adds took 30 ms or more, with both settings. In the seconds without such page faults, the p99 was 13 to 22 ms
+with 0 and about 6 ms with 1, so the difference doesn't come from them.
+
+Set `cluster.bookies.env.journalMaxGroupWaitMSec` to `0` to compare with runs from before the scenarios had the setting.
+
+The other setting stays different from the default: `journalSyncData` is `false`. A bookie then answers after the
+buffered flush and doesn't wait for the fsync, which it still does periodically and when it starts a new journal file.
+So the latencies don't contain the time of an fsync.
+
 ### The bookies' journal on a tmpfs
 
 Every entry that a bookie stores is written to the disk twice: to its journal and to its entry log. All the bookies
