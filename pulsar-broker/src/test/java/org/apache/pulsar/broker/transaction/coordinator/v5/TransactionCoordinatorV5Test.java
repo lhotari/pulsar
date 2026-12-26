@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.transaction.coordinator.v5;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -32,6 +33,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -65,6 +67,7 @@ import org.apache.pulsar.transaction.coordinator.exceptions.CoordinatorException
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -305,6 +308,50 @@ public class TransactionCoordinatorV5Test {
             });
             // Fan-out fires for the participant.
             Awaitility.await().untilAsserted(() -> assertThat(received).isNotEmpty());
+        }
+    }
+
+    @DataProvider
+    public static Object[][] headerDeleted() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "headerDeleted")
+    public void sweepTimeouts_repeatsAbortWhoseEventWasNotStored(boolean headerDeleted) throws Exception {
+        tc.close();
+        MetadataStoreExtended failingStore = spy(store);
+        when(pulsar.getLocalMetadataStore()).thenReturn(failingStore);
+        String segment = "segment://public/default/topic/0000-ffff-0";
+        tc = new TransactionCoordinatorV5(pulsar);
+        tc.start();
+        Awaitility.await().until(() -> tc.isLeaderFor(0));
+        TxnID txnId = tc.newTransaction(TC_ID, 1L, "owner").get();
+        String txnIdKey = TxnIds.toKey(txnId);
+        txnStore.appendOp(txnIdKey, new TxnOp(TxnOpKind.WRITE, segment, null, 5L, 1L, null)).get();
+        AtomicInteger eventWrites = new AtomicInteger();
+        doAnswer(inv -> {
+            if (eventWrites.getAndIncrement() > 0) {
+                return inv.callRealMethod();
+            }
+            assertThat(txnStore.getHeader(txnIdKey).get().orElseThrow().value().getState())
+                    .isEqualTo(TxnState.ABORTED);
+            if (headerDeleted) {
+                store.delete(TxnPaths.header(txnIdKey), Optional.empty()).get();
+            }
+            return CompletableFuture.failedFuture(new MetadataStoreException("injected"));
+        }).when(failingStore).put(eq(TxnPaths.segmentEventsParent(segment)), any(), any(), anySet());
+        long deadline = System.currentTimeMillis() + 10;
+        Awaitility.await().until(() -> System.currentTimeMillis() > deadline);
+
+        List<String> received = new CopyOnWriteArrayList<>();
+        try (var sub = txnStore.subscribeSegmentEvents(segment, received::add)) {
+            tc.sweepTimeouts().get(20, TimeUnit.SECONDS);
+            if (headerDeleted) {
+                assertThat(eventWrites).hasValue(1);
+            } else {
+                assertThat(eventWrites).hasValue(2);
+                Awaitility.await().untilAsserted(() -> assertThat(received).hasSize(1));
+            }
         }
     }
 
