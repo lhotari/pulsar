@@ -524,7 +524,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         }
     }
 
-    private record DispatchWaiter<V>(QueuedDispatch<V> queued,
+    /** @param txn the transaction of the send, or null */
+    private record DispatchWaiter<V>(QueuedDispatch<V> queued, TransactionV5 txn,
                                      Consumer<org.apache.pulsar.client.api.Producer<V>> dispatch,
                                      Consumer<Throwable> failure) {
     }
@@ -540,6 +541,22 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         final Set<DispatchWaiter<V>> waiters = new LinkedHashSet<>();
         boolean running;
         boolean stopped;
+        /** Set while the queue waits, with its first waiter in it: see {@link #pauseForRegistration}. */
+        DispatchPause<V> pause;
+    }
+
+    /**
+     * One wait of a queue until the segment is registered with the transaction of its first waiter. Whoever
+     * takes it from {@link PendingDispatch#pause} goes on with the queue; for all others it's over.
+     */
+    private static final class DispatchPause<V> {
+        final DispatchWaiter<V> waiter;
+        final org.apache.pulsar.client.api.Producer<V> producer;
+
+        DispatchPause(DispatchWaiter<V> waiter, org.apache.pulsar.client.api.Producer<V> producer) {
+            this.waiter = waiter;
+            this.producer = producer;
+        }
     }
 
     /** Owns closing one physical producer, including a creation that completes after logical close. */
@@ -884,7 +901,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * at this moment, and one that the application calls before it has seen the failure.
      */
     private void failWithWaitingSends(PendingSend<T> send, Throwable failure) {
-        for (var failedSend : claimWithWaitingSends(send, failure)) {
+        for (var failedSend : claimWithWaitingSends(send, failure, false)) {
             settle(failedSend, null, failure);
         }
     }
@@ -893,12 +910,17 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * The first part of {@link #failWithWaitingSends}: take over failing these sends, and keep the others
      * called so far from their segment producers.
      *
+     * @param unlessUpToFailed do nothing if an earlier failure covers {@code send}: see {@link #failIfUpToFailed}
      * @return the sends to {@link #settle}, in call order, or none if {@code send} was already finished
      */
-    private List<PendingSend<T>> claimWithWaitingSends(PendingSend<T> send, Throwable failure) {
+    private List<PendingSend<T>> claimWithWaitingSends(PendingSend<T> send, Throwable failure,
+                                                       boolean unlessUpToFailed) {
         List<PendingSend<T>> failed = new ArrayList<>();
         long upTo = -1;
         synchronized (orderLock) {
+            if (unlessUpToFailed && isUpToFailed(send)) {
+                return failed;
+            }
             // Claimed together with moving the limit: a dispatch that skips this send because it is
             // finished must find the sends behind it failed too. If its result came first, none fails.
             if (!send.finished.compareAndSet(false, true)) {
@@ -1044,7 +1066,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         if (queuedDispatchHook != null) {
             queuedDispatchHook.accept(queued.send);
         }
-        appendToDispatchChain(routedSegmentId, queued,
+        appendToDispatchChain(routedSegmentId, queued, send.registeredTxn,
                 producer -> {
                     PendingSend<T> queuedSend = queued.take();
                     if (queuedSend == null) {
@@ -1052,6 +1074,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                     }
                     queuedSend.queuedDispatch.compareAndSet(queued, null);
                     if (abandonIfDone(queuedSend)) {
+                        return;
+                    }
+                    if (queuedSend.registeredTxn != null && failIfNotRegistered(queuedSend, producer)) {
                         return;
                     }
                     queuedSend.dispatching = true;
@@ -1066,7 +1091,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                             // take() claimed this dispatch. Do not serialize v4/user/crypto code
                             // with finish: timeout must not wait for the handoff to return. If it
                             // ends the send now, an already claimed handoff cannot be recalled.
-                            ackFuture = isShuttingDown() ? null : message.sendAsync();
+                            ackFuture = isShuttingDown() ? null : queuedSend.registeredTxn == null
+                                    ? message.sendAsync()
+                                    : ((TypedMessageBuilderImpl<T>) message).sendWithRegisteredTopicAsync();
                             if (ackFuture == null) {
                                 finish(queuedSend, null,
                                         new PulsarClientException.AlreadyClosedException("Producer already closed"));
@@ -1118,6 +1145,25 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         if (isUpToFailed(send) && queued.cancel()) {
             failIfUpToFailed(send);
         }
+        return true;
+    }
+
+    /**
+     * Fail a send if its segment couldn't be registered with its transaction. That says nothing about the segment
+     * or its producer: the sends behind it go on.
+     */
+    private boolean failIfNotRegistered(PendingSend<T> send, org.apache.pulsar.client.api.Producer<T> producer) {
+        CompletableFuture<Void> registration = send.registeredTxn.doneRegistration(producer.getTopic());
+        if (registration == null || !registration.isCompletedExceptionally()) {
+            return false;
+        }
+        registration.whenComplete((__, failure) -> {
+            // The application may have sent messages again after an earlier failure that covers this one.
+            for (var failedSend : claimWithWaitingSends(send, failure, true)) {
+                settle(failedSend, null, failure);
+            }
+            failIfUpToFailed(send);
+        });
         return true;
     }
 
@@ -1702,7 +1748,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * {@code onCreateFailure} is invoked so the caller can retry (when the segment
      * is merely gone) or fail the user-visible future.
      */
-    private void appendToDispatchChain(long segmentId, QueuedDispatch<T> queued,
+    private void appendToDispatchChain(long segmentId, QueuedDispatch<T> queued, TransactionV5 txn,
                                        Consumer<org.apache.pulsar.client.api.Producer<T>> dispatchOp,
                                        Consumer<Throwable> onCreateFailure) {
         PendingDispatch<T> start = null;
@@ -1734,12 +1780,18 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                     });
                     start = pending;
                 }
-                DispatchWaiter<T> waiter = new DispatchWaiter<>(queued, dispatchOp, onCreateFailure);
+                DispatchWaiter<T> waiter = new DispatchWaiter<>(queued, txn, dispatchOp, onCreateFailure);
                 pending.waiters.add(waiter);
                 PendingDispatch<T> waiting = pending;
                 queued.removeOnCancellation(() -> {
+                    DispatchPause<T> pause;
                     synchronized (dispatchLock) {
                         waiting.waiters.remove(waiter);
+                        pause = waiting.pause;
+                    }
+                    if (pause != null && pause.waiter == waiter) {
+                        // The waiters behind it can go on.
+                        resumeDispatch(segmentId, waiting, pause);
                     }
                 });
             } else {
@@ -1769,51 +1821,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         }
         // Waiting sends live in the removable queue instead of a chain of future dependents that
         // would retain expired, uncharged nodes behind a blocked handoff.
-        Consumer<org.apache.pulsar.client.api.Producer<T>> drain = producer -> {
-            synchronized (dispatchLock) {
-                if (!pending.stopped && !isShuttingDown()) {
-                    // Close may fail an unstarted head, but must await a batch once it owns sends.
-                    pending.running = true;
-                }
-            }
-            while (true) {
-                DispatchWaiter<T> waiter = null;
-                boolean closing;
-                synchronized (dispatchLock) {
-                    closing = pending.stopped || isShuttingDown() || pending.head.isCompletedExceptionally();
-                    if (!closing) {
-                        var iterator = pending.waiters.iterator();
-                        if (iterator.hasNext()) {
-                            waiter = iterator.next();
-                            iterator.remove();
-                        } else {
-                            // The previous dispatch returned before publishing an idle queue. A new
-                            // head may start now without running ahead of any physical handoff here.
-                            pendingDispatches.remove(segmentId, pending);
-                        }
-                    }
-                }
-                if (closing) {
-                    pending.head.completeExceptionally(
-                            new PulsarClientException.AlreadyClosedException("Producer already closed"));
-                    return;
-                }
-                if (waiter == null) {
-                    pending.head.complete(producer);
-                    return;
-                }
-                try {
-                    waiter.dispatch().accept(producer);
-                } catch (Throwable failure) {
-                    try {
-                        waiter.failure().accept(failure);
-                    } finally {
-                        pending.head.completeExceptionally(failure);
-                    }
-                    return;
-                }
-            }
-        };
+        Consumer<org.apache.pulsar.client.api.Producer<T>> drain =
+                producer -> drainDispatch(segmentId, pending, producer);
         var creation = getOrCreateSegmentProducerAsync(segmentId);
         // Preserve warm dispatch on its caller while keeping a cold creation's burst off the IO
         // thread completing it. Both paths invoke physical/user/crypto code outside dispatchLock.
@@ -1840,6 +1849,138 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         });
     }
 
+    /** Hand the waiters of a queue to the segment producer, in order, until none is left or the queue has to wait. */
+    private void drainDispatch(long segmentId, PendingDispatch<T> pending,
+                               org.apache.pulsar.client.api.Producer<T> producer) {
+        synchronized (dispatchLock) {
+            if (!pending.stopped && !isShuttingDown()) {
+                // Close may fail an unstarted head, but must await a batch once it owns sends.
+                pending.running = true;
+            }
+        }
+        while (true) {
+            DispatchWaiter<T> waiter = null;
+            DispatchWaiter<T> unregistered = null;
+            boolean dropped = false;
+            boolean closing;
+            synchronized (dispatchLock) {
+                closing = pending.stopped || isShuttingDown() || pending.head.isCompletedExceptionally();
+                if (!closing) {
+                    var iterator = pending.waiters.iterator();
+                    if (iterator.hasNext()) {
+                        waiter = iterator.next();
+                        if (waiter.txn() != null && !isActive(segmentId)) {
+                            // For a plain message, the closed producer's failure does the same. A transaction
+                            // would count that as a failed operation, and couldn't be committed.
+                            dropped = true;
+                        } else if (waiter.txn() != null
+                                && waiter.txn().doneRegistration(producer.getTopic()) == null) {
+                            unregistered = waiter;
+                        } else {
+                            iterator.remove();
+                        }
+                    } else {
+                        // The previous dispatch returned before publishing an idle queue. A new
+                        // head may start now without running ahead of any physical handoff here.
+                        pendingDispatches.remove(segmentId, pending);
+                    }
+                }
+            }
+            if (closing) {
+                pending.head.completeExceptionally(
+                        new PulsarClientException.AlreadyClosedException("Producer already closed"));
+                return;
+            }
+            if (waiter == null) {
+                pending.head.complete(producer);
+                return;
+            }
+            if (dropped) {
+                failDroppedDispatch(segmentId, pending);
+                return;
+            }
+            if (unregistered != null) {
+                if (pauseForRegistration(segmentId, pending, unregistered, producer)) {
+                    return;
+                }
+                continue;
+            }
+            try {
+                waiter.dispatch().accept(producer);
+            } catch (Throwable failure) {
+                try {
+                    waiter.failure().accept(failure);
+                } finally {
+                    pending.head.completeExceptionally(failure);
+                }
+                return;
+            }
+        }
+    }
+
+    /**
+     * Let a queue wait until the segment is registered with the transaction of its first waiter. The v4 producer
+     * would register it too, but enqueue the message only after that, and so after the ones sent behind it.
+     *
+     * <p>The waiter stays in the queue, and the queue isn't running, so that a timeout, close and a layout that
+     * drops the segment end the wait as they do while the segment producer is being created.
+     *
+     * @return false if the waiter or the queue has ended meanwhile
+     */
+    private boolean pauseForRegistration(long segmentId, PendingDispatch<T> pending, DispatchWaiter<T> waiter,
+                                         org.apache.pulsar.client.api.Producer<T> producer) {
+        CompletableFuture<Void> registration = waiter.txn().registerTopic(producer.getTopic());
+        DispatchPause<T> pause = new DispatchPause<>(waiter, producer);
+        synchronized (dispatchLock) {
+            if (pending.stopped || isShuttingDown() || !pending.waiters.contains(waiter)) {
+                return false;
+            }
+            pending.pause = pause;
+            pending.running = false;
+        }
+        registration.whenComplete((__, ___) -> resumeDispatch(segmentId, pending, pause));
+        if (!isActive(segmentId)) {
+            // Dropped just before the pause could be seen.
+            failPausedDispatch(segmentId, pending);
+        }
+        return true;
+    }
+
+    /** End a pause, if it isn't over yet, and go on with the queue on the dispatch executor. */
+    private void resumeDispatch(long segmentId, PendingDispatch<T> pending, DispatchPause<T> pause) {
+        synchronized (dispatchLock) {
+            if (pending.pause != pause) {
+                return;
+            }
+            pending.pause = null;
+        }
+        try {
+            dispatchExecutor.execute(() -> drainDispatch(segmentId, pending, pause.producer));
+        } catch (RejectedExecutionException e) {
+            pending.head.completeExceptionally(
+                    new PulsarClientException.AlreadyClosedException("Producer already closed"));
+        }
+    }
+
+    /**
+     * The layout has dropped the segment of a paused queue: its sends go to the successors, without waiting for a
+     * registration that they don't need any more.
+     */
+    private void failPausedDispatch(long segmentId, PendingDispatch<T> pending) {
+        synchronized (dispatchLock) {
+            if (pending.pause == null) {
+                return;
+            }
+            pending.pause = null;
+        }
+        failDroppedDispatch(segmentId, pending);
+    }
+
+    private void failDroppedDispatch(long segmentId, PendingDispatch<T> pending) {
+        pending.head.completeExceptionally(
+                new PulsarClientException("Segment " + segmentId + " " + SEGMENT_NOT_ACTIVE));
+    }
+
     private void failPendingDispatch(long segmentId, PendingDispatch<T> pending, Throwable failure) {
         List<DispatchWaiter<T>> waiters;
         List<PendingSend<T>> failed = List.of();
@@ -1851,7 +1992,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             for (var waiter : waiters) {
                 PendingSend<T> send = waiter.queued().send.get();
                 if (send != null && failed.isEmpty()) {
-                    failed = claimWithWaitingSends(send, failure);
+                    failed = claimWithWaitingSends(send, failure, false);
                 }
             }
         }
@@ -1877,12 +2018,17 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
 
     /** Drop the dispatch chain of a segment the layout dropped, keeping its tail until it completes. */
     private void dropDispatchChain(long segmentId) {
+        PendingDispatch<T> pending;
         synchronized (dispatchLock) {
             var tail = dispatchChains.remove(segmentId);
             if (tail != null && !tail.isDone()) {
                 droppedChainTails.add(tail);
                 tail.whenComplete((__, ___) -> droppedChainTails.remove(tail));
             }
+            pending = pendingDispatches.get(segmentId);
+        }
+        if (pending != null) {
+            failPausedDispatch(segmentId, pending);
         }
     }
 
@@ -1987,6 +2133,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                     // Claim under the same lock as the drainer: no selected head can start a batch
                     // between this snapshot and the exceptional completion outside the lock.
                     pending.stopped = true;
+                    pending.pause = null;
                     heads.add(pending);
                 }
             }

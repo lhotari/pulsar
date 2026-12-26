@@ -18,7 +18,9 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import org.apache.pulsar.client.api.PulsarClientException.TransactionHasOperationFailedException;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
@@ -55,6 +57,9 @@ final class TransactionV5 implements Transaction {
     private CompletableFuture<Void> commitAttempt;
     /** Completed when {@link #pendingSends} gets to zero; set while a commit waits for that. */
     private CompletableFuture<Void> sendsSettled;
+
+    /** The segment topics registered with the transaction, each before the first message is sent to it. */
+    private final Map<String, CompletableFuture<Void>> registeredTopics = new ConcurrentHashMap<>();
 
     TransactionV5(TransactionImpl v4Transaction) {
         this.v4Transaction = v4Transaction;
@@ -135,6 +140,23 @@ final class TransactionV5 implements Transaction {
         if (settled != null) {
             settled.complete(null);
         }
+    }
+
+    /** The registration of a segment topic, which may have failed, or null if it isn't done. */
+    CompletableFuture<Void> doneRegistration(String topic) {
+        CompletableFuture<Void> registration = registeredTopics.get(topic);
+        return registration != null && registration.isDone() ? registration : null;
+    }
+
+    /**
+     * Register a segment topic with the transaction, once for all producers. Started in the common pool: the
+     * coordinator client can block the calling thread, which may hold a producer's lock or be the one that has to
+     * handle the coordinator's responses.
+     */
+    CompletableFuture<Void> registerTopic(String topic) {
+        return registeredTopics.computeIfAbsent(topic, __ -> CompletableFuture
+                .supplyAsync(() -> v4Transaction.registerProducedTopic(topic))
+                .thenCompose(registration -> registration));
     }
 
     /** The failure of an operation that this transaction doesn't take any more. */
