@@ -2058,7 +2058,8 @@ public class ScalableTopicController {
         AtomicReference<T> result = new AtomicReference<>();
         return layoutMutations.sequential(() -> {
             if (!isCurrentTerm(operationTerm)) {
-                return CompletableFuture.failedFuture(new IllegalStateException("Lost leadership: " + topicName));
+                return CompletableFuture.failedFuture(
+                        new NotControllerLeaderException("Lost leadership: " + topicName));
             }
             return action.get().thenApply(value -> {
                 result.set(value);
@@ -2872,7 +2873,7 @@ public class ScalableTopicController {
 
     private void checkLeader() {
         if (!isLeader()) {
-            throw new IllegalStateException("This broker is not the leader for topic: " + topicName);
+            throw new NotControllerLeaderException("This broker is not the leader for topic: " + topicName);
         }
     }
 
