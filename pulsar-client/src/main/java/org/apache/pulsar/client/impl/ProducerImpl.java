@@ -595,7 +595,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             return;
         }
 
-        if (!canEnqueueRequest(callback, message.getSequenceId(), uncompressedSize)) {
+        // Read once: the configuration can change while a message is sent
+        final boolean blockIfQueueFull = conf.isBlockIfQueueFull();
+        if (!canEnqueueRequest(callback, message.getSequenceId(), uncompressedSize, blockIfQueueFull)) {
             payload.release();
             return;
         }
@@ -686,10 +688,11 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         // Without blockIfQueueFull, each chunk needs a permit. With it, the message keeps the one that it has: a send
         // that waited for further permits could wait for those that its own thread has to release, or that another
         // waiting send holds, and the chunks must not be separated by a wait.
-        final boolean onePermitPerMessage = conf.isBlockIfQueueFull();
+        final boolean onePermitPerMessage = blockIfQueueFull;
         if (!onePermitPerMessage) {
             for (int i = 0; i < (totalChunks - 1); i++) {
-                if (!canEnqueueRequest(callback, message.getSequenceId(), 0 /* The memory was already reserved */)) {
+                if (!canEnqueueRequest(callback, message.getSequenceId(), 0 /* The memory was already reserved */,
+                        blockIfQueueFull)) {
                     compressedPayload.release();
                     client.getMemoryLimitController().releaseMemory(uncompressedSize);
                     semaphoreRelease(i + 1);
@@ -1336,7 +1339,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         }
     }
 
-    private boolean canEnqueueRequest(SendCallback callback, long sequenceId, int payloadSize) {
+    private boolean canEnqueueRequest(SendCallback callback, long sequenceId, int payloadSize,
+                                      boolean blockIfQueueFull) {
         if (conf.isMemoryLimitAdmittedUpstream()) {
             // The caller already admitted this message against the client memory limit before handing
             // it over (see ProducerConfigurationData#memoryLimitAdmittedUpstream). Only account for the
@@ -1345,7 +1349,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             return true;
         }
         try {
-            if (conf.isBlockIfQueueFull()) {
+            if (blockIfQueueFull) {
                 if (semaphore.isPresent()) {
                     semaphore.get().acquire();
                 }
@@ -1652,23 +1656,22 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 op.chunkedMessageCtx.firstChunkMessageId = new MessageIdImpl(ledgerId, entryId, partitionIndex);
             } else if (op.chunkId == op.totalChunks - 1) {
                 op.chunkedMessageCtx.lastChunkMessageId = new MessageIdImpl(ledgerId, entryId, partitionIndex);
-                op.setMessageId(op.chunkedMessageCtx.getChunkMessageId());
+                if (op.chunkedMessageCtx.firstError == null) {
+                    op.setMessageId(op.chunkedMessageCtx.getChunkMessageId());
+                }
             }
         }
 
 
-        // if message is chunked then call callback only on last chunk
-        if (op.totalChunks <= 1 || (op.chunkId == op.totalChunks - 1)) {
-            try {
-                // Need to protect ourselves from any exception being thrown in the future handler from the
-                // application
-                op.sendComplete(null);
-            } catch (Throwable t) {
-                log.warn()
-                        .attr("msg", sequenceId)
-                        .exception(t)
-                        .log("Got exception while completing the callback for msg");
-            }
+        try {
+            // Need to protect ourselves from any exception being thrown in the future handler from the
+            // application
+            op.completeQueued(null);
+        } catch (Throwable t) {
+            log.warn()
+                    .attr("msg", sequenceId)
+                    .exception(t)
+                    .log("Got exception while completing the callback for msg");
         }
         releaseOpCmdAndRecycle(op);
     }
@@ -1731,7 +1734,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                     pendingMessages.remove();
                     releaseSemaphoreForSendOp(op);
                     try {
-                        op.sendComplete(
+                        op.completeQueued(
                                 new PulsarClientException.ChecksumException(
                                         format("The checksum of the message which is produced by producer %s to the "
                                                 + "topic "
@@ -1770,7 +1773,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             pendingMessages.remove();
             releaseSemaphoreForSendOp(op);
             try {
-                op.sendComplete(
+                op.completeQueued(
                         new PulsarClientException.NotAllowedException(errorMsg));
             } catch (Throwable t) {
                 log.warn()
@@ -1831,6 +1834,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         // Those shares prevent recycling/reuse for another message even if the failed op is recycled
         // before processOpSendMsg returns. Release them only after the builder has checked this flag.
         private boolean sendFailed;
+        // The first error of a chunk that was in the pending queue: the last chunk completes the send with it.
+        private Exception firstError;
 
         public ChunkMessageIdImpl getChunkMessageId() {
             return new ChunkMessageIdImpl(firstChunkMessageId, lastChunkMessageId);
@@ -1848,6 +1853,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             ChunkedMessageCtx chunkedMessageCtx = RECYCLER.get();
             chunkedMessageCtx.setRefCnt(totalChunks);
             chunkedMessageCtx.sendFailed = false;
+            chunkedMessageCtx.firstError = null;
             return chunkedMessageCtx;
         }
 
@@ -1861,6 +1867,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         protected void deallocate() {
             this.firstChunkMessageId = null;
             this.lastChunkMessageId = null;
+            this.firstError = null;
             recyclerHandle.recycle(this);
         }
 
@@ -1989,6 +1996,24 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 this.firstSentAt = this.lastSentAt;
             }
             ++this.retryCount;
+        }
+
+        /**
+         * Completes the send of an operation that was in the pending queue, or only keeps the error if it is a chunk
+         * with others behind it in the queue. The last chunk holds the permit and the memory of the message, so a
+         * callback that ran earlier and sent again could wait for them on the thread that has to release them.
+         */
+        void completeQueued(Exception e) {
+            if (totalChunks > 1) {
+                if (e != null && chunkedMessageCtx.firstError == null) {
+                    chunkedMessageCtx.firstError = e;
+                }
+                if (chunkId != totalChunks - 1) {
+                    return;
+                }
+                e = chunkedMessageCtx.firstError;
+            }
+            sendComplete(e);
         }
 
         void sendComplete(final Exception e) {
@@ -2809,19 +2834,16 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         }
     }
 
-    /** Fails an operation that {@link #failPendingMessages} has taken out of the pending queue. */
+    /** Fails an operation that has been taken out of the pending queue. */
     private void failDetachedOp(OpSendMsg op, PulsarClientException ex) {
         // Give the op's permits and memory back before completing its callback, like the other completion
         // paths: a caller woken by the failed send, or a retry from the callback, must find them released.
         releaseSemaphoreForSendOp(op);
         try {
             ex.setSequenceId(op.sequenceId);
-            // if message is chunked then call callback only on last chunk
-            if (op.totalChunks <= 1 || (op.chunkId == op.totalChunks - 1)) {
-                // Need to protect ourselves from any exception being thrown in the future handler from the
-                // application
-                op.sendComplete(ex);
-            }
+            // Need to protect ourselves from any exception being thrown in the future handler from the
+            // application
+            op.completeQueued(ex);
         } catch (Throwable t) {
             log.warn()
                     .attr("sequenceId", op.sequenceId)
@@ -3160,7 +3182,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
      * a non-last chunk: its failure stops the builder, so no last-chunk operation will be created to
      * settle the message future, interceptor payload retain and pending-message metrics.
      *
-     * <p>Keep this separate from failPendingMessages: that method settles already-queued operations
+     * <p>Keep this separate from failDetachedOp: that method settles already-queued operations
      * and invokes chunked-message callbacks only for the last chunk. Here the failed op returns its
      * own accounting, while the builder releases the claims for chunks that will never be created.
      */
@@ -3254,19 +3276,13 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         loopEndDueToSchemaRegisterNeeded = op;
                         break;
                     } else {
-                        // This scenario will never happen because the message will be removed from the queue as soon
-                        // as it was set to "schemaState -> Broken".
+                        // Another chunk of the message that has just failed. A message without chunks was removed from
+                        // the queue as soon as it was set to "schemaState -> Broken".
                         SchemaInfo msgSchemaInfo = op.msg.hasReplicateFrom() ? op.msg.getSchemaInfoForReplicator()
                                 : op.msg.getSchemaInfo();
-                        log.error()
-                                .attr("expected", SchemaUtils.jsonifySchemaInfo(msgSchemaInfo, false))
-                                .log("A message attempts to register new"
-                                        + " schema, but failed. It should be"
-                                        + " removed from the pending queue"
-                                        + " but not, which is not expected.");
-                        releaseSemaphoreForSendOp(op);
                         msgIterator.remove();
-                        releaseOpCmdAndRecycle(op);
+                        failDetachedOp(op, new IncompatibleSchemaException(
+                                format("[%s] [%s] incompatible schema %s", topic, producerName, msgSchemaInfo)));
                         continue;
                     }
                 } else if (op.msg == latestMsgAttemptedRegisteredSchema && failedIncompatibleSchema
@@ -3299,17 +3315,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         op.rePopulate.run();
                     }
                     msgIterator.remove();
-                    try {
-                        // Need to protect ourselves from any exception being thrown in the future handler from the
-                        // application
-                        op.sendComplete(new IncompatibleSchemaException(failedMsg));
-                    } catch (Throwable t) {
-                        log.warn().attr("publishing", failedMsg)
-                                .exception(t)
-                                .log("Got exception while completing the failed publishing");
-                    }
-                    releaseSemaphoreForSendOp(op);
-                    releaseOpCmdAndRecycle(op);
+                    failDetachedOp(op, new IncompatibleSchemaException(failedMsg));
                     continue;
                 } else if (op.msg.getSchemaState() == None) {
                     // Event 1-1.

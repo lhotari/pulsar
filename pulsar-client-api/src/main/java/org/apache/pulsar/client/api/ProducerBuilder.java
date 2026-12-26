@@ -184,7 +184,7 @@ public interface ProducerBuilder<T> extends Cloneable {
      * explicitly is how an application asks for a producer with no message-count limit, on a
      * partitioned topic as well.
      *
-     * <p>What the setting counts for a chunked message ({@link #enableChunking(boolean)}) depends on
+     * <p>What a limit above 0 counts for a chunked message ({@link #enableChunking(boolean)}) depends on
      * {@link #blockIfQueueFull(boolean)}: without it, each chunk counts as a message, and a message with more chunks
      * than {@code maxPendingMessages} can't be sent. With it, the whole message counts as one, whatever its number of
      * chunks. With a value of 10, ten large messages can then be pending with all their chunks. To bound the memory of
