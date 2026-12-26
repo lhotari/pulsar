@@ -1026,22 +1026,30 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
                     session.start()
                             .thenAcceptAsync(session::pushInitialResponse, ctx.executor())
-                            .exceptionally(ex -> {
+                            // On the event loop, where the layouts are sent
+                            .exceptionallyAsync(ex -> {
                                 Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                                if (session.isLayoutSent()) {
+                                    // An update has overtaken this. The client watches the topic already, and would
+                                    // not notice that the session ends.
+                                    log.warn().attr("topic", topicName).exception(cause)
+                                            .log("Ignoring the failure of a ScalableTopicLookup that an update"
+                                                    + " has answered");
+                                    return null;
+                                }
                                 log.warn().attr("topic", topicName).exception(cause)
                                         .log("ScalableTopicLookup failed");
-                                var removed = dagWatchSessions.remove(sessionId);
-                                if (removed != null) {
-                                    removed.stopMetricsTracking();
-                                }
+                                boolean current = dagWatchSessions.remove(sessionId, session);
                                 session.close();
                                 request.failure();
-                                ctx.executor().execute(() ->
+                                if (current) {
+                                    // Otherwise the client has closed or replaced the session. The error would end the
+                                    // new one, which has the same ID.
                                     ctx.writeAndFlush(Commands.newScalableTopicError(sessionId,
-                                            ServerError.TopicNotFound, cause.getMessage()))
-                                );
+                                            ServerError.TopicNotFound, cause.getMessage()));
+                                }
                                 return null;
-                            });
+                            }, ctx.executor());
                 })
                 .exceptionally(ex -> {
                     logAuthException(remoteAddress, "scalable-topic-lookup", getPrincipal(),

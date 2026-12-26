@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.broker.resources.PulsarResources;
+import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.scalable.ConsumerAssignment;
 import org.apache.pulsar.broker.service.scalable.ConsumerSession;
@@ -252,6 +253,59 @@ public class ScalableTopicRequestMetricsTest {
         assertSessions("topic", 1);
         channel.close();
         assertSessions("topic", 0);
+    }
+
+    /** The topic was migrated meanwhile. The client has its layout, and wouldn't notice the end of the session. */
+    @Test
+    public void aLateLookupFailureDoesNotEndASessionThatWorks() {
+        var resources = spyScalableResources();
+        var partitions = new CompletableFuture<PartitionedTopicMetadata>();
+        var lookups = new AtomicInteger();
+        doAnswer(__ -> {
+            lookups.incrementAndGet();
+            return partitions;
+        }).when(brokerService).fetchPartitionedTopicMetadataAsync(any());
+        connect();
+        channel.writeInbound(Commands.newScalableTopicLookup(1, "persistent://public/default/t"));
+        // The lookup is past the metadata read, which finds nothing.
+        await().until(lookups::get, count -> count == 1);
+        var session = dagSessions.get(0);
+        session.onMetadataChanged(ScalableTopicMetadata.builder().epoch(1).build());
+        assertThat(readResponse().getScalableTopicUpdate().getDag().getEpoch()).isEqualTo(1);
+
+        partitions.completeExceptionally(new IllegalStateException("lookup failed"));
+        channel.runPendingTasks();
+        assertThat(channel.<Object>readOutbound()).as("no error").isNull();
+        verify(resources, never()).deregisterPathListener(any());
+        assertSessions("topic", 1);
+        assertRequestCount("lookup", "success", 1);
+        assertRequestCount("lookup", "failure", 0);
+        session.onMetadataChanged(ScalableTopicMetadata.builder().epoch(2).build());
+        assertThat(readResponse().getScalableTopicUpdate().getDag().getEpoch()).isEqualTo(2);
+    }
+
+    /** The client has closed the session, and opened another one with the same ID, before the first lookup fails. */
+    @Test
+    public void aLateLookupFailureDoesNotEndTheSessionThatFollows() {
+        spyScalableResources();
+        var partitions = new CompletableFuture<PartitionedTopicMetadata>();
+        var lookups = new AtomicInteger();
+        doAnswer(__ -> lookups.incrementAndGet() == 1 ? partitions
+                : CompletableFuture.completedFuture(new PartitionedTopicMetadata(0)))
+                .when(brokerService).fetchPartitionedTopicMetadataAsync(any());
+        connect();
+        channel.writeInbound(Commands.newScalableTopicLookup(1, "persistent://public/default/t"));
+        await().until(lookups::get, count -> count == 1);
+        channel.writeInbound(Commands.newScalableTopicClose(1));
+        channel.writeInbound(Commands.newScalableTopicLookup(1, "persistent://public/default/t"));
+        assertThat(readResponse().getScalableTopicUpdate().hasError()).isFalse();
+
+        partitions.completeExceptionally(new IllegalStateException("lookup failed"));
+        channel.runPendingTasks();
+        assertThat(channel.<Object>readOutbound()).as("no error").isNull();
+        assertSessions("topic", 1);
+        dagSessions.get(1).onMetadataChanged(ScalableTopicMetadata.builder().epoch(2).build());
+        assertThat(readResponse().getScalableTopicUpdate().getDag().getEpoch()).isEqualTo(2);
     }
 
     @Test
