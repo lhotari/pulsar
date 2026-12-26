@@ -777,7 +777,9 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         // sync don't carry the batch size
         // when one position is ack by transaction the batch size is for `and` operation.
         if (!individualAckPositions.containsKey(position)) {
-            this.individualAckPositions.put(position, new MutablePair<>(position, 0));
+            // The caller acknowledges the position in the cursor next, and that must not include the acks of
+            // transactions that are merged into this map meanwhile.
+            this.individualAckPositions.put(position, new MutablePair<>(copyWithAckSet(position), 0));
         } else {
             andAckSet(this.individualAckPositions.get(position).left, position);
         }
@@ -968,6 +970,12 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
+    private static Position copyWithAckSet(Position position) {
+        long[] ackSet = getAckSetArrayOrNull(position);
+        return createPositionWithAckSet(position.getLedgerId(), position.getEntryId(),
+                ackSet == null ? null : Arrays.copyOf(ackSet, ackSet.length));
+    }
+
     private static void mergeIndividualAckPosition(Map<Position, MutablePair<Position, Integer>> positions,
                                                    MutablePair<Position, Integer> ack) {
         Position position = ack.left;
@@ -979,9 +987,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         MutablePair<Position, Integer> merged = positions.get(position);
         if (merged == null) {
             // Merging another transaction's indexes must not change the mask this transaction commits.
-            Position copy = createPositionWithAckSet(position.getLedgerId(), position.getEntryId(),
-                    Arrays.copyOf(ackSet, ackSet.length));
-            positions.put(position, MutablePair.of(copy, ack.right));
+            positions.put(position, MutablePair.of(copyWithAckSet(position), ack.right));
         } else {
             merged.setRight(ack.right);
             andAckSet(merged.left, position);
