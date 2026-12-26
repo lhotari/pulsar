@@ -37,6 +37,7 @@ import org.apache.pulsar.client.api.v5.V5ClientBaseTest;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
 import org.apache.pulsar.common.scalable.HashRange;
@@ -112,6 +113,7 @@ public class ScalableTopicSegmentDeleteTxnStateTest extends V5ClientBaseTest {
         String parent = abortThenSplit(topic, client, producer);
         PersistentTopic parentTopic = (PersistentTopic) getPulsar().getBrokerService()
                 .getTopicIfExists(parent).get().orElseThrow();
+        parentTopic.createSubscription("sub", InitialPosition.Earliest, false, null).get();
         ((ManagedLedgerImpl) parentTopic.getManagedLedger()).setFenced();
 
         admin.scalableTopics().deleteSegment(parent, true);

@@ -146,9 +146,13 @@ public class DeleteTopicWithFencedLedgerTest extends BrokerTestBase {
         // Written in another session: the broker's lock takes a node of its own session for its own.
         String ownerPath = ServiceUnitUtils.path(bundle);
         MockZooKeeperSession otherSession = MockZooKeeperSession.newInstance(mockZooKeeper);
-        otherSession.delete(ownerPath, -1);
-        otherSession.create(ownerPath, ObjectMapperFactory.getMapper().writer().writeValueAsBytes(anotherBroker),
-                ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL);
+        byte[] owner = ObjectMapperFactory.getMapper().writer().writeValueAsBytes(anotherBroker);
+        // The broker's lock can create its node again in between.
+        Awaitility.await().atMost(TIMEOUT).ignoreExceptionsInstanceOf(KeeperException.class).until(() -> {
+            otherSession.delete(ownerPath, -1);
+            otherSession.create(ownerPath, owner, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL);
+            return true;
+        });
 
         CompletableFuture<Void> deletion = pulsar.getBrokerService().deleteTopic(topic, true);
 
@@ -180,20 +184,22 @@ public class DeleteTopicWithFencedLedgerTest extends BrokerTestBase {
     /** The other cluster of the namespace goes on using the permissions. */
     @Test(timeOut = 120_000)
     public void testTopicIsDeletedWithoutPermissionsWhenClusterIsRemoved() throws Exception {
-        admin.clusters().createCluster("other", ClusterData.builder().serviceUrl("http://other:8080").build());
-        admin.tenants().createTenant("two-clusters", new TenantInfoImpl(Set.of(), Set.of("test", "other")));
-        String namespace = "two-clusters/ns";
+        String otherCluster = "other-" + UUID.randomUUID();
+        String tenant = "two-clusters-" + UUID.randomUUID();
+        admin.clusters().createCluster(otherCluster, ClusterData.builder().serviceUrl("http://other:8080").build());
+        admin.tenants().createTenant(tenant, new TenantInfoImpl(Set.of(), Set.of("test", otherCluster)));
+        String namespace = tenant + "/ns";
         admin.namespaces().createNamespace(namespace, Set.of("test"));
         String topic = newTopic(namespace);
         ManagedLedgerImpl ledger = load(topic, true);
         pulsar.getPulsarResources().getNamespaceResources().setPolicies(NamespaceName.get(namespace), policies -> {
             policies.auth_policies.getTopicAuthentication().put(topic, Map.of("role", Set.of(AuthAction.consume)));
-            policies.replication_clusters = Set.of("test", "other");
+            policies.replication_clusters = Set.of("test", otherCluster);
             return policies;
         });
         ledger.setFenced();
 
-        admin.topicPolicies(true).setReplicationClusters(topic, List.of("other"));
+        admin.topicPolicies(true).setReplicationClusters(topic, List.of(otherCluster));
 
         Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
             assertThat(managedLedgerExists(topic)).isFalse();
