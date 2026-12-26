@@ -227,6 +227,31 @@ public class ProducerBatchFailureTest {
         softly.assertAll();
     }
 
+    /** Each callback sends a too-large message again, in a batch that is full at once, until the stack overflows. */
+    @Test(dataProvider = "builders")
+    public void sendAfterAStackOverflowInACallback(String name, BatcherBuilder builder) throws Exception {
+        create(builder, null);
+        ConnectionHandler connection = mock(ConnectionHandler.class);
+        when(connection.getMaxMessageSize()).thenReturn(200_100);
+        doReturn(connection).when(producer).getConnectionHandler();
+        AtomicInteger sends = new AtomicInteger();
+        Thread sender = new Thread(null, () -> sendTooLargeAgain(sends), "overflowing-sender", 512 * 1024);
+        sender.start();
+        sender.join();
+        assertThat(sends).as("the sends must be nested").hasValueGreaterThan(10);
+
+        assertThat(sendFullBatchThatIsTooLarge()).isCompletedExceptionally();
+    }
+
+    private void sendTooLargeAgain(AtomicInteger sends) {
+        sends.incrementAndGet();
+        sendFullBatchThatIsTooLarge().whenComplete((id, e) -> sendTooLargeAgain(sends));
+    }
+
+    private CompletableFuture<MessageId> sendFullBatchThatIsTooLarge() {
+        return producer.newMessage().key("a").value(new byte[200_000]).property("p", "x".repeat(200)).sendAsync();
+    }
+
     /** The allocation of a batch's buffer fails, which is after the batch has its first callback. */
     @Test(dataProvider = "builders")
     public void firstMessageWithoutMemoryForItsBatch(String name, BatcherBuilder builder) {
@@ -322,7 +347,7 @@ public class ProducerBatchFailureTest {
         assertThat(sequenceIds).containsExactly(1L, 2L);
     }
 
-    /** The first callback closes the producer. The close ends the other sends before it closes the interceptors. */
+    /** The first callback closes the producer. The close ends the other batches before it closes the interceptors. */
     @Test(dataProvider = "builders")
     public void closeFromTheCallbackOfATimeout(String name, BatcherBuilder builder) {
         ProducerInterceptors interceptors = interceptors();
@@ -338,6 +363,27 @@ public class ProducerBatchFailureTest {
         producer.failPendingMessages(null, new PulsarClientException.TimeoutException("timed out"));
 
         assertEndedBeforeClose(interceptors, first, queued, inBatch);
+    }
+
+    /** The other messages of the same batch can only end after the callback, which is after the close. */
+    @Test(dataProvider = "builders")
+    public void closeFromTheFirstCallbackOfABatch(String name, BatcherBuilder builder) {
+        ProducerInterceptors interceptors = interceptors();
+        create(builder, null, memory, interceptors);
+        CompletableFuture<MessageId> first = send("a", 10);
+        CompletableFuture<MessageId> second = send("a", 10);
+        CompletableFuture<Void> closed = first.handle((id, e) -> producer.closeAsync().isDone())
+                .thenAccept(done -> assertThat(done).isTrue());
+
+        producer.failPendingMessages(null, new PulsarClientException.TimeoutException("timed out"));
+
+        assertThat(closed).isCompleted();
+        SoftAssertions softly = new SoftAssertions();
+        softly.assertThat(first).isCompletedExceptionally();
+        softly.assertThat(second).isCompletedExceptionally();
+        assertReleased(softly);
+        softly.assertAll();
+        verify(interceptors, times(2)).onSendAcknowledgement(any(), any(), any(), any());
     }
 
     @Test(dataProvider = "multiBuilders")
