@@ -370,9 +370,9 @@ public class TransactionMetadataStoreServiceTest extends BrokerTestBase {
                 assertTrue(e.getCause() instanceof CoordinatorException.InvalidTxnStatusException);
             }
         } else {
-            // While the store isn't ready, the op is retried instead of failing
+            // While the store isn't ready, the op is retried instead of failing. Each try updates the status once.
             Awaitility.await().untilAsserted(() -> verify(transactionMetadataStoreService, atLeast(2))
-                    .endTransaction(eq(txnID), eq(TxnAction.COMMIT.getValue()), eq(false), any()));
+                    .updateTxnStatus(eq(txnID), any(), any(), eq(false)));
             assertFalse(completableFuture.isDone());
         }
 

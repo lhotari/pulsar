@@ -26,6 +26,7 @@ import static org.apache.pulsar.transaction.coordinator.impl.DisabledTxnLogBuffe
 import static org.apache.pulsar.transaction.coordinator.impl.MLTransactionLogImpl.TRANSACTION_LOG_PREFIX;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
@@ -175,6 +176,7 @@ import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -2181,5 +2183,56 @@ public class TransactionTest extends TransactionTestBase {
         }
         assertEquals(messages1.size(), 1);
         assertEquals(messages1.get(0).getValue(), body);
+    }
+
+    @DataProvider
+    public Object[][] commitOrAbort() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "commitOrAbort", timeOut = 60000)
+    public void testRetryOfEndAfterOtherTopicWasTerminated(boolean commit) throws Exception {
+        String terminated = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/terminated");
+        String failing = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/failing");
+        @Cleanup
+        Producer<String> producer1 = pulsarClient.newProducer(Schema.STRING).topic(terminated).create();
+        @Cleanup
+        Producer<String> producer2 = pulsarClient.newProducer(Schema.STRING).topic(failing).create();
+        Transaction txn = pulsarClient.newTransaction().withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
+        producer1.newMessage(txn).value("message").send();
+        producer2.newMessage(txn).value("message").send();
+
+        BrokerService brokerService = pulsarServiceList.get(0).getBrokerService();
+        ManagedLedger terminatedLedger =
+                ((PersistentTopic) brokerService.getTopicReference(terminated).orElseThrow()).getManagedLedger();
+        Topic failingTopic = brokerService.getTopicReference(failing).orElseThrow();
+        CompletableFuture<Void> firstEnd = new CompletableFuture<>();
+        Topic failsTwice = mock(Topic.class);
+        when(failsTwice.endTxn(any(TxnID.class), anyInt(), anyLong()))
+                .thenReturn(firstEnd)
+                .thenReturn(CompletableFuture.failedFuture(new TimeoutException("injected")))
+                .thenAnswer(call -> failingTopic.endTxn(call.getArgument(0), call.getArgument(1),
+                        call.getArgument(2)));
+        CompletableFuture<Optional<Topic>> topicFuture = brokerService.getTopics()
+                .put(failing, CompletableFuture.completedFuture(Optional.of(failsTwice)));
+        try {
+            CompletableFuture<Void> end = commit ? txn.commit() : txn.abort();
+            // The message and the marker
+            Awaitility.await().untilAsserted(() -> assertEquals(terminatedLedger.getNumberOfEntries(), 2));
+            admin.topics().terminateTopic(terminated);
+            firstEnd.completeExceptionally(new TimeoutException("injected"));
+            end.get(20, TimeUnit.SECONDS);
+        } finally {
+            brokerService.getTopics().put(failing, topicFuture);
+        }
+
+        assertEquals(terminatedLedger.getNumberOfEntries(), 2);
+        for (String topic : List.of(terminated, failing)) {
+            @Cleanup
+            Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic)
+                    .startMessageId(MessageId.earliest).create();
+            Message<String> message = reader.readNext(commit ? 10 : 1, TimeUnit.SECONDS);
+            assertEquals(message == null ? null : message.getValue(), commit ? "message" : null);
+        }
     }
 }
