@@ -192,7 +192,9 @@ public class NonPersistentSubscription extends AbstractSubscription {
 
         // invalid consumer remove will throw an exception
         // decrement usage is triggered only for valid consumer close
-        topic.decrementUsageCount();
+        if (consumer.releaseUsageCount()) {
+            topic.decrementUsageCount();
+        }
         log.debug()
                 .attr("consumerName", consumer.consumerName())
                 .attr("currentUsageCount", topic.currentUsageCount())

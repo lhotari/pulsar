@@ -19,12 +19,15 @@
 package org.apache.pulsar.broker.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import io.netty.channel.Channel;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherMultipleConsumers;
 import org.apache.pulsar.broker.service.persistent.PersistentDispatcherMultipleConsumers;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -332,6 +335,47 @@ public class SharedSubscriptionUnackedMessagesAccountingTest extends ProducerCon
                 replacement.close();
             }
             assertUnackedMessagesCleared(dispatcher, brokerService, "replacement removal");
+        }
+    }
+
+    /** A consumer removed while its STICKY range is being checked, and rejected then, is uncounted once. */
+    @Test(timeOut = 60_000)
+    public void testRejectedStickyAdditionAfterRemovalKeepsUsageCount() throws Exception {
+        String topicName = newTopicName().replace("persistent://", "non-persistent://");
+        try (PulsarClient otherClient = newPulsarClient(pulsar.getBrokerServiceUrl(), 0);
+             Producer<String> producer = otherClient.newProducer(Schema.STRING).topic(topicName).create();
+             org.apache.pulsar.client.api.Consumer<String> client = pulsarClient.newConsumer(Schema.STRING)
+                     .topic(topicName).subscriptionName(SUBSCRIPTION).subscriptionType(SubscriptionType.Key_Shared)
+                     .keySharedPolicy(KeySharedPolicy.stickyHashRange().ranges(Range.of(0, 65535))).subscribe()) {
+            NonPersistentTopic topic =
+                    (NonPersistentTopic) pulsar.getBrokerService().getTopicReference(topicName).orElseThrow();
+            Dispatcher dispatcher = topic.getSubscription(SUBSCRIPTION).getDispatcher();
+            Consumer original = dispatcher.getConsumers().get(0);
+            ServerCnx originalCnx = (ServerCnx) original.cnx();
+            Channel channel = originalCnx.ctx().channel();
+            long usageCount = topic.currentUsageCount();
+            // Hold the real liveness response without blocking the event loop or mocking the selector.
+            channel.eventLoop().submit(() -> channel.config().setAutoRead(false)).get(10, TimeUnit.SECONDS);
+            try {
+                CompletableFuture<Consumer> adding = topic.subscribe(SubscriptionOption.builder()
+                        .cnx(topic.getProducers().values().iterator().next().getCnx())
+                        .consumerId(1234).consumerName("pending-sticky")
+                        .subscriptionName(SUBSCRIPTION).subType(original.subType()).isDurable(false)
+                        .initialPosition(InitialPosition.Latest)
+                        .metadata(Collections.emptyMap()).subscriptionProperties(Optional.empty())
+                        .keySharedMeta(original.getKeySharedMeta()).build());
+                originalCnx.ctx().executor().submit(() ->
+                        assertThat(originalCnx.connectionCheckInProgress).isNotNull().isNotDone())
+                        .get(10, TimeUnit.SECONDS);
+                Consumer pending = dispatcher.getConsumers().stream()
+                        .filter(c -> c != original).findFirst().orElseThrow();
+                pending.close();
+                channel.eventLoop().submit(() -> channel.config().setAutoRead(true)).get(10, TimeUnit.SECONDS);
+                assertThatThrownBy(() -> adding.get(10, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+                assertThat(topic.currentUsageCount()).isEqualTo(usageCount);
+            } finally {
+                channel.eventLoop().submit(() -> channel.config().setAutoRead(true)).get(10, TimeUnit.SECONDS);
+            }
         }
     }
 

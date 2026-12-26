@@ -112,8 +112,13 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumers extends NonPersis
 
     @Override
     public synchronized void removeConsumer(Consumer consumer) throws BrokerServiceException {
+        boolean registered = containsConsumerInstance(consumer);
         super.removeConsumer(consumer);
-        selector.removeConsumer(consumer);
+        // A STICKY addition can finish after the removal, and its selector removes by instance. The other selectors
+        // would take the replacement of an unregistered consumer for it.
+        if (registered || keySharedMode == KeySharedMode.STICKY) {
+            selector.removeConsumer(consumer);
+        }
     }
 
     @Override
