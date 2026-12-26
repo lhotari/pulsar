@@ -53,8 +53,13 @@ public class PulsarWorkerServiceTest {
         assertThat(initAsStandalone(workerConfig, "oxia://localhost:6648/broker", null)).isNull();
         assertThat(initAsStandalone(workerConfig, "oxia://localhost:6648/broker",
                 "metadata-store:oxia://localhost:6648/bookkeeper")).isNull();
+        assertThat(initAsStandalone(workerConfig, "zk:localhost:2181",
+                "metadata-store:oxia://localhost:6648/bookkeeper")).isNull();
+        // Then, only the metadata store of the brokers counts
         workerConfig.setInitializedDlogMetadata(true);
         assertThat(initAsStandalone(workerConfig, "oxia://localhost:6648/broker", null)).isNull();
+        assertThat(initAsStandalone(workerConfig, "oxia://localhost:6648/broker",
+                "zk+hierarchical://localhost:2181/ledgers")).isNull();
     }
 
     /** DistributedLog uses the ZooKeeper of BookKeeper then, whatever the brokers use. */

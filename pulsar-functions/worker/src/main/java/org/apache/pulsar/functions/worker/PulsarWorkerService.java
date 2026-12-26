@@ -490,9 +490,10 @@ public class PulsarWorkerService implements WorkerService {
                 log.info("Function packages can't be stored in BookKeeper without ZooKeeper. The package management is"
                         + " used for them");
             } else {
-                log.warn("Function packages can't be stored in BookKeeper without ZooKeeper, so uploads will fail. To"
-                        + " use the package management with another storage provider, set"
-                        + " functionsWorkerEnablePackageManagement=true");
+                log.warn("Function packages can't be stored in BookKeeper without ZooKeeper, so uploads will fail."
+                        + " Set functionsWorkerEnablePackageManagement=true, and for the brokers"
+                        + " enablePackagesManagement=true and a packagesManagementStorageProvider that doesn't use"
+                        + " BookKeeper");
             }
 
             // create the state storage provider for accessing function state

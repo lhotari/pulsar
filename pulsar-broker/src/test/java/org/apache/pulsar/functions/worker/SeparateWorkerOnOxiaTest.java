@@ -28,6 +28,7 @@ import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactory;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactoryConfig;
+import org.apache.pulsar.functions.worker.scheduler.RoundRobinScheduler;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -44,12 +45,11 @@ public class SeparateWorkerOnOxiaTest extends SharedMultiBrokerPulsarBaseTest {
         workerConfig.setPulsarServiceUrl(brokers.get(0).getBrokerServiceUrl());
         workerConfig.setPulsarWebServiceUrl(brokers.get(0).getWebServiceAddress());
         workerConfig.setPulsarFunctionsCluster(SharedMultiBrokerPulsarCluster.CLUSTER_NAME);
-        workerConfig.setPulsarFunctionsNamespace(SharedMultiBrokerPulsarCluster.TENANT_NAME + "/functions-worker");
+        workerConfig.setPulsarFunctionsNamespace(getNamespace());
         workerConfig.setClusterCoordinationTopicName("coordinate");
         workerConfig.setFunctionAssignmentTopicName("assignment");
         workerConfig.setFunctionMetadataTopicName("metadata");
-        workerConfig.setSchedulerClassName(
-                org.apache.pulsar.functions.worker.scheduler.RoundRobinScheduler.class.getName());
+        workerConfig.setSchedulerClassName(RoundRobinScheduler.class.getName());
         workerConfig.setFunctionRuntimeFactoryClassName(ThreadRuntimeFactory.class.getName());
         workerConfig.setFunctionRuntimeFactoryConfigs(ObjectMapperFactory.getMapper().getObjectMapper()
                 .convertValue(new ThreadRuntimeFactoryConfig().setThreadGroupName("test"), Map.class));
