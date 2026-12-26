@@ -70,6 +70,8 @@ import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.ConsumerBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ProducerBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ProducerFencedException;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
+import org.apache.pulsar.broker.service.BrokerServiceException.TopicFencedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.TopicMigratedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.TopicTerminatedException;
 import org.apache.pulsar.broker.service.persistent.PersistentReplicator;
@@ -959,6 +961,16 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             CompletableFuture<Void> producerQueuedFuture) {
         lock.writeLock().lock();
         try {
+            boolean terminated = isTerminated() && !isMigrated();
+            if (terminated && isFenced) {
+                return FutureUtil.failedFuture(new TopicFencedException("Topic is temporarily unavailable"));
+            }
+            if (terminated && !canHaveUnansweredMessages(producer)) {
+                // Refused before the access mode is looked at: the producer must not take the topic over from one that
+                // sends its messages again to learn which of them were stored
+                log.warn("Attempting to add producer to a terminated topic");
+                return FutureUtil.failedFuture(new TopicTerminatedException("Topic was already terminated"));
+            }
             switch (producer.getAccessMode()) {
             case Shared:
                 if (hasExclusiveProducerOrWaiters()) {
@@ -1005,6 +1017,10 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 return handleTopicEpochForExclusiveProducer(producer);
             case WaitForExclusive: {
                 if (hasExclusiveProducer() || !producers.isEmpty()) {
+                    if (terminated) {
+                        // Nobody is promoted on a terminated topic
+                        return FutureUtil.failedFuture(waitingRefusedByTerminatedTopic(producer));
+                    }
                     CompletableFuture<Optional<Long>> future = new CompletableFuture<>();
                     log.info()
                             .attr("producer", producer)
@@ -1075,6 +1091,10 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         }
         // There are currently no existing producers
         exclusiveProducer = producer;
+        if (isTerminated() && !isMigrated() && producer.getTopicEpoch().isPresent()) {
+            // The producer held the topic when it was terminated, and nobody can take it over any more
+            return CompletableFuture.completedFuture(producer.getTopicEpoch());
+        }
 
         CompletableFuture<Long> future;
         if (producer.getTopicEpoch().isPresent()) {
@@ -1161,6 +1181,26 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         }
     }
 
+    /**
+     * Whether the producer may have sent messages to this topic that got no answer. A terminated topic can still answer
+     * them when the producer sends them again, see {@link #checkAcceptedByTerminatedTopic(Producer)}.
+     */
+    protected boolean canHaveUnansweredMessages(Producer producer) {
+        return false;
+    }
+
+    /**
+     * Checks whether a producer can be added to this topic, which is terminated. Called with the write lock held, after
+     * the check that the topic isn't fenced.
+     *
+     * @throws TopicTerminatedException if the topic has none of the messages that the producer may send again
+     * @throws BrokerServiceException another one if that isn't known yet, and the producer has to try again
+     */
+    protected void checkAcceptedByTerminatedTopic(Producer producer) throws BrokerServiceException {
+        log.warn("Attempting to add producer to a terminated topic");
+        throw new TopicTerminatedException("Topic was already terminated");
+    }
+
     protected CompletableFuture<Void> internalAddProducer(Producer producer) {
         // Check the topic state under the lock on every attempt, including the retry after the old producer's
         // connection liveness check, since the topic may have been closed while that check was in progress.
@@ -1171,8 +1211,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 log.warn("Attempting to add producer to a migrated topic");
                 throw new TopicMigratedException("Topic was already migrated");
             } else if (isTerminated()) {
-                log.warn("Attempting to add producer to a terminated topic");
-                throw new TopicTerminatedException("Topic was already terminated");
+                checkAcceptedByTerminatedTopic(producer);
             }
 
             if (producer.getAccessMode() == ProducerAccessMode.Shared) {
@@ -1360,6 +1399,10 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
 
     // must be called with the write lock held
     private void promoteNextWaitingProducerIfIdle() {
+        if (isTerminated() && !isMigrated()) {
+            failWaitingProducersOfTerminatedTopic();
+            return;
+        }
         if (exclusiveProducer != null || !producers.isEmpty()) {
             return;
         }
@@ -1385,6 +1428,33 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 return null;
             });
         }
+    }
+
+    /**
+     * Fails the producers that wait for exclusive access: nobody gets it any more after the termination of the topic.
+     */
+    protected void failWaitingProducersOfTerminatedTopic() {
+        lock.writeLock().lock();
+        try {
+            Pair<Producer, CompletableFuture<Optional<Long>>> waiting;
+            while ((waiting = waitingExclusiveProducers.poll()) != null) {
+                waiting.getValue().completeExceptionally(waitingRefusedByTerminatedTopic(waiting.getKey()));
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    // must be called with the write lock held
+    private BrokerServiceException waitingRefusedByTerminatedTopic(Producer producer) {
+        if (!canHaveUnansweredMessages(producer)) {
+            return new TopicTerminatedException("Topic was already terminated");
+        }
+        if (hasStaleTopicEpoch(producer)) {
+            return staleTopicEpochException(producer);
+        }
+        // The producer holds the topic, and the broker hasn't removed its previous connection yet
+        return new ServiceUnitNotReadyException("The previous connection of the producer is still open");
     }
 
     public void handleConsumerAdded(String subscriptionName, String consumerName) {

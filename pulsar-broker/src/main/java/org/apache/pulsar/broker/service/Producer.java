@@ -495,6 +495,14 @@ public class Producer {
     }
 
     /**
+     * Returns the producer that publishes a message, also after it was removed from its topic, or null if the message
+     * isn't published by a producer. The context must not have been completed.
+     */
+    public static Producer getPublisher(PublishContext publishContext) {
+        return publishContext instanceof MessagePublishContext context ? context.producer : null;
+    }
+
+    /**
      * MessagePublishContext implements Position because that ShadowManagedLedger need to know the source position info.
      */
     private static final class MessagePublishContext implements PublishContext, Runnable, Position {
