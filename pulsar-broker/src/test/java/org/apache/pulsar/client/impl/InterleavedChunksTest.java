@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.InjectedClientCnxClientBuilder;
@@ -47,6 +48,7 @@ import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.common.policies.data.DelayedDeliveryPolicies;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.netty.ChannelFutures;
 import org.awaitility.Awaitility;
@@ -237,9 +239,9 @@ public class InterleavedChunksTest extends ProducerConsumerBase {
         @Cleanup("shutdownNow")
         ExecutorService threads = Executors.newCachedThreadPool();
         CompletableFuture<MessageId> send = sendInThread(threads, producer, "a".repeat(2 * PAYLOAD_PER_CHUNK));
-        // Until the send has failed, or the second chunk has got the permit of the first one, which timed out
-        Awaitility.await().pollDelay(sendTimeoutSeconds * 1000 + 300, TimeUnit.MILLISECONDS)
-                .until(() -> send.isDone() || permits.getQueueLength() == 0);
+        // Until the send has failed, or the second chunk is alone in the queue, with the permit of the first one
+        Awaitility.await().atMost(20, TimeUnit.SECONDS).pollDelay(sendTimeoutSeconds, TimeUnit.SECONDS)
+                .until(() -> send.isDone() || producer.getPendingQueueSize() == 1 && permits.getQueueLength() == 0);
         connecting.get().complete(null);
 
         // Not an assertion on the future: the ID of the incomplete message can't be printed
@@ -338,6 +340,38 @@ public class InterleavedChunksTest extends ProducerConsumerBase {
         assertThat(pending.handle((__, ex) -> true).get(20, TimeUnit.SECONDS)).isTrue();
         assertThat(large.handle((__, ex) -> true).get(20, TimeUnit.SECONDS)).isTrue();
         awaitNothingHeld(producer, 1);
+    }
+
+    /** The broker refuses every chunk, and the callback of the first refusal needs the permit of the last chunk. */
+    @Test(timeOut = 60_000)
+    public void testCallbackSendsAfterRefusedDeliveryDelay() throws Exception {
+        @Cleanup
+        ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName("sub").subscribe();
+        @Cleanup
+        ProducerImpl<String> producer = createBlockingProducer(1, CompressionType.NONE);
+        admin.topicPolicies().setDelayedDeliveryPolicy(topic, DelayedDeliveryPolicies.builder().active(true)
+                .tickTime(100L).maxDeliveryDelayInMillis(5000L).build());
+        Awaitility.await().untilAsserted(() ->
+                assertThat(persistentTopic().getDelayedDeliveryMaxDelayInMillis()).isEqualTo(5000L));
+        holdReceipts(producer);
+        CompletableFuture<MessageId> refused = producer.newMessage().value("a".repeat(3 * PAYLOAD_PER_CHUNK))
+                .deliverAfter(1, TimeUnit.HOURS).sendAsync();
+        CompletableFuture<MessageId> sendFromCallback = refused.handle((__, ex) -> producer.sendAsync("from callback"))
+                .thenCompose(send -> send);
+
+        producer.getClientCnx().channel().config().setAutoRead(true);
+
+        sendFromCallback.get(20, TimeUnit.SECONDS);
+        assertThat(FutureUtil.unwrapCompletionException(refused.handle((__, ex) -> ex).join()))
+                .isInstanceOf(PulsarClientException.NotAllowedException.class);
+        assertThat(receive(consumer, 1)).containsExactly("from callback");
+        assertThat(consumer.chunkedMessagesMap).isEmpty();
+        awaitNothingHeld(producer, 1);
+    }
+
+    private PersistentTopic persistentTopic() {
+        return (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
     }
 
     private ProducerImpl<String> createBlockingProducer(int maxPendingMessages, CompressionType compressionType)

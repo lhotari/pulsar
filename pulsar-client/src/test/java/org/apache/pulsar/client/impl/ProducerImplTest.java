@@ -60,6 +60,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -67,9 +68,12 @@ import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.client.api.BatcherBuilder;
@@ -1560,6 +1564,10 @@ public class ProducerImplTest {
         private final AtomicInteger writes = new AtomicInteger();
 
         private SchemaRetryFixture(boolean replicationProducer) {
+            this(replicationProducer, conf -> { });
+        }
+
+        private SchemaRetryFixture(boolean replicationProducer, Consumer<ProducerConfigurationData> customizer) {
             PulsarClientImpl client = mockedPulsarClient();
             when(client.getMemoryLimitController()).thenReturn(new MemoryLimitController(0));
             when(client.getClientClock()).thenReturn(Clock.systemUTC());
@@ -1570,6 +1578,7 @@ public class ProducerImplTest {
             conf.setSendTimeoutMs(0);
             conf.setProducerName("schema-retry");
             conf.setReplProducer(replicationProducer);
+            customizer.accept(conf);
             producer = constructProducer(client, conf);
             EventLoop eventLoop = mock(EventLoop.class);
             doAnswer(invocation -> {
@@ -2278,6 +2287,179 @@ public class ProducerImplTest {
         secondOp.recycle();
         assertEquals(secondPayload.refCnt(), 0,
                 "the deferred payload must be released when the op is failed");
+    }
+
+    private enum LastChunkEnd { ACKNOWLEDGED, REFUSED, CORRUPTED, TIMED_OUT, PRODUCER_CLOSED, SENT_AGAIN }
+
+    @DataProvider
+    public Object[][] lastChunkEnds() {
+        return Arrays.stream(LastChunkEnd.values())
+                .flatMap(end -> Stream.of(new Object[] {end, true}, new Object[] {end, false}))
+                .toArray(Object[][]::new);
+    }
+
+    /**
+     * The broker refuses the first of three chunks. The send fails with that error, once, and only when the last chunk
+     * has given back the message's permit and memory: the callback sends again on the thread that would release them.
+     */
+    @Test(dataProvider = "lastChunkEnds", timeOut = 20_000)
+    public void refusedChunkFailsTheSendWithTheLastChunk(LastChunkEnd end, boolean blockIfQueueFull) throws Exception {
+        try (SchemaRetryFixture fixture = chunkingFixture(blockIfQueueFull)) {
+            ProducerImpl<byte[]> producer = fixture.producer;
+            SendAgainCallback callback = new SendAgainCallback(producer, end != LastChunkEnd.PRODUCER_CLOSED);
+            producer.sendAsync(newUnsentMessage(2500, Schema.BYTES), callback);
+            assertThat(fixture.writes).hasValue(3);
+
+            producer.recoverNotAllowedError(0, "first");
+
+            assertThat(callback.errors).isEmpty();
+            assertThat(producer.pendingMessages.size()).isEqualTo(2);
+            switch (end) {
+                case ACKNOWLEDGED -> {
+                    producer.ackReceived(fixture.cnx, 0, 0, 1, 1);
+                    producer.ackReceived(fixture.cnx, 0, 0, 1, 2);
+                }
+                case REFUSED -> {
+                    producer.recoverNotAllowedError(0, "second");
+                    producer.recoverNotAllowedError(0, "third");
+                }
+                case CORRUPTED -> {
+                    doReturn(false).when(producer).verifyLocalBufferIsNotCorrupted(any());
+                    producer.recoverChecksumError(fixture.cnx, 0);
+                    producer.recoverChecksumError(fixture.cnx, 0);
+                }
+                case TIMED_OUT ->
+                    producer.failPendingMessages(null, new PulsarClientException.TimeoutException("timed out"));
+                case PRODUCER_CLOSED -> producer.closeAsync().get(10, TimeUnit.SECONDS);
+                case SENT_AGAIN -> {
+                    // Sends the pending messages again, like a reconnect: the refused chunk isn't one of them
+                    producer.recoverChecksumError(fixture.cnx, -1);
+                    assertThat(fixture.writes).hasValue(5);
+                    producer.ackReceived(fixture.cnx, 0, 0, 1, 1);
+                    producer.ackReceived(fixture.cnx, 0, 0, 1, 2);
+                }
+                default -> throw new IllegalArgumentException(end.toString());
+            }
+
+            callback.assertFailedOnceWithNothingHeld(PulsarClientException.NotAllowedException.class);
+            assertThat(callback.errors.get(0)).hasMessageContaining("first");
+        }
+    }
+
+    /** All chunks of a message share its schema, so all of them fail with it. */
+    @Test(dataProvider = "blockIfQueueFull", timeOut = 20_000)
+    public void incompatibleSchemaFailsTheSendWithTheLastChunk(boolean blockIfQueueFull) throws Exception {
+        try (SchemaRetryFixture fixture = chunkingFixture(blockIfQueueFull)) {
+            SendAgainCallback callback = new SendAgainCallback(fixture.producer, true);
+            fixture.producer.sendAsync(newUnsentMessage(2500, Schema.STRING), callback);
+            assertThat(fixture.producer.pendingMessages.size()).isEqualTo(3);
+
+            fixture.rejectSchema();
+
+            callback.assertFailedOnceWithNothingHeld(PulsarClientException.IncompatibleSchemaException.class);
+        }
+    }
+
+    @DataProvider
+    public Object[][] blockIfQueueFull() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /** The application can change the builder's configuration, which the producer shares, during a send. */
+    @Test(timeOut = 20_000)
+    public void sendUsesBlockIfQueueFullAsItWasAtItsStart() throws Exception {
+        AtomicReference<ProducerConfigurationData> shared = new AtomicReference<>();
+        try (SchemaRetryFixture fixture = new SchemaRetryFixture(false, conf -> {
+            conf.setChunkingEnabled(true);
+            conf.setChunkMaxMessageSize(1000);
+            conf.setMaxPendingMessages(2);
+            shared.set(conf);
+        })) {
+            ProducerImpl<byte[]> producer = fixture.producer;
+            assertThat(producer.getConfiguration()).isSameAs(shared.get());
+            Semaphore permits = producer.getSemaphore().orElseThrow();
+            // After the first permit of the message
+            doAnswer(invocation -> {
+                shared.get().setBlockIfQueueFull(true);
+                return invocation.callRealMethod();
+            }).when(producer).populateMessageSchema(any(), any());
+            SendCallback callback = mock(SendCallback.class);
+
+            producer.sendAsync(newUnsentMessage(2500, Schema.BYTES), callback);
+
+            verify(callback).sendComplete(any(PulsarClientException.ProducerQueueIsFullError.class), any());
+            assertThat(permits.availablePermits()).isEqualTo(2);
+        }
+    }
+
+    private static final int CHUNKING_FIXTURE_PERMITS = 3;
+
+    private static SchemaRetryFixture chunkingFixture(boolean blockIfQueueFull) {
+        return new SchemaRetryFixture(false, conf -> {
+            conf.setChunkingEnabled(true);
+            conf.setChunkMaxMessageSize(1000);
+            // With blockIfQueueFull, only the message's own permit can let the callback send
+            conf.setMaxPendingMessages(blockIfQueueFull ? 1 : CHUNKING_FIXTURE_PERMITS);
+            conf.setBlockIfQueueFull(blockIfQueueFull);
+        });
+    }
+
+    /** Without the publish time, which marks a message that a producer has prepared before. */
+    private static <T> MessageImpl<T> newUnsentMessage(int size, Schema<T> schema) {
+        return MessageImpl.create(new MessageMetadata(), ByteBuffer.wrap(new byte[size]), schema, null);
+    }
+
+    private static final class SendAgainCallback implements SendCallback {
+        private final ProducerImpl<byte[]> producer;
+        private final boolean sendAgain;
+        private final int permits;
+        private final CompletableFuture<MessageId> future = new CompletableFuture<>();
+        private final List<Throwable> errors = new ArrayList<>();
+        private final List<Integer> permitsInCallback = new ArrayList<>();
+        private final List<Long> memoryInCallback = new ArrayList<>();
+
+        private SendAgainCallback(ProducerImpl<byte[]> producer, boolean sendAgain) {
+            this.producer = producer;
+            this.sendAgain = sendAgain;
+            this.permits = producer.availableSendPermitsForTesting();
+        }
+
+        @Override
+        public void sendComplete(Throwable t, OpSendMsgStats opSendMsgStats) {
+            errors.add(t);
+            permitsInCallback.add(producer.availableSendPermitsForTesting());
+            memoryInCallback.add(producer.client.getMemoryLimitController().currentUsage());
+            if (sendAgain && errors.size() == 1) {
+                producer.sendAsync(newUnsentMessage(10, Schema.BYTES), mock(SendCallback.class));
+            }
+        }
+
+        private void assertFailedOnceWithNothingHeld(Class<? extends Throwable> error) {
+            assertThat(errors).hasSize(1).hasOnlyElementsOfType(error);
+            assertThat(permitsInCallback).containsExactly(permits);
+            assertThat(memoryInCallback).containsExactly(0L);
+            assertThat(producer.pendingMessages.size()).isEqualTo(sendAgain ? 1 : 0);
+        }
+
+        @Override
+        public void addCallback(MessageImpl<?> msg, SendCallback scb) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public SendCallback getNextSendCallback() {
+            return null;
+        }
+
+        @Override
+        public MessageImpl<?> getNextMessage() {
+            return null;
+        }
+
+        @Override
+        public CompletableFuture<MessageId> getFuture() {
+            return future;
+        }
     }
 
     private static MessageImpl<byte[]> newMessage(String content) {
