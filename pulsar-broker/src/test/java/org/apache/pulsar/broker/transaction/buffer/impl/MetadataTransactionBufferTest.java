@@ -50,6 +50,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -80,6 +81,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnPaths;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.broker.transaction.metadata.Versioned;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
@@ -1618,10 +1620,234 @@ public class MetadataTransactionBufferTest {
         assertThat(tb.getCommittedTxnCount()).isZero();
     }
 
+    @Test(dataProvider = "outcomes")
+    public void outcomeWithoutEventIsAppliedByTheSecondCheck(TxnState outcome) throws Exception {
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(spyStore);
+        TxnID txn = new TxnID(1, 1);
+        createOpenHeader(txn);
+        Position first = tb.appendBufferToTxn(txn, 0, payload("a")).get();
+        end(txn, outcome);
+        clearInvocations(spyStore);
+
+        tb.checkHoldingTxn();
+        verify(spyStore, never()).getHeader(any());
+        assertThat(tb.getOngoingTxnCount()).isOne();
+        tb.checkHoldingTxn();
+
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(tb.getOngoingTxnCount()).isZero();
+            assertThat(writeOpsOf(txn)).isZero();
+        });
+        assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
+        assertThat(tb.isTxnAborted(txn, first)).isEqualTo(outcome == TxnState.ABORTED);
+        verify(spyStore, times(1)).getHeader(TxnIds.toKey(txn));
+    }
+
+    @Test
+    public void checkGoesOnUntilATxnIsOpen() throws Exception {
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(spyStore);
+        int ended = 200;
+        List<TxnID> txns = new ArrayList<>();
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < ended + 2; i++) {
+            TxnID txn = new TxnID(1, i);
+            txns.add(txn);
+            createOpenHeader(txn);
+            positions.add(tb.appendBufferToTxn(txn, 0, payload("a")).get());
+        }
+        for (int i = 0; i < ended; i++) {
+            end(txns.get(i), i % 2 == 0 ? TxnState.COMMITTED : TxnState.ABORTED);
+        }
+        // Ended too, but behind one that is open
+        end(txns.get(ended + 1), TxnState.COMMITTED);
+        clearInvocations(spyStore);
+
+        tb.checkHoldingTxn();
+        tb.checkHoldingTxn();
+
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getPreviousPosition(positions.get(ended)));
+            verify(spyStore).getHeader(TxnIds.toKey(txns.get(ended)));
+        });
+        verify(spyStore, never()).getHeader(TxnIds.toKey(txns.get(ended + 1)));
+        assertThat(tb.getCommittedTxnCount()).isEqualTo(ended / 2);
+        assertThat(tb.getAbortedTxnCount()).isEqualTo(ended / 2);
+    }
+
+    /** Which of the two is checked first isn't known, so both orders are covered by ending the one or the other. */
+    @Test(dataProvider = "outcomes")
+    public void checkOfTxnsFoundOpenAtRecovery(TxnState outcome) throws Exception {
+        for (int endedFirst = 0; endedFirst < 2; endedFirst++) {
+            List<TxnID> txns = List.of(new TxnID(2 + endedFirst, 1), new TxnID(2 + endedFirst, 2));
+            for (TxnID txn : txns) {
+                createOpenHeader(txn);
+                txnStore.appendOp(TxnIds.toKey(txn), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0, 0, null)).get();
+            }
+            MetadataTransactionBuffer tb = newBuffer(txnStore);
+            assertThat(tb.getOngoingTxnCount()).isEqualTo(2);
+            Position held = tb.getMaxReadPosition();
+
+            end(txns.get(endedFirst), outcome);
+            tb.checkHoldingTxn();
+            tb.checkHoldingTxn();
+            // The other one is open, so the readers are held in any case
+            assertThat(tb.getMaxReadPosition()).isEqualTo(held);
+
+            end(txns.get(1 - endedFirst), outcome);
+            Awaitility.await().untilAsserted(() -> {
+                tb.checkHoldingTxn();
+                assertThat(tb.getOngoingTxnCount()).isZero();
+                assertThat(writeOpsOnSegment()).isZero();
+            });
+            assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
+            tb.closeAsync().get();
+        }
+    }
+
+    @Test
+    public void eventAndCheckApplyTheOutcomeOnce() throws Exception {
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(spyStore);
+        TxnID txn = new TxnID(1, 1);
+        createOpenHeader(txn);
+        tb.appendBufferToTxn(txn, 0, payload("a")).get();
+        String key = TxnIds.toKey(txn);
+        CompletableFuture<Void> readOfCheck = new CompletableFuture<>();
+        AtomicInteger reads = new AtomicInteger();
+        doAnswer(inv -> {
+            CompletableFuture<?> read = (CompletableFuture<?>) inv.callRealMethod();
+            return reads.getAndIncrement() == 0 ? readOfCheck.thenCompose(__ -> read) : read;
+        }).when(spyStore).getHeader(key);
+        tb.checkHoldingTxn();
+        abortTxn(txn);
+        tb.checkHoldingTxn();
+        assertThat(reads).hasValue(1);
+
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, TxnState.ABORTED)).get();
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txn)).isZero());
+        assertThatThrownBy(() -> tb.appendBufferToTxn(txn, 1, payload("b")).get())
+                .hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        readOfCheck.complete(null);
+
+        TxnID next = new TxnID(1, 2);
+        createOpenHeader(next);
+        tb.appendBufferToTxn(next, 0, payload("c")).get();
+        commitTxn(next);
+        Awaitility.await().untilAsserted(() -> {
+            tb.checkHoldingTxn();
+            assertThat(tb.getOngoingTxnCount()).isZero();
+        });
+        assertThat(tb.getAbortedTxnCount()).isOne();
+        verify(spyStore, times(1)).putAbortedTxn(any(), eq(key), anyLong(), anyLong());
+    }
+
+    @Test
+    public void failedReadOfTheCheckIsRepeated() throws Exception {
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(spyStore);
+        TxnID txn = new TxnID(1, 1);
+        createOpenHeader(txn);
+        tb.appendBufferToTxn(txn, 0, payload("a")).get();
+        commitTxn(txn);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("injected"))).doCallRealMethod()
+                .when(spyStore).getHeader(TxnIds.toKey(txn));
+
+        tb.checkHoldingTxn();
+        tb.checkHoldingTxn();
+        Awaitility.await().untilAsserted(() -> {
+            tb.checkHoldingTxn();
+            assertThat(tb.getOngoingTxnCount()).isZero();
+        });
+    }
+
+    /** Several first appends on their way have the same limit: the check has to stay with one of them. */
+    @Test
+    public void checkOfTxnsWithAppendsInProgress() throws Exception {
+        MetadataTransactionBuffer tb = newBuffer(txnStore);
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        List<CompletableFuture<Position>> appends = new ArrayList<>();
+        int count = 5;
+        for (int i = 0; i < count; i++) {
+            TxnID txn = new TxnID(1, i);
+            createOpenHeader(txn);
+            appendAndAwaitSubmission(tb, txn, appends, submitted);
+            commitTxn(txn);
+        }
+
+        tb.checkHoldingTxn();
+        tb.checkHoldingTxn();
+
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+        for (int i = 0; i < count; i++) {
+            confirm(submitted.get(i), i + 1);
+        }
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, count));
+    }
+
+    @Test
+    public void checkIsOnlyScheduledWhileATxnIsOpen() throws Exception {
+        ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        ScheduledFuture<?> scheduled = mock(ScheduledFuture.class);
+        List<Runnable> checks = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            checks.add(inv.getArgument(0));
+            return scheduled;
+        }).when(executor).schedule(any(Runnable.class), anyLong(), any());
+        doAnswer(inv -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        }).when(executor).execute(any());
+        BrokerService brokerService = mock(BrokerService.class);
+        PulsarService pulsar = mock(PulsarService.class);
+        when(topic.getBrokerService()).thenReturn(brokerService);
+        when(brokerService.getPulsar()).thenReturn(pulsar);
+        when(pulsar.getExecutor()).thenReturn(executor);
+        when(pulsar.getConfiguration()).thenReturn(new ServiceConfiguration());
+
+        MetadataTransactionBuffer tb = newBuffer(txnStore);
+        addPlainEntry(tb, payload("plain")).get();
+        assertThat(checks).as("no transaction").isEmpty();
+
+        TxnID first = new TxnID(1, 1);
+        TxnID second = new TxnID(1, 2);
+        createOpenHeader(first);
+        createOpenHeader(second);
+        tb.appendBufferToTxn(first, 0, payload("a")).get();
+        tb.appendBufferToTxn(second, 0, payload("b")).get();
+        assertThat(checks).as("two transactions").hasSize(1);
+        checks.get(0).run();
+        assertThat(checks).as("still open").hasSize(2);
+        commitTxn(first);
+        commitTxn(second);
+        checks.get(1).run();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+        assertThat(checks).as("none is open any more").hasSize(2);
+
+        TxnID third = new TxnID(1, 3);
+        createOpenHeader(third);
+        tb.appendBufferToTxn(third, 0, payload("c")).get();
+        // At the end of the second check, if that hasn't ended yet
+        Awaitility.await().untilAsserted(() -> assertThat(checks).as("another transaction").hasSize(3));
+        tb.closeAsync().get();
+        verify(scheduled).cancel(false);
+        checks.get(2).run();
+        assertThat(checks).as("closed").hasSize(3);
+    }
+
     private MetadataTransactionBuffer newBuffer(TxnMetadataStore metadata) throws Exception {
         MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, metadata);
         tb.checkIfTBRecoverCompletely().get();
         return tb;
+    }
+
+    private void end(TxnID txn, TxnState outcome) throws Exception {
+        if (outcome == TxnState.COMMITTED) {
+            commitTxn(txn);
+        } else {
+            abortTxn(txn);
+        }
     }
 
     /** The ledger's appends of transactions from now on complete only when the test completes them. */
@@ -1649,11 +1875,7 @@ public class MetadataTransactionBufferTest {
     }
 
     private void endAndPublishEvent(TxnID txn, TxnState outcome) throws Exception {
-        if (outcome == TxnState.COMMITTED) {
-            commitTxn(txn);
-        } else {
-            abortTxn(txn);
-        }
+        end(txn, outcome);
         txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TxnIds.toKey(txn), outcome)).get();
     }
 
