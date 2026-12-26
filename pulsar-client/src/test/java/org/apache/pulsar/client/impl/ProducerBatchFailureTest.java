@@ -19,12 +19,14 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -47,6 +49,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.apache.pulsar.client.api.BatcherBuilder;
 import org.apache.pulsar.client.api.CryptoKeyReader;
@@ -223,6 +226,61 @@ public class ProducerBatchFailureTest {
         flushAndAcknowledge(softly);
         softly.assertThat(other).as("other").isCompletedWithValueMatching(id -> true);
         softly.assertThat(smaller).as("smaller").isCompletedWithValueMatching(id -> true);
+        assertReleased(softly);
+        softly.assertAll();
+    }
+
+    /**
+     * An error escapes while the first of two failed sends is completed, as a stack overflow can. The second one must
+     * be completed by whatever comes next.
+     */
+    @Test(dataProvider = "afterAnError")
+    public void sendsThatWaitWhenAnErrorEscapes(String next) throws Exception {
+        create(BatcherBuilder.KEY_BASED, null);
+        String[] keys = keysOfDifferentBuckets(2);
+        sendTooLarge(keys[0]);
+        CompletableFuture<MessageId> waiting = sendTooLarge(keys[1]);
+        doThrow(new StackOverflowError("injected")).doCallRealMethod().when(producer).semaphoreRelease(anyInt());
+        assertThatThrownBy(producer::flushAsync).isInstanceOf(StackOverflowError.class);
+        assertThat(waiting).isNotDone();
+
+        switch (next) {
+            case "flush" -> producer.flushAsync();
+            case "timeout" -> producer.run(mock(Timeout.class));
+            case "close" -> producer.closeAsync();
+            default -> throw new IllegalArgumentException(next);
+        }
+
+        assertThat(waiting).isCompletedExceptionally();
+    }
+
+    @DataProvider
+    public Object[][] afterAnError() {
+        return new Object[][] {{"flush"}, {"timeout"}, {"close"}};
+    }
+
+    /** A container of an application that doesn't implement {@link BatchMessageContainerBase#detach()}. */
+    @Test
+    public void containerWithoutDetach() {
+        create(() -> new BatchMessageContainerImpl() {
+            @Override
+            public Consumer<Exception> detach() {
+                return null;
+            }
+
+            @Override
+            public void discard(Exception ex) {
+                super.detach().accept(ex);
+            }
+        }, null);
+        CompletableFuture<MessageId> first = send("a", 10);
+        CompletableFuture<MessageId> second = send("a", 10);
+
+        producer.failPendingMessages(null, new PulsarClientException.TimeoutException("timed out"));
+
+        SoftAssertions softly = new SoftAssertions();
+        softly.assertThat(first).isCompletedExceptionally();
+        softly.assertThat(second).isCompletedExceptionally();
         assertReleased(softly);
         softly.assertAll();
     }
