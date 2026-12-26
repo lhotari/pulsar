@@ -31,6 +31,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
@@ -59,6 +60,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -69,6 +71,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.client.api.BatcherBuilder;
@@ -503,6 +507,19 @@ public class ProducerImplTest {
             assertEquals(((PulsarClientException.TimeoutException) completionError).getSequenceId(), 41L);
             assertTrue(completionError.getMessage().contains("retryCount 2"));
         }
+    }
+
+    /** Operations are pooled: the next message must give its permit back, also after a chunk that had none. */
+    @Test
+    public void testReusedOpHoldsAPermitAgain() {
+        ProducerImpl.OpSendMsg op = ProducerImpl.OpSendMsg.create(LatencyHistogram.NOOP, newMessage("chunk"), null, 0,
+                mock(SendCallback.class));
+        assertThat(op.holdsPermit).isTrue();
+        op.holdsPermit = false;
+
+        op.initialize();
+
+        assertThat(op.holdsPermit).isTrue();
     }
 
     @Test
@@ -1281,6 +1298,39 @@ public class ProducerImplTest {
         }
     }
 
+    /**
+     * A replicator sends each chunk of a message as a message of its own. A chunk that waits for the registration of
+     * its schema must keep its chunk id: the remote consumer couldn't complete the message otherwise.
+     */
+    @Test
+    public void testReplicatedChunksWaitingForSchemaKeepTheirChunkIds() throws Exception {
+        try (SchemaRetryFixture fixture = new SchemaRetryFixture(true)) {
+            ProducerImpl<byte[]> producer = fixture.producer;
+            List<Integer> writtenChunkIds = new ArrayList<>();
+            doAnswer(invocation -> {
+                writtenChunkIds.add(invocation.<MessageMetadata>getArgument(4).getChunkId());
+                return invocation.callRealMethod();
+            }).when(producer).sendMessage(anyLong(), anyLong(), anyInt(), any(), any(), any());
+            for (int chunkId = 0; chunkId < 2; chunkId++) {
+                MessageMetadata metadata = new MessageMetadata().setProducerName("source-producer").setSequenceId(5)
+                        .setPublishTime(1).setReplicatedFrom("source-cluster").setUuid("source-producer-5")
+                        .setChunkId(chunkId).setNumChunksFromMsg(2).setTotalChunkMsgSize(20);
+                // Not the producer's own schema, which it doesn't have to register
+                MessageImpl<String> chunk =
+                        MessageImpl.create(metadata, ByteBuffer.wrap(new byte[10]), Schema.STRING, null);
+                chunk.setSchemaInfoForReplicator(Schema.STRING.getSchemaInfo());
+                producer.sendAsync(chunk, mock(SendCallback.class));
+            }
+            assertThat(fixture.requests).hasSize(1);
+            assertThat(fixture.writes).hasValue(0);
+
+            fixture.requests.get(0).complete(new byte[] {1});
+
+            assertThat(fixture.writes).hasValue(2);
+            assertThat(writtenChunkIds).containsExactly(0, 1);
+        }
+    }
+
     @Test
     public void testSchemaRegistrationRetryStopsAfterProducerClose() throws Exception {
         try (SchemaRetryFixture fixture = new SchemaRetryFixture(true)) {
@@ -1559,6 +1609,10 @@ public class ProducerImplTest {
         private final AtomicInteger writes = new AtomicInteger();
 
         private SchemaRetryFixture(boolean replicationProducer) {
+            this(replicationProducer, conf -> { });
+        }
+
+        private SchemaRetryFixture(boolean replicationProducer, Consumer<ProducerConfigurationData> customizer) {
             PulsarClientImpl client = mockedPulsarClient();
             when(client.getMemoryLimitController()).thenReturn(new MemoryLimitController(0));
             when(client.getClientClock()).thenReturn(Clock.systemUTC());
@@ -1569,6 +1623,7 @@ public class ProducerImplTest {
             conf.setSendTimeoutMs(0);
             conf.setProducerName("schema-retry");
             conf.setReplProducer(replicationProducer);
+            customizer.accept(conf);
             producer = constructProducer(client, conf);
             EventLoop eventLoop = mock(EventLoop.class);
             doAnswer(invocation -> {
@@ -1766,7 +1821,7 @@ public class ProducerImplTest {
         op.pendingPayload = payload;
 
         // First construction fails: the payload must stay with the op for the retry.
-        assertThatThrownBy(() -> producer.buildDeferredCommand(op, new MessageMetadata(), 1, 1, 1, null, -1))
+        assertThatThrownBy(() -> producer.buildDeferredCommand(op, new MessageMetadata(), 1, 1, 1, null))
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("mocked header allocation failure");
         assertEquals(payload.refCnt(), 1, "the payload must stay alive for the next resend");
@@ -1774,7 +1829,7 @@ public class ProducerImplTest {
         assertNull(op.cmd);
 
         // The resend after reconnect rebuilds from the same buffer and hands it to the command.
-        producer.buildDeferredCommand(op, new MessageMetadata(), 1, 1, 1, null, -1);
+        producer.buildDeferredCommand(op, new MessageMetadata(), 1, 1, 1, null);
         assertEquals(op.cmd, builtCmd, "the retry must rebuild the command");
         assertNull(op.pendingPayload, "the payload's ownership moved into the command");
         // Recycling the op now must not release the payload again.
@@ -2102,22 +2157,60 @@ public class ProducerImplTest {
         ops.forEach(op -> ReferenceCountUtil.safeRelease(op.cmd));
     }
 
+    /** A send that is interrupted while it waits for memory already has its permit, and must give it back. */
+    @Test(timeOut = 30_000)
+    public void interruptionWhileWaitingForMemoryReleasesThePermit() throws Exception {
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setBatchingEnabled(false);
+        conf.setMaxPendingMessages(1);
+        conf.setBlockIfQueueFull(true);
+        PulsarClientImpl client = mockedPulsarClient();
+        MemoryLimitController memoryLimitController = new MemoryLimitController(100);
+        when(client.getMemoryLimitController()).thenReturn(memoryLimitController);
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(ProducerImpl.State.Ready);
+        // Memory that is held by another producer of the client
+        memoryLimitController.forceReserveMemory(200);
+        SendCallback callback = mock(SendCallback.class);
+
+        Thread sender = new Thread(() -> producer.sendAsync(newMessage(new byte[10]), callback));
+        sender.start();
+        try {
+            Awaitility.await().until(() -> producer.availableSendPermitsForTesting() == 0
+                    && sender.getState() == Thread.State.WAITING);
+        } finally {
+            sender.interrupt();
+            sender.join();
+        }
+
+        verify(callback).sendComplete(any(), any());
+        assertEquals(producer.availableSendPermitsForTesting(), 1);
+        assertEquals(memoryLimitController.currentUsage(), 200);
+    }
+
+    @DataProvider
+    public Object[][] failingChunks() {
+        // blockIfQueueFull, max pending messages, failing chunk (-1: the last one, null: none)
+        return new Object[][] {
+                {false, 100, 0}, {false, 100, 5}, {false, 100, -1}, {false, 100, null},
+                {true, 100, 0}, {true, 100, 5}, {true, 100, -1}, {true, 100, null},
+                {true, 2, 0}, {true, 2, 5}, {true, 2, -1}, {true, 2, null},
+        };
+    }
+
     /**
-     * In blocking mode the per-chunk canEnqueueRequest only fails on interruption, before taking that chunk's
-     * permit and after the whole message's memory was reserved once. The failure branch used to release only
-     * uncompressedSize - readStartIndex (leaking the already-chunked bytes on the memory gauge, since the
-     * earlier chunk ops carry no share) and N - chunkId permits that were never acquired in blocking mode.
-     * Triggered by setting the interrupt flag while chunk 0's command is being built: Semaphore.acquire()
-     * throws immediately on an interrupt flag even with permits available.
+     * With blockIfQueueFull a chunked message has one permit, without it one for each chunk. Each must be given back
+     * exactly once, wherever the building of the chunks fails.
      */
-    @Test
-    public void chunkedBlockingInterruptionReleasesTheWholeReservationAndNoForeignPermits() throws Exception {
+    @Test(dataProvider = "failingChunks")
+    public void chunkedSendGivesPermitsAndMemoryBackOnce(boolean blockIfQueueFull, int maxPendingMessages,
+                                                         Integer failingChunk) throws Exception {
         ProducerConfigurationData conf = new ProducerConfigurationData();
         conf.setBatchingEnabled(false);
         conf.setChunkingEnabled(true);
         conf.setCompressMinMsgBodySize(0);
-        conf.setMaxPendingMessages(100);
-        conf.setBlockIfQueueFull(true);
+        conf.setMaxPendingMessages(maxPendingMessages);
+        conf.setBlockIfQueueFull(blockIfQueueFull);
         PulsarClientImpl client = mockedPulsarClient();
         MemoryLimitController memoryLimitController = new MemoryLimitController(1024 * 1024);
         when(client.getMemoryLimitController()).thenReturn(memoryLimitController);
@@ -2129,11 +2222,13 @@ public class ProducerImplTest {
         doReturn(connectionHandler).when(producer).getConnectionHandler();
         doAnswer(invocation -> invocation.getArgument(0)).when(producer).applyCompression(any());
         doAnswer(invocation -> invocation.getArgument(1)).when(producer).encryptMessage(any(), any());
-        AtomicInteger sendCalls = new AtomicInteger();
+        AtomicInteger totalChunks = new AtomicInteger();
         doAnswer(invocation -> {
-            if (sendCalls.incrementAndGet() == 1) {
-                // Chunk 0 is built normally; chunk 1's enqueue must observe the interrupt flag.
-                Thread.currentThread().interrupt();
+            MessageMetadata metadata = invocation.getArgument(4);
+            totalChunks.set(metadata.getNumChunksFromMsg());
+            if (failingChunk != null
+                    && metadata.getChunkId() == (failingChunk < 0 ? totalChunks.get() - 1 : failingChunk)) {
+                throw new RuntimeException("mocked chunk serialization failure");
             }
             ByteBuf payload = invocation.getArgument(5);
             ByteBuf header = Unpooled.buffer();
@@ -2146,25 +2241,23 @@ public class ProducerImplTest {
             ops.add(invocation.getArgument(0));
             return null;
         }).when(producer).processOpSendMsg(any());
-
-        int maxPermits = producer.availableSendPermitsForTesting();
         SendCallback callback = mock(SendCallback.class);
-        try {
-            producer.sendAsync(newMessage(new byte[10 * 1024]), callback);
-        } finally {
-            // canEnqueueRequest's interrupt handler restores the interrupt status; don't leak it to other tests.
-            Thread.interrupted();
-        }
 
-        assertEquals(ops.size(), 1, "chunk 0 must have been built before the interruption failed chunk 1");
-        verify(callback).sendComplete(any(), any());
-        assertEquals(memoryLimitController.currentUsage(), 0,
-                "the whole memory reservation must be released, including the already-chunked bytes");
-        assertEquals(producer.availableSendPermitsForTesting(), maxPermits - 1,
-                "only the built chunk's permit may still be held (by its own operation)");
-        producer.releaseSemaphoreForSendOp(ops.get(0));
-        assertEquals(producer.availableSendPermitsForTesting(), maxPermits,
-                "completing the built chunk's op must return the queue to its starting point");
+        producer.sendAsync(newMessage(new byte[10 * 1024]), callback);
+
+        assertTrue(totalChunks.get() > 6, "chunks: " + totalChunks.get());
+        int builtChunks = failingChunk == null ? totalChunks.get()
+                : failingChunk < 0 ? totalChunks.get() - 1 : failingChunk;
+        assertEquals(ops.size(), builtChunks);
+        verify(callback, times(failingChunk == null ? 0 : 1)).sendComplete(any(), any());
+        int heldPermits = !blockIfQueueFull ? builtChunks : failingChunk == null ? 1 : 0;
+        assertEquals(producer.availableSendPermitsForTesting(), maxPendingMessages - heldPermits);
+        assertEquals(memoryLimitController.currentUsage(), failingChunk == null ? 10 * 1024 : 0);
+
+        // The receipts of the chunks that were built
+        ops.forEach(producer::releaseSemaphoreForSendOp);
+        assertEquals(producer.availableSendPermitsForTesting(), maxPendingMessages);
+        assertEquals(memoryLimitController.currentUsage(), 0);
         ops.forEach(op -> ReferenceCountUtil.safeRelease(op.cmd));
     }
 
@@ -2239,6 +2332,182 @@ public class ProducerImplTest {
         secondOp.recycle();
         assertEquals(secondPayload.refCnt(), 0,
                 "the deferred payload must be released when the op is failed");
+    }
+
+    private enum LastChunkEnd { ACKNOWLEDGED, REFUSED, CORRUPTED, TIMED_OUT, PRODUCER_CLOSED, SENT_AGAIN }
+
+    @DataProvider
+    public Object[][] lastChunkEnds() {
+        return Arrays.stream(LastChunkEnd.values())
+                .flatMap(end -> Stream.of(new Object[] {end, true}, new Object[] {end, false}))
+                .toArray(Object[][]::new);
+    }
+
+    /**
+     * The broker refuses the first of three chunks. The send fails with that error, once, and only when the last chunk
+     * has given back the message's permit and memory: the callback sends again on the thread that would release them.
+     */
+    @Test(dataProvider = "lastChunkEnds", timeOut = 20_000)
+    public void refusedChunkFailsTheSendWithTheLastChunk(LastChunkEnd end, boolean blockIfQueueFull) throws Exception {
+        try (SchemaRetryFixture fixture = chunkingFixture(blockIfQueueFull)) {
+            ProducerImpl<byte[]> producer = fixture.producer;
+            SendAgainCallback callback = new SendAgainCallback(producer, end != LastChunkEnd.PRODUCER_CLOSED);
+            producer.sendAsync(newUnsentMessage(2500, Schema.BYTES), callback);
+            assertThat(fixture.writes).hasValue(3);
+
+            producer.recoverNotAllowedError(0, "first");
+
+            assertThat(callback.errors).isEmpty();
+            assertThat(producer.pendingMessages.size()).isEqualTo(2);
+            switch (end) {
+                case ACKNOWLEDGED -> {
+                    producer.ackReceived(fixture.cnx, 0, 0, 1, 1);
+                    producer.ackReceived(fixture.cnx, 0, 0, 1, 2);
+                }
+                case REFUSED -> {
+                    producer.recoverNotAllowedError(0, "second");
+                    producer.recoverNotAllowedError(0, "third");
+                }
+                case CORRUPTED -> {
+                    doReturn(false).when(producer).verifyLocalBufferIsNotCorrupted(any());
+                    producer.recoverChecksumError(fixture.cnx, 0);
+                    producer.recoverChecksumError(fixture.cnx, 0);
+                }
+                case TIMED_OUT ->
+                    producer.failPendingMessages(null, new PulsarClientException.TimeoutException("timed out"));
+                case PRODUCER_CLOSED -> producer.closeAsync().get(10, TimeUnit.SECONDS);
+                case SENT_AGAIN -> {
+                    // Sends the pending messages again, like a reconnect: the refused chunk isn't one of them
+                    producer.recoverChecksumError(fixture.cnx, -1);
+                    assertThat(fixture.writes).hasValue(5);
+                    producer.ackReceived(fixture.cnx, 0, 0, 1, 1);
+                    producer.ackReceived(fixture.cnx, 0, 0, 1, 2);
+                }
+                default -> throw new IllegalArgumentException(end.toString());
+            }
+
+            callback.assertFailedOnceWithNothingHeld(PulsarClientException.NotAllowedException.class);
+            assertThat(callback.errors.get(0)).hasMessageContaining("first");
+        }
+    }
+
+    @DataProvider
+    public Object[][] messagesWithIncompatibleSchema() {
+        // blockIfQueueFull, size, chunks
+        return new Object[][] {{true, 2500, 3}, {false, 2500, 3}, {true, 10, 1}, {false, 10, 1}};
+    }
+
+    /**
+     * All chunks of a message share its schema, so all of them fail with it. This checks that the callback can send
+     * again, not that its message is written.
+     */
+    @Test(dataProvider = "messagesWithIncompatibleSchema", timeOut = 20_000)
+    public void incompatibleSchemaFailsTheSendWithNothingHeld(boolean blockIfQueueFull, int size, int chunks)
+            throws Exception {
+        try (SchemaRetryFixture fixture = chunkingFixture(blockIfQueueFull)) {
+            SendAgainCallback callback = new SendAgainCallback(fixture.producer, true);
+            fixture.producer.sendAsync(newUnsentMessage(size, Schema.STRING), callback);
+            assertThat(fixture.producer.pendingMessages.size()).isEqualTo(chunks);
+
+            fixture.rejectSchema();
+
+            callback.assertFailedOnceWithNothingHeld(PulsarClientException.IncompatibleSchemaException.class);
+        }
+    }
+
+    /** The application can change the builder's configuration, which the producer shares, during a send. */
+    @Test(timeOut = 20_000)
+    public void sendUsesBlockIfQueueFullAsItWasAtItsStart() throws Exception {
+        AtomicReference<ProducerConfigurationData> shared = new AtomicReference<>();
+        try (SchemaRetryFixture fixture = new SchemaRetryFixture(false, conf -> {
+            conf.setChunkingEnabled(true);
+            conf.setChunkMaxMessageSize(1000);
+            conf.setMaxPendingMessages(2);
+            shared.set(conf);
+        })) {
+            ProducerImpl<byte[]> producer = fixture.producer;
+            assertThat(producer.getConfiguration()).isSameAs(shared.get());
+            SendAgainCallback callback = new SendAgainCallback(producer, true);
+            // After the first permit of the message
+            doAnswer(invocation -> {
+                shared.get().setBlockIfQueueFull(true);
+                return invocation.callRealMethod();
+            }).when(producer).populateMessageSchema(any(), any());
+
+            producer.sendAsync(newUnsentMessage(2500, Schema.BYTES), callback);
+
+            callback.assertFailedOnceWithNothingHeld(PulsarClientException.ProducerQueueIsFullError.class);
+        }
+    }
+
+    private static final int CHUNKING_FIXTURE_PERMITS = 3;
+
+    private static SchemaRetryFixture chunkingFixture(boolean blockIfQueueFull) {
+        return new SchemaRetryFixture(false, conf -> {
+            conf.setChunkingEnabled(true);
+            conf.setChunkMaxMessageSize(1000);
+            // With blockIfQueueFull, only the message's own permit can let the callback send
+            conf.setMaxPendingMessages(blockIfQueueFull ? 1 : CHUNKING_FIXTURE_PERMITS);
+            conf.setBlockIfQueueFull(blockIfQueueFull);
+        });
+    }
+
+    /** Without the publish time, which marks a message that a producer has prepared before. */
+    private static <T> MessageImpl<T> newUnsentMessage(int size, Schema<T> schema) {
+        return MessageImpl.create(new MessageMetadata(), ByteBuffer.wrap(new byte[size]), schema, null);
+    }
+
+    private static final class SendAgainCallback implements SendCallback {
+        private final ProducerImpl<byte[]> producer;
+        private final boolean sendAgain;
+        private final int permits;
+        private final CompletableFuture<MessageId> future = new CompletableFuture<>();
+        private final List<Throwable> errors = new ArrayList<>();
+        private final List<Integer> permitsInCallback = new ArrayList<>();
+        private final List<Long> memoryInCallback = new ArrayList<>();
+
+        private SendAgainCallback(ProducerImpl<byte[]> producer, boolean sendAgain) {
+            this.producer = producer;
+            this.sendAgain = sendAgain;
+            this.permits = producer.availableSendPermitsForTesting();
+        }
+
+        @Override
+        public void sendComplete(Throwable t, OpSendMsgStats opSendMsgStats) {
+            errors.add(t);
+            permitsInCallback.add(producer.availableSendPermitsForTesting());
+            memoryInCallback.add(producer.client.getMemoryLimitController().currentUsage());
+            if (sendAgain && errors.size() == 1) {
+                producer.sendAsync(newUnsentMessage(10, Schema.BYTES), mock(SendCallback.class));
+            }
+        }
+
+        private void assertFailedOnceWithNothingHeld(Class<? extends Throwable> error) {
+            assertThat(errors).hasSize(1).hasOnlyElementsOfType(error);
+            assertThat(permitsInCallback).containsExactly(permits);
+            assertThat(memoryInCallback).containsExactly(0L);
+            assertThat(producer.pendingMessages.size()).isEqualTo(sendAgain ? 1 : 0);
+        }
+
+        @Override
+        public void addCallback(MessageImpl<?> msg, SendCallback scb) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public SendCallback getNextSendCallback() {
+            return null;
+        }
+
+        @Override
+        public MessageImpl<?> getNextMessage() {
+            return null;
+        }
+
+        @Override
+        public CompletableFuture<MessageId> getFuture() {
+            return future;
+        }
     }
 
     private static MessageImpl<byte[]> newMessage(String content) {
