@@ -63,6 +63,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import lombok.Getter;
 import lombok.Value;
 import org.apache.bookkeeper.client.BKException.BKNoSuchLedgerExistsException;
@@ -363,6 +364,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             OldestPositionInfo.class,
             "oldestPositionInfo");
     private volatile Map<String, OldestPositionInfo> subscriptionOldestPositionInfos;
+
+    /** The deletion of a topic with a fenced managed ledger only closed the topic. */
+    private static class ClosedForDeletionException extends TopicFencedException {
+        ClosedForDeletionException() {
+            super("Topic is closed before its deletion, since its managed ledger is fenced");
+        }
+    }
 
     @Value
     private static class OldestPositionInfo {
@@ -1824,7 +1832,25 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     private CompletableFuture<Void> delete(boolean failIfHasSubscriptions,
                                            boolean failIfHasBacklogs,
                                            boolean closeIfClientsConnected) {
+        CompletableFuture<Void> deletion = deleteUnlessManagedLedgerFenced(failIfHasSubscriptions, failIfHasBacklogs,
+                closeIfClientsConnected);
+        if (deletion != null) {
+            return deletion;
+        }
+        // Another broker may own the topic by now, and use the cursors and ledgers that this deletion would remove by
+        // name. Only close the topic here. BrokerService#deleteTopic then checks the ownership and deletes the data.
+        log.warn("Managed ledger is fenced, closing the topic instead of deleting it");
+        brokerService.requireFreshOwnershipBeforeTopicReadmission(this);
+        close();
+        return FutureUtil.failedFuture(new ClosedForDeletionException());
+    }
 
+    /**
+     * @return the deletion, or null if the topic could be deleted, but its managed ledger is fenced
+     */
+    private CompletableFuture<Void> deleteUnlessManagedLedgerFenced(boolean failIfHasSubscriptions,
+                                                                    boolean failIfHasBacklogs,
+                                                                    boolean closeIfClientsConnected) {
         lock.writeLock().lock();
         try {
             if (managedLedgerDeleted) {
@@ -1875,6 +1901,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .append(" ").append(replicatorCount).append(" replicators.");
                     return FutureUtil.failedFuture(new TopicBusyException(errorMsg.toString()));
                 }
+            }
+
+            // Not FencedForDeletion: a deletion that failed after setting that state can be repeated.
+            if (ledger instanceof ManagedLedgerImpl ml && ml.getState() == ManagedLedgerImpl.State.Fenced) {
+                return null;
             }
 
             fenceTopicToCloseOrDelete(); // Avoid clients reconnections while deleting
@@ -2581,6 +2612,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     .whenComplete((__, ex) -> {
                         if (ex != null) {
                             scheduleClusterRemovalDeletionRetry();
+                            // Not part of the returned future, which the load of the topic waits for.
+                            loadAgainIfClosedForDeletion(ex);
                         }
                     });
         });
@@ -4154,6 +4187,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                     .log("Skip to delete partitioned topic");
                         } else {
                             log.warn().exception(e).log("Inactive topic deletion failed");
+                            loadAgainIfClosedForDeletion(e);
                         }
                         return null;
                     });
@@ -4186,6 +4220,26 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 return topicPoliciesService.deleteTopicPoliciesAsync(pTopicName, false);
             });
         });
+    }
+
+    /**
+     * Loads the topic again if its deletion only closed it, for the deletions that only loaded topics get: the new
+     * instance is deleted by its own checks. Nothing else might load the topic, and its data would stay.
+     */
+    private void loadAgainIfClosedForDeletion(Throwable deletionError) {
+        if (!(FutureUtil.unwrapCompletionException(deletionError) instanceof ClosedForDeletionException)) {
+            return;
+        }
+        // After a failed close, this instance goes on serving the topic.
+        getCloseFuture().thenCompose(__ -> brokerService.getTopicIfExists(topic)
+                // The modular load manager refuses the first load after a fence, to check the ownership again.
+                .exceptionallyCompose(ex -> CompletableFuture.supplyAsync(() -> brokerService.getTopicIfExists(topic),
+                        CompletableFuture.delayedExecutor(1, SECONDS, brokerService.executor()))
+                        .thenCompose(Function.identity())))
+                .exceptionally(ex -> {
+                    log.warn().exception(ex).log("Failed to load the topic again to delete it, its data stays");
+                    return null;
+                });
     }
 
     private CompletableFuture<Void> tryToDeletePartitionedMetadata() {
