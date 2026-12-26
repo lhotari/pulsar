@@ -923,6 +923,17 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 doBatchSendAndAdd(msg, callback, payload);
             }
         } else {
+            // Only before the first chunk: a message that joins the batch between two chunks has a higher sequence ID,
+            // and must not fail a message whose first chunks are already written.
+            if (isBatchMessagingEnabled() && chunkId == 0) {
+                try {
+                    flushBatchBeforeUnbatchedMessage(msg);
+                } catch (Throwable t) {
+                    // This can already be the compressed payload. The caller releases everything else.
+                    ReferenceCountUtil.safeRelease(chunkPayload);
+                    throw t;
+                }
+            }
             // in this case compression has not been applied by the caller
             // but we have to compress the payload if compression is configured
             if (!compressed && chunkPayload.readableBytes() > conf.getCompressMinMsgBodySize()) {
@@ -1245,6 +1256,20 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             return ChecksumType.Crc32c;
         } else {
             return ChecksumType.None;
+        }
+    }
+
+    /**
+     * A failed build keeps the batch for a retry. A message that isn't batched must not go ahead of it: it has a higher
+     * sequence ID, so a broker with deduplication would drop the batch, whose sends would still succeed. This is
+     * checked before the message is built and becomes the last send that {@link #flushAsync()} waits for.
+     */
+    private void flushBatchBeforeUnbatchedMessage(MessageImpl<?> msg) throws PulsarClientException {
+        batchMessageAndSend(false);
+        if (!batchMessageContainer.isEmpty()) {
+            maybeScheduleBatchFlushTask();
+            throw new PulsarClientException("Failed to flush the previous batch before sending an unbatched message",
+                    msg.getSequenceId());
         }
     }
 
