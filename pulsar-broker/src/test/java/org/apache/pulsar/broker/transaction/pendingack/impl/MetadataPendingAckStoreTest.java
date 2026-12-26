@@ -53,6 +53,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.LongStream;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
@@ -93,6 +94,8 @@ public class MetadataPendingAckStoreTest {
 
     private static final String SEGMENT = "segment://public/default/topic/0000-ffff-0";
     private static final String SUB = "my-sub";
+    /** The result of an append that writes no record. */
+    private static final Stat APPENDED = new Stat("/txn/op/1_1-00000000000000000001", 0, 0, 0, false, false);
 
     private MetadataStore store;
     private TxnMetadataStore txnStore;
@@ -118,6 +121,7 @@ public class MetadataPendingAckStoreTest {
         cursor = mock(ManagedCursor.class);
         cursorProperties = new ConcurrentHashMap<>();
         when(subscription.getTxnAckGeneration()).thenReturn(new TxnAckGeneration(cursor));
+        when(subscription.getCursor()).thenReturn(cursor);
         when(cursor.getCursorProperties()).thenReturn(cursorProperties);
         when(cursor.putCursorProperty(any(), any())).thenAnswer(this::storeCursorProperty);
         timer = mock(Timer.class);
@@ -365,7 +369,7 @@ public class MetadataPendingAckStoreTest {
                 .as("ack after the close")
                 .hasCauseInstanceOf(IllegalStateException.class);
 
-        appending.complete(null);
+        appending.complete(APPENDED);
         closed.get(5, TimeUnit.SECONDS);
         ack.get(5, TimeUnit.SECONDS);
     }
@@ -463,12 +467,15 @@ public class MetadataPendingAckStoreTest {
         Awaitility.await().untilAsserted(() ->
                 verify(handle).commitTxn(eq(txnId), eq(Map.of()), eq(0L)));
 
-        // Op records cleaned up.
-        Awaitility.await().untilAsserted(() -> {
-            List<TxnOp> remaining = new ArrayList<>();
-            txnStore.listAcksBySegmentSubscription(SEGMENT, SUB, collectOps(remaining)).get();
-            assertThat(remaining).isEmpty();
-        });
+        // The record stays until the cursor has written the ack.
+        Awaitility.await().untilAsserted(() -> verifyScheduledKeptRecordsChecks(1));
+        when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 4));
+        ackStore.checkKeptRecords();
+        assertThat(storedAcks()).hasSize(1);
+        when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 5));
+        ackStore.checkKeptRecords();
+        Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).isEmpty());
+        verifyScheduledKeptRecordsChecks(2);
     }
 
     @Test
@@ -578,6 +585,9 @@ public class MetadataPendingAckStoreTest {
         // Terminal txn was discovered during recovery → commitTxn fired and its op record cleaned up.
         Awaitility.await().untilAsserted(() ->
                 verify(handle).commitTxn(eq(committedTxn), eq(Map.of()), eq(0L)));
+        when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(7, 3));
+        Awaitility.await().untilAsserted(() -> verifyScheduledKeptRecordsChecks(1));
+        ackStore.checkKeptRecords();
         Awaitility.await().untilAsserted(() -> {
             List<TxnOp> remaining = new ArrayList<>();
             txnStore.listAcksBySegmentSubscription(SEGMENT, SUB, collectOps(remaining)).get();
@@ -675,7 +685,7 @@ public class MetadataPendingAckStoreTest {
             resume.join();
         });
 
-        CompletableFuture<Void> appendDone = CompletableFuture.runAsync(() -> append.complete(null));
+        CompletableFuture<Void> appendDone = CompletableFuture.runAsync(() -> append.complete(APPENDED));
         CompletableFuture<Void> applied;
         try {
             assertThat(completing.await(5, TimeUnit.SECONDS)).isTrue();
@@ -850,7 +860,7 @@ public class MetadataPendingAckStoreTest {
         assertThat(applied).isNotDone();
 
         if (appendSucceeds) {
-            appending.complete(null);
+            appending.complete(APPENDED);
             ack.get(5, TimeUnit.SECONDS);
             Awaitility.await().untilAsserted(() -> verify(handle).commitTxn(eq(txnId), any(), eq(0L)));
             verify(handle, never()).abortTxn(any(), any(), anyLong());
@@ -863,7 +873,284 @@ public class MetadataPendingAckStoreTest {
         applied.get(5, TimeUnit.SECONDS);
     }
 
+    @Test
+    public void keptRecords_areDeletedAfterTheKeepDuration() throws Exception {
+        // As with a message that is never acknowledged: the mark-delete position doesn't pass the acks
+        when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 0));
+        for (Duration keepDuration : List.of(Duration.ofMinutes(1), Duration.ZERO)) {
+            MetadataPendingAckStore ackStore =
+                    new MetadataPendingAckStore(subscription, txnStore, timer, keepDuration);
+            ackStore.replayAsync(handle, null);
+            ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+            if (!keepDuration.isZero()) {
+                commitWithAcks(ackStore, new TxnID(1, 1), 5);
+            }
+            ackStore.checkKeptRecords();
+            if (keepDuration.isZero()) {
+                Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).isEmpty());
+            } else {
+                assertThat(storedAcks()).hasSize(1);
+            }
+            ackStore.closeAsync().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void keepDuration_isThreeFlushIntervalsWithinBounds() {
+        assertThat(MetadataPendingAckStore.getKeepDuration(60)).isEqualTo(Duration.ofMinutes(3));
+        assertThat(MetadataPendingAckStore.getKeepDuration(1)).isEqualTo(Duration.ofMinutes(1));
+        assertThat(MetadataPendingAckStore.getKeepDuration(Integer.MAX_VALUE)).isEqualTo(Duration.ofMinutes(10));
+    }
+
+    /** The limit counts records, so it also holds within a txn. The records that stay are those of the last acks. */
+    @Test
+    public void keptRecords_areLimitedAlsoWithinATxn() throws Exception {
+        MetadataPendingAckStore ackStore = replayedStore();
+        commitWithAcks(ackStore, new TxnID(1, 1), 1, 2);
+        commitWithAcks(ackStore, new TxnID(1, 2), LongStream.range(10, 5010).toArray());
+        int limit = MetadataPendingAckStore.MAX_KEPT_RECORDS;
+        Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).hasSize(limit));
+        assertThat(storedAcks()).extracting(TxnOp::getEntryId)
+                .containsExactlyInAnyOrderElementsOf(LongStream.range(5010 - limit, 5010).boxed().toList());
+
+        commitWithAcks(ackStore, new TxnID(1, 3), 6000);
+        Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).hasSize(limit)
+                .extracting(TxnOp::getEntryId).contains(6000L).doesNotContain(5010L - limit));
+    }
+
+    @Test
+    public void recordsOfCumulativeAcks_areDeletedAtOnce() throws Exception {
+        MetadataPendingAckStore ackStore = replayedStore();
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        ackStore.appendCumulativeAck(txnId, PositionFactory.create(3, 5)).get(5, TimeUnit.SECONDS);
+        commitHeader(txnId);
+        ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).isEmpty());
+        verifyScheduledKeptRecordsChecks(0);
+    }
+
+    @Test
+    public void records_areDeletedWithoutAScan() throws Exception {
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, spyStore, timer);
+        ackStore.replayAsync(handle, null);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        ackStore.appendIndividualAck(txnId, ackOf(3, 5)).get(5, TimeUnit.SECONDS);
+        abortHeader(txnId);
+        ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).isEmpty());
+        // The one of the recovery
+        verify(spyStore, times(1)).listAcksBySegmentSubscription(any(), any(), any());
+    }
+
+    /** An append that fails can have written its record. */
+    @Test
+    public void recordOfAFailedAppend_isDeletedWithTheOthersOfTheTxn() throws Exception {
+        TxnMetadataStore failingStore = spy(txnStore);
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
+        ackStore.replayAsync(handle, null);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        ackStore.appendIndividualAck(txnId, ackOf(3, 5)).get(5, TimeUnit.SECONDS);
+        doAnswer(invocation -> txnStore.appendOp(invocation.getArgument(0), invocation.getArgument(1))
+                .thenCompose(__ -> CompletableFuture.failedFuture(new MetadataStoreException("response lost"))))
+                .when(failingStore).appendOp(any(), any());
+        assertThatThrownBy(() -> ackStore.appendIndividualAck(txnId, ackOf(3, 6)).get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(MetadataStoreException.class);
+        assertThat(storedAcks()).hasSize(2);
+        commitHeader(txnId);
+        ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).isEmpty());
+    }
+
+    @Test
+    public void keptRecords_areDeletedAtTheNextCheckAfterAFailure() throws Exception {
+        TxnMetadataStore failingStore = spy(txnStore);
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
+        ackStore.replayAsync(handle, null);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        commitWithAcks(ackStore, new TxnID(1, 1), 5, 6);
+        when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 6));
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("delete failed")))
+                .doCallRealMethod().when(failingStore).deleteOps(any());
+        ackStore.checkKeptRecords();
+        assertThat(storedAcks()).hasSize(2);
+        verifyScheduledKeptRecordsChecks(2);
+        ackStore.checkKeptRecords();
+        Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).isEmpty());
+    }
+
+    @Test
+    public void keptRecordsAboveTheLimit_areDeletedAtTheNextCheckAfterAFailure() throws Exception {
+        TxnMetadataStore failingStore = spy(txnStore);
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
+        ackStore.replayAsync(handle, null);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("delete failed")))
+                .doCallRealMethod().when(failingStore).deleteOps(any());
+        int limit = MetadataPendingAckStore.MAX_KEPT_RECORDS;
+        commitWithAcks(ackStore, new TxnID(1, 1), LongStream.range(0, limit + 5).toArray());
+        assertThat(storedAcks()).hasSize(limit + 5);
+        ackStore.checkKeptRecords();
+        Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).hasSize(limit));
+    }
+
+    /** The retry of one record must not take the kept ones of the same txn along. */
+    @Test
+    public void failedDeleteOfACumulativeAck_leavesTheKeptRecordsOfItsTxn() throws Exception {
+        TxnMetadataStore failingStore = spy(txnStore);
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("delete failed")))
+                .doCallRealMethod().when(failingStore).deleteOps(any());
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
+        ackStore.replayAsync(handle, null);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        ackStore.appendCumulativeAck(txnId, PositionFactory.create(3, 4)).get(5, TimeUnit.SECONDS);
+        commitOpenTxnWithAcks(ackStore, txnId, 5);
+        verify(failingStore, times(1)).deleteOps(any());
+        assertThat(storedAcks()).hasSize(2);
+
+        ackStore.checkOpenTxns();
+        ackStore.checkOpenTxns();
+        ackStore.checkKeptRecords();
+
+        Awaitility.await().untilAsserted(() ->
+                assertThat(storedAcks()).extracting(TxnOp::getEntryId).containsExactly(5L));
+        verify(handle, times(1)).commitTxn(any(), any(), anyLong());
+        verify(handle, never()).abortTxn(any(), any(), anyLong());
+    }
+
+    @Test
+    public void failedAckAfterTheCommit_leavesTheKeptRecordsOfItsTxn() throws Exception {
+        TxnMetadataStore failingStore = spy(txnStore);
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
+        ackStore.replayAsync(handle, null);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        TxnID txnId = new TxnID(1, 1);
+        commitWithAcks(ackStore, txnId, 5);
+        // The record is written in spite of the error
+        doAnswer(invocation -> txnStore.appendOp(invocation.getArgument(0), invocation.getArgument(1))
+                .thenCompose(__ -> CompletableFuture.failedFuture(new MetadataStoreException("response lost"))))
+                .when(failingStore).appendOp(any(), any());
+
+        assertThatThrownBy(() -> ackStore.appendIndividualAck(txnId, ackOf(3, 6)).get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(MetadataStoreException.class);
+        assertThat(storedAcks()).hasSize(2);
+        ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+
+        verify(handle).abortTxn(eq(txnId), any(), anyLong());
+        Awaitility.await().untilAsserted(() ->
+                assertThat(storedAcks()).extracting(TxnOp::getEntryId).containsExactly(5L));
+    }
+
+    /** The handle opens a new store after that, and doesn't close the old one. */
+    @Test
+    public void storeWhoseLoadHasFailed_deletesNothing() throws Exception {
+        TxnID committed = new TxnID(1, 1);
+        TxnID aborted = new TxnID(1, 2);
+        TxnID unreadable = new TxnID(1, 3);
+        MetadataPendingAckStore previous = replayedStore();
+        for (TxnID txnId : List.of(committed, aborted, unreadable)) {
+            createOpenHeader(txnId);
+            previous.appendIndividualAck(txnId, ackOf(3, txnId.getLeastSigBits())).get(5, TimeUnit.SECONDS);
+        }
+        previous.closeAsync().get(5, TimeUnit.SECONDS);
+        commitHeader(committed);
+        abortHeader(aborted);
+        // The handle isn't ready, so it applies the outcomes later
+        CompletableFuture<Void> applied = new CompletableFuture<>();
+        doReturn(applied).when(handle).commitTxn(any(), any(), anyLong());
+        doReturn(applied).when(handle).abortTxn(any(), any(), anyLong());
+        when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 9));
+        TxnMetadataStore failingStore = spy(txnStore);
+        CompletableFuture<Object> reading = new CompletableFuture<>();
+        doReturn(reading).when(failingStore).getHeader(TxnIds.toKey(unreadable));
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, failingStore, timer);
+        ackStore.replayAsync(handle, null);
+        Awaitility.await().untilAsserted(() -> {
+            verify(handle).commitTxn(any(), any(), anyLong());
+            verify(handle).abortTxn(any(), any(), anyLong());
+        });
+
+        reading.completeExceptionally(new MetadataStoreException("read failed"));
+        assertThatThrownBy(() -> ackStore.recoveryFuture().get(5, TimeUnit.SECONDS))
+                .hasRootCauseMessage("read failed");
+        applied.complete(null);
+        ackStore.checkKeptRecords();
+
+        verify(failingStore, never()).deleteOps(any());
+        verifyScheduledKeptRecordsChecks(0);
+        assertThat(storedAcks()).hasSize(3);
+    }
+
+    /** The records then don't count any more because of their generation, but nothing deletes them earlier. */
+    @Test
+    public void keptRecords_stayDuringAResetUntilTheCursorHasPassedThem() throws Exception {
+        MetadataPendingAckStore ackStore = replayedStore();
+        commitWithAcks(ackStore, new TxnID(1, 1), 5);
+        String before = storedAcks().get(0).getGeneration();
+
+        // The cursor has no written position while it is reset
+        when(cursor.getPersistentMarkDeletedPosition()).thenReturn(null);
+        TxnAckGeneration.Reset reset = subscription.getTxnAckGeneration().newReset();
+        reset.start(Duration.ofSeconds(30)).get(5, TimeUnit.SECONDS);
+        ackStore.checkKeptRecords();
+        when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 0));
+        reset.end();
+        ackStore.checkKeptRecords();
+
+        assertThat(storedAcks()).extracting(TxnOp::getGeneration).containsExactly(before);
+        assertThat(cursorProperties.get(TxnAckGeneration.PROPERTY)).isNotEqualTo(before);
+        when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 5));
+        ackStore.checkKeptRecords();
+        Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).isEmpty());
+    }
+
+    @Test
+    public void close_leavesTheKeptRecordsToTheNextOwner() throws Exception {
+        MetadataPendingAckStore ackStore = replayedStore();
+        commitWithAcks(ackStore, new TxnID(1, 1), 5);
+        when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(3, 5));
+        ackStore.closeAsync().get(5, TimeUnit.SECONDS);
+        ackStore.checkKeptRecords();
+        verifyScheduledKeptRecordsChecks(1);
+        assertThat(storedAcks()).hasSize(1);
+
+        replayedStore().checkKeptRecords();
+        Awaitility.await().untilAsserted(() -> assertThat(storedAcks()).isEmpty());
+    }
+
     // ---- helpers ----------------------------------------------------------
+
+    /** Commits a txn with an individual ack of each entry of ledger 3, and waits until its records are kept. */
+    private void commitWithAcks(MetadataPendingAckStore ackStore, TxnID txnId, long... entryIds) throws Exception {
+        createOpenHeader(txnId);
+        commitOpenTxnWithAcks(ackStore, txnId, entryIds);
+    }
+
+    /** Like {@link #commitWithAcks} for a txn that has a header already. */
+    private void commitOpenTxnWithAcks(MetadataPendingAckStore ackStore, TxnID txnId, long... entryIds)
+            throws Exception {
+        List<MutablePair<Position, Integer>> positions = new ArrayList<>();
+        for (long entryId : entryIds) {
+            positions.add(MutablePair.of(PositionFactory.create(3, entryId), 0));
+        }
+        ackStore.appendIndividualAck(txnId, positions).get(60, TimeUnit.SECONDS);
+        commitHeader(txnId);
+        ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> verify(timer, atLeastOnce()).newTimeout(any(),
+                eq(MetadataPendingAckStore.KEPT_RECORDS_CHECK_INTERVAL.toMillis()), eq(TimeUnit.MILLISECONDS)));
+    }
+
+    private void verifyScheduledKeptRecordsChecks(int count) {
+        verify(timer, times(count)).newTimeout(any(),
+                eq(MetadataPendingAckStore.KEPT_RECORDS_CHECK_INTERVAL.toMillis()), eq(TimeUnit.MILLISECONDS));
+    }
 
     private MetadataPendingAckStore replayedStore() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore, timer);
