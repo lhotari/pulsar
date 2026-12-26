@@ -45,6 +45,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorResetInProgressException;
 import org.apache.bookkeeper.mledger.Position;
@@ -210,6 +211,195 @@ public class PendingAckHandleImplThreadingTest {
         assertThat(commit).failsWithin(10, TimeUnit.SECONDS).withThrowableThat().withCause(failure);
         verify(subscription).acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any());
         assertThat(handle.getStats(false).ongoingTxnSize).isOne();
+    }
+
+    @DataProvider
+    public Object[][] cursorAnswers() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /** The cursor has got the ack before the reset, so the transaction has nothing pending after it. */
+    @Test(dataProvider = "cursorAnswers")
+    public void testResetBetweenCursorAckAndEndOfCommit(boolean stored) throws Exception {
+        TxnID txnID = new TxnID(1, 6);
+        acknowledge(txnID, positions(5, 6));
+        CompletableFuture<Void> cursorAck = new CompletableFuture<>();
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any())).thenReturn(cursorAck);
+        var commit = handle.commitTxn(txnID, Map.of(), 0L);
+        awaitAcksOfCommits(1);
+        if (!stored) {
+            cursorAck.completeExceptionally(new ManagedLedgerException("not stored"));
+            assertThat(commit).failsWithin(10, TimeUnit.SECONDS);
+        }
+
+        handle.rebuildIndividualAckPositionsAfterReset();
+        assertThat(handle.getIndividualAckPositions()).as("The reset asked for the message again").isEmpty();
+        assertThat(handle.getStats(false).ongoingTxnSize).isZero();
+
+        if (stored) {
+            cursorAck.complete(null);
+            commit.get(10, TimeUnit.SECONDS);
+        }
+        // The coordinator can repeat a commit. It must not undo the reset.
+        handle.commitTxn(txnID, Map.of(), 0L).get(10, TimeUnit.SECONDS);
+        verify(subscription).acknowledgeMessageAsync(anyList(), any(), any());
+        assertThat(handle.getIndividualAckPositions()).isEmpty();
+    }
+
+    /** The cursor hasn't got the ack, so the reset must neither show the message nor drop the commit. */
+    @Test
+    public void testResetCompletesAfterItRejectedAckOfCommit() throws Exception {
+        TxnID txnID = new TxnID(1, 7);
+        acknowledge(txnID, positions(5, 7));
+        CompletableFuture<Void> reset = new CompletableFuture<>();
+        when(subscription.getLastCursorResetFuture()).thenReturn(null).thenReturn(reset);
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any()))
+                .thenReturn(CompletableFuture.failedFuture(new CursorResetInProgressException()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        var commit = handle.commitTxn(txnID, Map.of(), 0L);
+        awaitAcksOfCommits(1);
+
+        handle.rebuildIndividualAckPositionsAfterReset();
+        assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 7));
+        assertThat(commit).isNotDone();
+
+        reset.complete(null);
+        commit.get(10, TimeUnit.SECONDS);
+        verify(subscription, times(2)).acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any());
+        assertThat(handle.getStats(false).ongoingTxnSize).isZero();
+    }
+
+    /** The coordinator repeats a commit. The cursor has got the ack of the first one, and rejects the second. */
+    @Test
+    public void testResetRejectsAckOfRepeatedCommit() throws Exception {
+        TxnID txnID = new TxnID(1, 8);
+        acknowledge(txnID, positions(5, 8));
+        CompletableFuture<Void> cursorAck = new CompletableFuture<>();
+        CompletableFuture<Void> reset = new CompletableFuture<>();
+        when(subscription.getLastCursorResetFuture()).thenReturn(null, null, reset);
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any())).thenReturn(cursorAck)
+                .thenReturn(CompletableFuture.failedFuture(new CursorResetInProgressException()));
+        var commit = handle.commitTxn(txnID, Map.of(), 0L);
+        var repeated = handle.commitTxn(txnID, Map.of(), 0L);
+        awaitAcksOfCommits(2);
+
+        handle.rebuildIndividualAckPositionsAfterReset();
+        reset.complete(null);
+        repeated.get(10, TimeUnit.SECONDS);
+        cursorAck.complete(null);
+        commit.get(10, TimeUnit.SECONDS);
+        assertThat(handle.getIndividualAckPositions()).isEmpty();
+        assertThat(handle.getStats(false).ongoingTxnSize).isZero();
+        verify(subscription, times(2)).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    /** The end of the first commit must not remove an ack that came after the reset. */
+    @Test
+    public void testLateAckBetweenResetAndEndOfCommit() throws Exception {
+        TxnID txnID = new TxnID(1, 9);
+        acknowledge(txnID, positions(5, 9));
+        CompletableFuture<Void> cursorAck = new CompletableFuture<>();
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any())).thenReturn(cursorAck)
+                .thenReturn(CompletableFuture.completedFuture(null));
+        var commit = handle.commitTxn(txnID, Map.of(), 0L);
+        awaitAcksOfCommits(1);
+        handle.rebuildIndividualAckPositionsAfterReset();
+        acknowledge(txnID, positions(5, 10));
+        cursorAck.complete(null);
+        commit.get(10, TimeUnit.SECONDS);
+        assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 10));
+        assertThat(handle.getStats(false).ongoingTxnSize).isOne();
+
+        handle.commitTxn(txnID, Map.of(), 0L).get(10, TimeUnit.SECONDS);
+        verify(subscription).acknowledgeMessageAsync(List.of(PositionFactory.create(5, 10)), AckType.Individual,
+                Map.of());
+        assertThat(handle.getStats(false).ongoingTxnSize).isZero();
+    }
+
+    @DataProvider
+    public Object[][] ordersOfAckAndReset() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /**
+     * Two resets can overlap, and then one of them can complete while the commit gives its ack to the cursor. The
+     * commit is applied after that reset, whether the reset has undone the ack or not.
+     */
+    @Test(dataProvider = "ordersOfAckAndReset")
+    public void testResetCompletesWhileCursorGetsAck(boolean ackUndoneByReset) throws Exception {
+        TxnID txnID = new TxnID(1, 10);
+        Position position = PositionFactory.create(5, 11);
+        acknowledge(txnID, positions(5, 11));
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any())).thenAnswer(__ -> {
+            handle.rebuildIndividualAckPositionsAfterReset();
+            if (!ackUndoneByReset) {
+                deleteInCursor(position);
+            }
+            return CompletableFuture.completedFuture(null);
+        }).thenAnswer(__ -> {
+            deleteInCursor(position);
+            return CompletableFuture.completedFuture(null);
+        });
+
+        handle.commitTxn(txnID, Map.of(), 0L).get(10, TimeUnit.SECONDS);
+        assertThat(handle.getIndividualAckPositions()).isEmpty();
+        assertThat(handle.getStats(false).ongoingTxnSize).isZero();
+        verify(subscription, times(2)).acknowledgeMessageAsync(List.of(position), AckType.Individual, Map.of());
+        verify(store).appendCommitMark(any(), any());
+    }
+
+    /** Does what the subscription does with an ack once the cursor has it. */
+    private void deleteInCursor(Position position) {
+        when(subscription.getCursor().isMessageDeleted(position)).thenReturn(true);
+        handle.clearIndividualPosition(position);
+    }
+
+    @Test
+    public void testManyResetsCompleteWhileCursorGetsAck() throws Exception {
+        int resets = 5000;
+        TxnID txnID = new TxnID(1, 11);
+        acknowledge(txnID, positions(5, 12));
+        AtomicInteger acks = new AtomicInteger();
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any())).thenAnswer(__ -> {
+            if (acks.incrementAndGet() <= resets) {
+                handle.rebuildIndividualAckPositionsAfterReset();
+            }
+            return CompletableFuture.completedFuture(null);
+        });
+        handle.commitTxn(txnID, Map.of(), 0L).get(30, TimeUnit.SECONDS);
+        assertThat(acks).hasValue(resets + 1);
+        assertThat(handle.getStats(false).ongoingTxnSize).isZero();
+    }
+
+    /** The ack isn't given to the cursor again, and the commit ends. */
+    @Test
+    public void testCloseAfterResetCompletedWhileCursorGotAck() throws Exception {
+        TxnID txnID = new TxnID(1, 12);
+        acknowledge(txnID, positions(5, 13));
+        CompletableFuture<Void> cursorAck = new CompletableFuture<>();
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any())).thenAnswer(__ -> {
+            handle.rebuildIndividualAckPositionsAfterReset();
+            return cursorAck;
+        });
+        var commit = handle.commitTxn(txnID, Map.of(), 0L);
+        awaitAcksOfCommits(1);
+        handle.closeAsync().get(10, TimeUnit.SECONDS);
+        cursorAck.complete(null);
+        assertThat(commit).failsWithin(10, TimeUnit.SECONDS).withThrowableThat()
+                .withCauseInstanceOf(ServiceUnitNotReadyException.class);
+        verify(subscription).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    private void acknowledge(TxnID txnID, List<MutablePair<Position, Integer>> positions) throws Exception {
+        when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        handle.individualAcknowledgeMessage(txnID, positions).get(10, TimeUnit.SECONDS);
+    }
+
+    /** Also waits until the handle has finished the tasks that gave the acks to the cursor. */
+    private void awaitAcksOfCommits(int count) throws Exception {
+        verify(subscription, timeout(10000).times(count))
+                .acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any());
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
     }
 
     @Test

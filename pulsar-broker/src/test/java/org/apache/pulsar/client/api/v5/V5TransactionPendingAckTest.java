@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -296,6 +297,65 @@ public class V5TransactionPendingAckTest extends MockedPulsarServiceBaseTest {
         reload(topicName, segment);
 
         assertThat(receiveAll(queueConsumer(topicName))).containsExactlyInAnyOrder("m-0", "m-1", "m-2", "m-3");
+    }
+
+    /**
+     * The cursor has got the acks of the commit before the reset, but the executor, which other subscriptions use too,
+     * ends the commit only afterwards. The reset must deliver the messages again.
+     */
+    @Test(timeOut = 60000)
+    public void testResetBeforeExecutorEndsCommit() throws Exception {
+        String topicName = newScalableTopic();
+        String segment = segmentOf(topicName);
+        sendInput(topicName, false);
+        Transaction txn = v5Client.newTransaction();
+        acknowledgeInTransaction(topicName, segment, txn, "m-1", "m-2");
+        ManagedCursorImpl cursor = acknowledgeFirstMessage(topicName, segment);
+
+        PendingAckHandleImpl handle = pendingAckHandle(segment);
+        long beforeCommit = cursor.getCursorLedgerLastEntry();
+        var ackStored = pulsarTestContext.getMockBookKeeper().addEntryResponseGate();
+        var resetStored = pulsarTestContext.getMockBookKeeper().addEntryResponseGate();
+        var releaseExecutor = new CompletableFuture<Void>();
+        try {
+            txn.commit();
+            Awaitility.await().atMost(TIMEOUT).until(() -> cursor.getCursorLedgerLastEntry() == beforeCommit + 1);
+            PersistentTopic loaded = topic(segment);
+            CompletableFuture<Void> reset = loaded.getSubscription(SUBSCRIPTION)
+                    .resetCursor(loaded.getManagedLedger().getFirstPosition());
+            // The reset has used the executor by now
+            Awaitility.await().atMost(TIMEOUT).until(() -> cursor.getCursorLedgerLastEntry() == beforeCommit + 2);
+            var beforeReset = handle.getIndividualAckPositions();
+            handle.getInternalPinnedExecutor().execute(releaseExecutor::join);
+            ackStored.complete(null);
+            resetStored.complete(null);
+            Awaitility.await().atMost(TIMEOUT).until(() -> handle.getIndividualAckPositions() != beforeReset);
+            releaseExecutor.complete(null);
+            reset.get(20, TimeUnit.SECONDS);
+            Awaitility.await().atMost(TIMEOUT).untilAsserted(() ->
+                    assertThat(handle.getStats(false).ongoingTxnSize).isZero());
+        } finally {
+            ackStored.complete(null);
+            resetStored.complete(null);
+            releaseExecutor.complete(null);
+        }
+
+        assertThat(receiveAll(queueConsumer(topicName))).containsExactlyInAnyOrder("m-0", "m-1", "m-2", "m-3");
+    }
+
+    /** Opens the ledger of the cursor. Later acks are written at once. */
+    private ManagedCursorImpl acknowledgeFirstMessage(String topicName, String segment) throws Exception {
+        try (var consumer = queueConsumer(topicName)) {
+            ManagedCursorImpl cursor = (ManagedCursorImpl) cursor(segment);
+            cursor.setThrottleMarkDelete(0);
+            Message<String> first = consumer.receive(TIMEOUT);
+            assertThat(first.value()).isEqualTo("m-0");
+            consumer.acknowledge(first.id());
+            // Its write is the second one in the ledger
+            Awaitility.await().atMost(TIMEOUT).until(() -> cursor.getNumberOfEntriesInBacklog(true) == 3
+                    && cursor.getMarkDeletedPosition().equals(cursor.getPersistentMarkDeletedPosition()));
+            return cursor;
+        }
     }
 
     /**
