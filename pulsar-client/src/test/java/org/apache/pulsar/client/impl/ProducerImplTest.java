@@ -2102,6 +2102,37 @@ public class ProducerImplTest {
         ops.forEach(op -> ReferenceCountUtil.safeRelease(op.cmd));
     }
 
+    /** A send that is interrupted while it waits for memory already has its permit, and must give it back. */
+    @Test(timeOut = 30_000)
+    public void interruptionWhileWaitingForMemoryReleasesThePermit() throws Exception {
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setBatchingEnabled(false);
+        conf.setMaxPendingMessages(1);
+        conf.setBlockIfQueueFull(true);
+        PulsarClientImpl client = mockedPulsarClient();
+        MemoryLimitController memoryLimitController = new MemoryLimitController(100);
+        when(client.getMemoryLimitController()).thenReturn(memoryLimitController);
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(ProducerImpl.State.Ready);
+        // Memory that is held by another producer of the client
+        memoryLimitController.forceReserveMemory(200);
+        SendCallback callback = mock(SendCallback.class);
+
+        Thread sender = new Thread(() -> producer.sendAsync(newMessage(new byte[10]), callback));
+        sender.start();
+        try {
+            Awaitility.await().until(() -> producer.availableSendPermitsForTesting() == 0
+                    && sender.getState() == Thread.State.WAITING);
+        } finally {
+            sender.interrupt();
+            sender.join();
+        }
+
+        verify(callback).sendComplete(any(), any());
+        assertEquals(producer.availableSendPermitsForTesting(), 1);
+        assertEquals(memoryLimitController.currentUsage(), 200);
+    }
+
     /**
      * In blocking mode the per-chunk canEnqueueRequest only fails on interruption, before taking that chunk's
      * permit and after the whole message's memory was reserved once. The failure branch used to release only
