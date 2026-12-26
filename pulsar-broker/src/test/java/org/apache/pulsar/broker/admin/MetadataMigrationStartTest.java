@@ -32,6 +32,7 @@ import org.apache.pulsar.broker.service.CanReconnectZKClientPulsarServiceBaseTes
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.metadata.OxiaTestServer;
+import org.apache.pulsar.metadata.bookkeeper.BKCluster;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -44,6 +45,16 @@ import org.testng.annotations.Test;
 public class MetadataMigrationStartTest extends CanReconnectZKClientPulsarServiceBaseTest {
 
     private OxiaContainer server;
+    private BKCluster bookies;
+
+    /** Without the bookies of the ensemble, which use BookKeeper's own driver and can't take part in a migration. */
+    @Override
+    protected void startZKAndBK() throws Exception {
+        numberOfBookies = 0;
+        super.startZKAndBK();
+        bookies = BKCluster.builder().metadataServiceUri("zk:127.0.0.1:" + bkEnsemble.getZookeeperPort())
+                .numBookies(3).build();
+    }
 
     @Override
     @BeforeClass(alwaysRun = true, timeOut = 300000)
@@ -57,6 +68,10 @@ public class MetadataMigrationStartTest extends CanReconnectZKClientPulsarServic
     public void cleanup() throws Exception {
         // The broker uses the target after the migration, so stop it first
         super.cleanup();
+        if (bookies != null) {
+            bookies.close();
+            bookies = null;
+        }
         if (server != null) {
             server.close();
             server = null;

@@ -739,6 +739,22 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
         return zkc.getSessionId();
     }
 
+    /** The id of the session that owns an ephemeral node, or empty if there is no such ephemeral node. */
+    public CompletableFuture<Optional<Long>> getEphemeralOwner(String path) {
+        CompletableFuture<Optional<Long>> future = new CompletableFuture<>();
+        zkc.exists(path, false, (rc, __, ctx, stat) -> {
+            Code code = Code.get(rc);
+            if (code == Code.OK) {
+                future.complete(Optional.of(stat.getEphemeralOwner()).filter(owner -> owner != NOT_EPHEMERAL));
+            } else if (code == Code.NONODE) {
+                future.complete(Optional.empty());
+            } else {
+                future.completeExceptionally(getException(code, path));
+            }
+        }, null);
+        return future;
+    }
+
     public ZooKeeper getZkClient() {
         return zkc;
     }
