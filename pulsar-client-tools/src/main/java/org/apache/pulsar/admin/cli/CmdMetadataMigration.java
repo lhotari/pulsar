@@ -48,12 +48,12 @@ public class CmdMetadataMigration extends CmdBase {
             print("");
 
             // Extract store type from URL
-            getAdmin().metadataMigration().start(targetUrl).get();
+            sync(() -> getAdmin().metadataMigration().start(targetUrl));
 
             print("");
             print("✓ Migration started");
             print("");
-            print("Monitor progress: pulsar-admin metadata-migration status");
+            print("Monitor progress: pulsar-admin migration status");
         }
     }
 
@@ -61,7 +61,7 @@ public class CmdMetadataMigration extends CmdBase {
     private class Status extends CliCommand {
         @Override
         void run() throws Exception {
-            print(getAdmin().metadataMigration().status().get());
+            print(sync(() -> getAdmin().metadataMigration().status()));
         }
     }
 }
