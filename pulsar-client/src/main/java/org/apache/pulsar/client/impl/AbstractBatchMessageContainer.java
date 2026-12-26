@@ -110,6 +110,11 @@ public abstract class AbstractBatchMessageContainer implements BatchMessageConta
     }
 
     @Override
+    public void discard(Exception ex) {
+        detach().accept(ex);
+    }
+
+    @Override
     public void setProducer(ProducerImpl<?> producer) {
         this.producer = producer;
         this.topicName = producer.getTopic();

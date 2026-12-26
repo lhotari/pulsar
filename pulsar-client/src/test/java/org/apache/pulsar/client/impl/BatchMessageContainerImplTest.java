@@ -34,7 +34,6 @@ import static org.mockito.Mockito.withSettings;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
@@ -245,6 +244,11 @@ public class BatchMessageContainerImplTest {
         when(producer.getConfiguration()).thenReturn(producerConfigurationData);
         when(producer.encryptMessage(any(), any())).thenAnswer(__ -> ByteBufAllocator.DEFAULT.buffer()
                 .writeBytes("payload".getBytes(StandardCharsets.UTF_8)));
+        doAnswer(invocation -> {
+            MessageMetadata metadata = invocation.getArgument(4);
+            return Commands.newSend(0L, invocation.<Long>getArgument(1), invocation.<Integer>getArgument(3),
+                    Commands.ChecksumType.Crc32c, metadata, invocation.getArgument(5));
+        }).when(producer).sendMessage(anyLong(), anyLong(), anyLong(), anyInt(), any(), any());
         return producer;
     }
 
@@ -691,13 +695,9 @@ public class BatchMessageContainerImplTest {
     }
 
     /**
-     * A single message whose header + payload exceed the max message size is rejected after the command was
-     * already built. Without compression or encryption the command's payload IS the container's batch buffer,
-     * taken without a retain: releasing the command must therefore be the release of the container's claim too.
-     * The container used to keep reporting ownership after the command release, so the internal discard()
-     * released the already-freed buffer a second time — the failure was swallowed by safeRelease, but if the
-     * buffer had been recycled in between, the second release corrupted a live buffer. The batch buffer must
-     * end up freed with release() invoked exactly once.
+     * A single message whose header + payload exceed the max message size becomes an operation that the producer
+     * fails. Without compression or encryption the command's payload IS the container's batch buffer, taken without
+     * a retain: releasing the command must be the only release of that buffer.
      */
     @Test
     public void oversizedSingleMessageReleasesTheBatchBufferExactlyOnce() throws Exception {
@@ -725,28 +725,22 @@ public class BatchMessageContainerImplTest {
         MessageImpl<?> message = createMessage(0, Commands.DEFAULT_MAX_MESSAGE_SIZE + 2048);
         try {
             container.add(message, null);
-            assertNull(container.createOpSendMsg(), "an oversized single message must not produce an op");
+            failOversizedOperation(container);
 
             assertEquals(containerBuffers.size(), 1, "the batch buffer is the container's only allocation");
             ReleaseCountingByteBuf batchBuffer = containerBuffers.get(0);
             assertEquals(batchBuffer.refCnt(), 0, "the batch buffer must be freed");
             assertEquals(batchBuffer.releases(), 1,
                     "the batch buffer must be released exactly once: the command release is the release of "
-                            + "the container's claim, so discard() must not release it again");
+                            + "the container's claim, so nothing else may release it");
         } finally {
             ReferenceCountUtil.safeRelease(message);
         }
     }
 
     /**
-     * The multi-message variant of the same defect: the oversized check used to release the payload
-     * unconditionally, and without compression or encryption that payload is the container's own batch buffer,
-     * which discard() then released a second time. The orphan-aware release (skip when the container still
-     * owns the buffer — discard() performs the single release) must hold here too.
-     *
-     * <p>The ZLIB variant pins the other arm of that release: with compression the payload has already left
-     * the container, so the oversized check itself must release the compressed buffer (dropping the orphan
-     * release would leak it — its ref-count stays at 1).
+     * The multi-message variant: the buffer that the command took must be released with the command, whether it is
+     * the container's own batch buffer or, with compression, the one that replaced it.
      */
     @Test(dataProvider = "compressionTypes")
     public void oversizedBatchReleasesThePayloadExactlyOnce(CompressionType compressionType) throws Exception {
@@ -782,22 +776,31 @@ public class BatchMessageContainerImplTest {
         try {
             container.add(first, null);
             container.add(second, null);
-            assertNull(container.createOpSendMsg(), "an oversized batch must not produce an op");
+            failOversizedOperation(container);
 
             assertEquals(containerBuffers.size(), 1, "the batch buffer is the container's only allocation");
             ReleaseCountingByteBuf batchBuffer = containerBuffers.get(0);
             assertEquals(batchBuffer.refCnt(), 0, "the batch buffer must be freed");
             assertEquals(batchBuffer.releases(), 1,
                     "the batch buffer must be released exactly once: either by the compression handoff or "
-                            + "by discard(), never both");
+                            + "with the command, never both");
             if (compressionType != CompressionType.NONE) {
                 assertEquals(compressedRef.get().refCnt(), 0,
-                        "the compressed payload has left the container, so the oversized check must release it");
+                        "the compressed payload must be released with the command");
             }
         } finally {
             ReferenceCountUtil.safeRelease(first);
             ReferenceCountUtil.safeRelease(second);
         }
+    }
+
+    /** What the producer does with the operation of a batch that turned out to be too large. */
+    private static void failOversizedOperation(BatchMessageContainerImpl container) throws Exception {
+        ProducerImpl.OpSendMsg op = container.createOpSendMsg();
+        assertNotNull(op.sizeError, "the operation of an oversized batch must be marked as failed");
+        container.clear();
+        op.cmd.release();
+        op.recycle();
     }
 
     private MessageImpl<?> createMessage(long sequenceId, int payloadSize) {
@@ -1095,9 +1098,8 @@ public class BatchMessageContainerImplTest {
 
     /**
      * Multi-message batch over the maximum message size, with compression and encryption off (the default): the
-     * batch buffer is still the one the container owns when the size check fails, so {@code discard()} is its
-     * only owner and the oversized branch must not release it as well. A second release would drop a live
-     * buffer to zero and return it to the pool while it is still referenced.
+     * batch buffer is the payload of the operation's command, whose release must be the only one. A second release
+     * would drop a live buffer to zero and return it to the pool while it is still referenced.
      */
     @Test
     public void testOversizedBatchReleasesItsPayloadExactlyOnce() throws Exception {
@@ -1128,7 +1130,7 @@ public class BatchMessageContainerImplTest {
         payload.retain();
 
         try {
-            assertNull(container.createOpSendMsg(), "an oversized batch must not produce an op to send");
+            failOversizedOperation(container);
 
             assertEquals(payload.refCnt(), 1, "the oversized batch payload was released more than once");
         } finally {
@@ -1138,9 +1140,8 @@ public class BatchMessageContainerImplTest {
 
     /**
      * Multi-message batch over the maximum message size, with encryption on: a successful encryption releases
-     * its input and returns a different buffer, so ownership has left the container by the time the size check
-     * fails. The oversized branch must release the encrypted output exactly once, and {@code discard()} must not
-     * touch the pre-encryption buffer, which encryption already released.
+     * its input and returns a different buffer. The release of the command must release the encrypted output, and
+     * nothing may touch the pre-encryption buffer, which encryption already released.
      */
     @Test
     public void testOversizedEncryptedBatchReleasesItsBuffersExactlyOnce() throws Exception {
@@ -1179,7 +1180,7 @@ public class BatchMessageContainerImplTest {
         batchPayload.retain();
 
         try {
-            assertNull(container.createOpSendMsg(), "an oversized batch must not produce an op to send");
+            failOversizedOperation(container);
 
             assertEquals(encryptedBuffers.size(), 1, "expected exactly one encryption");
             assertEquals(batchPayload.refCnt(), 1,
@@ -1192,9 +1193,8 @@ public class BatchMessageContainerImplTest {
 
     /**
      * Single-message batch over the maximum message size, with compression and encryption off: the payload is
-     * handed to the SEND command before the size check runs, and {@code cmd.release()} releases it through the
-     * {@link ByteBufPair}. That is the only release the batch buffer may get; {@code discard()} afterwards must
-     * not release the same buffer again.
+     * handed to the SEND command, and {@code cmd.release()} releases it through the {@link ByteBufPair}. That is the
+     * only release the batch buffer may get.
      */
     @Test
     public void testOversizedSingleMessageBatchReleasesItsPayloadExactlyOnce() throws Exception {
@@ -1231,7 +1231,7 @@ public class BatchMessageContainerImplTest {
         payload.retain();
 
         try {
-            assertNull(container.createOpSendMsg(), "an oversized batch must not produce an op to send");
+            failOversizedOperation(container);
 
             assertEquals(payload.refCnt(), 1, "the oversized batch payload was released more than once");
         } finally {

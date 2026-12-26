@@ -138,6 +138,12 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     private volatile long producerDeadline = 0; // gets set on first successful connection
 
     private final BatchMessageContainerBase batchMessageContainer;
+    // Sends that failed during a flush, see completeFailedSends(). This and the next two are guarded by the lock.
+    private ArrayDeque<Runnable> failedSends;
+    // Set for the duration of a flush. The flush restores it itself, before any call that could fail
+    private boolean deferringFailedSends;
+    // The sends whose callbacks are running, innermost first: a callback can send again and fail further sends
+    private CompletingSends completingSends;
     private CompletableFuture<MessageId> lastSendFuture = CompletableFuture.completedFuture(null);
     private LastSendFutureWrapper lastSendFutureWrapper = LastSendFutureWrapper.create(lastSendFuture);
 
@@ -722,53 +728,66 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                     return;
                 }
                 synchronized (this) {
-                    // Update the message metadata before computing the payload chunk size
-                    // to avoid a large message cannot be split into chunks.
-                    final long sequenceId = updateMessageMetadataSequenceId(msgMetadata);
-                    String uuid = totalChunks > 1 ? String.format("%s-%d", producerName, sequenceId) : null;
-
+                    final boolean alreadyDeferring = deferringFailedSends;
+                    deferringFailedSends = true;
                     try {
-                        serializeAndSendMessage(msg, payload, sequenceId, uuid, chunkId, totalChunks,
-                                readStartIndex, payloadChunkSize, compressedPayload, compressed,
-                                compressedPayload.readableBytes(), callback, chunkedMessageCtx, messageId);
-                    } catch (Throwable t) {
-                        // For chunked persistent messages the last chunk's slice is never retained, so the base
-                        // payload's own ref-count claim is the vehicle that releases it. A failure on any earlier
-                        // chunk orphans that claim (the failing chunk's retained slice is already released by the
-                        // send-path helper); release it here. Earlier chunks' retained slices keep the memory
-                        // alive until their operations complete.
-                        if (totalChunks > 1 && chunkId != totalChunks - 1 && TopicName.get(topic).isPersistent()) {
-                            ReferenceCountUtil.safeRelease(compressedPayload);
+                        // Update the message metadata before computing the payload chunk size
+                        // to avoid a large message cannot be split into chunks.
+                        final long sequenceId = updateMessageMetadataSequenceId(msgMetadata);
+                        String uuid = totalChunks > 1 ? String.format("%s-%d", producerName, sequenceId) : null;
+
+                        try {
+                            serializeAndSendMessage(msg, payload, sequenceId, uuid, chunkId, totalChunks,
+                                    readStartIndex, payloadChunkSize, compressedPayload, compressed,
+                                    compressedPayload.readableBytes(), callback, chunkedMessageCtx, messageId);
+                        } catch (Throwable t) {
+                            // For chunked persistent messages the last chunk's slice is never retained, so the base
+                            // payload's own ref-count claim is the vehicle that releases it. A failure on any earlier
+                            // chunk orphans that claim (the failing chunk's retained slice is already released by the
+                            // send-path helper); release it here. Earlier chunks' retained slices keep the memory
+                            // alive until their operations complete.
+                            if (totalChunks > 1 && chunkId != totalChunks - 1 && TopicName.get(topic).isPersistent()) {
+                                ReferenceCountUtil.safeRelease(compressedPayload);
+                            }
+                            if (totalChunks > 1) {
+                                // The chunks after the failing one will never be built: return their pre-acquired
+                                // permits (non-blocking mode acquires them up front) and their claims on the chunked
+                                // context, which only created ops release. The failing chunk's own permit goes through
+                                // the outer catch, the earlier chunks' through their own operations.
+                                if (!conf.isBlockIfQueueFull()) {
+                                    semaphoreRelease(totalChunks - chunkId - 1);
+                                }
+                                for (int i = chunkId; i < totalChunks; i++) {
+                                    ReferenceCountUtil.safeRelease(chunkedMessageCtx);
+                                }
+                            }
+                            throw t;
                         }
-                        if (totalChunks > 1) {
-                            // The chunks after the failing one will never be built: return their pre-acquired
-                            // permits (non-blocking mode acquires them up front) and their claims on the chunked
-                            // context, which only created ops release. The failing chunk's own permit goes through
-                            // the outer catch, the earlier chunks' through their own operations.
+                        if (chunkedMessageCtx != null && chunkId < totalChunks - 1 && chunkedMessageCtx.sendFailed) {
+                            // processOpSendMsg has failed and disposed of this op. The unbuilt chunks still
+                            // own the base payload, the memory reservation and their context/permit claims.
+                            if (TopicName.get(topic).isPersistent()) {
+                                ReferenceCountUtil.safeRelease(compressedPayload);
+                            }
+                            client.getMemoryLimitController().releaseMemory(uncompressedSize);
+                            int remainingChunks = totalChunks - chunkId - 1;
                             if (!conf.isBlockIfQueueFull()) {
-                                semaphoreRelease(totalChunks - chunkId - 1);
+                                semaphoreRelease(remainingChunks);
                             }
-                            for (int i = chunkId; i < totalChunks; i++) {
-                                ReferenceCountUtil.safeRelease(chunkedMessageCtx);
-                            }
+                            chunkedMessageCtx.release(remainingChunks);
+                            return;
                         }
-                        throw t;
+                        readStartIndex = ((chunkId + 1) * payloadChunkSize);
+                    } finally {
+                        deferringFailedSends = alreadyDeferring;
+                        try {
+                            completeFailedSends();
+                        } catch (Throwable t) {
+                            // An error in the completion of other sends must not fail this message, which can be in
+                            // the batch container or the pending queue by now. The rest of them is completed later.
+                            log.warn().exception(t).log("Got exception while completing failed sends");
+                        }
                     }
-                    if (chunkedMessageCtx != null && chunkId < totalChunks - 1 && chunkedMessageCtx.sendFailed) {
-                        // processOpSendMsg has failed and disposed of this op. The unbuilt chunks still
-                        // own the base payload, the memory reservation and their context/permit claims.
-                        if (TopicName.get(topic).isPersistent()) {
-                            ReferenceCountUtil.safeRelease(compressedPayload);
-                        }
-                        client.getMemoryLimitController().releaseMemory(uncompressedSize);
-                        int remainingChunks = totalChunks - chunkId - 1;
-                        if (!conf.isBlockIfQueueFull()) {
-                            semaphoreRelease(remainingChunks);
-                        }
-                        chunkedMessageCtx.release(remainingChunks);
-                        return;
-                    }
-                    readStartIndex = ((chunkId + 1) * payloadChunkSize);
                 }
             }
         } catch (PulsarClientException e) {
@@ -1513,6 +1532,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         PulsarClientException ex = new PulsarClientException.AlreadyClosedException(
                 format("The producer %s of the topic %s was already closed when closing the producers",
                         producerName, topic));
+        completeRemainingSends(completingSends);
         // Use null for cnx to ensure that the pending messages are failed immediately
         failPendingMessages(null, ex);
     }
@@ -1854,6 +1874,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         ByteBuf pendingPayload;
         SendCallback callback;
         Runnable rePopulate;
+        // Set when the operation was built from a batch that turned out to be too large: it must be failed, not sent
+        PulsarClientException.InvalidMessageException sizeError;
         ChunkedMessageCtx chunkedMessageCtx;
         /**
          * The connection event loop that this op's {@link #cmd} was last handed to for writing, or
@@ -1884,6 +1906,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             pendingPayload = null;
             callback = null;
             rePopulate = null;
+            sizeError = null;
             writeEventLoop = null;
             sequenceId = -1L;
             createdAt = -1L;
@@ -1989,7 +2012,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
                 if (e == null) {
                     rpcLatencyHistogram.recordSuccess(now - this.lastSentAt);
-                } else {
+                } else if (this.sizeError == null) {
+                    // A batch that was built too large isn't a failed RPC
                     rpcLatencyHistogram.recordFailure(now - this.lastSentAt);
                 }
 
@@ -2673,6 +2697,10 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 return;
             }
 
+            // Only finds sends if an error like a stack overflow has interrupted the completion of the one before them.
+            // That one isn't completed again, as its callback may have run.
+            completeFailedSends();
+
             OpSendMsg firstMsg = pendingMessages.peek();
             if (firstMsg == null && (batchMessageContainer == null || batchMessageContainer.isEmpty()
                     || batchMessageContainer.getFirstAddedTimestamp() == 0L)) {
@@ -2704,7 +2732,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         PulsarClientException te = new PulsarClientException.TimeoutException(msg, firstMsg.sequenceId);
                         failPendingMessages(cnx(), te);
                     } else {
-                        failPendingBatchMessages(new PulsarClientException.TimeoutException(msg));
+                        final ArrayDeque<Runnable> sends = new ArrayDeque<>();
+                        detachPendingBatchMessages(sends, new PulsarClientException.TimeoutException(msg));
+                        completeSends(sends);
                     }
 
                     // Since the pending queue is cleared now, set timer to expire after configured value.
@@ -2727,9 +2757,6 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     synchronized void failPendingMessages(ClientCnx cnx, PulsarClientException ex) {
         if (cnx == null) {
             final boolean batchMessagingEnabled = isBatchMessagingEnabled();
-            // Track message count to fail so that newly added messages by synchronous retries
-            // triggered by op.sendComplete(ex); don't get removed
-            int pendingMessagesToFailCount = pendingMessages.size();
             // Invalidate the failed queue's registration before callbacks can start one for a new message.
             if (compareAndSetState(State.RegisteringSchema, State.Ready)) {
                 schemaRegistrationGeneration++;
@@ -2738,34 +2765,20 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 schemaRegistrationFailed = false;
             }
 
-            for (int i = 0; i < pendingMessagesToFailCount; i++) {
-                OpSendMsg op = pendingMessages.remove();
-                // Give the op's permits and memory back before completing its callback, like the other completion
-                // paths: a caller woken by the failed send, or a retry from the callback, must find them released.
-                releaseSemaphoreForSendOp(op);
-                try {
-                    // Need to protect ourselves from any exception being thrown in the future handler from the
-                    // application
-                    ex.setSequenceId(op.sequenceId);
-                    // if message is chunked then call callback only on last chunk
-                    if (op.totalChunks <= 1 || (op.chunkId == op.totalChunks - 1)) {
-                        // Need to protect ourselves from any exception being thrown in the future handler from the
-                        // application
-                        op.sendComplete(ex);
-                    }
-                } catch (Throwable t) {
-                    log.warn()
-                            .attr("sequenceId", op.sequenceId)
-                            .exception(t)
-                            .log("Got exception while completing the callback");
-                }
-
-                releaseOpCmdAndRecycle(op);
+            // Take everything out before the first callback runs. A callback can send again, and its message must
+            // neither be failed with the old ones nor get lost; it can also close the producer.
+            // Sends that are still collected here come first: they have failed before.
+            final ArrayDeque<Runnable> sends =
+                    failedSends != null ? failedSends : new ArrayDeque<>(pendingMessages.size() + 1);
+            failedSends = null;
+            for (int i = pendingMessages.size(); i > 0; i--) {
+                final OpSendMsg op = pendingMessages.remove();
+                sends.add(() -> failDetachedOp(op, ex));
             }
-
             if (batchMessagingEnabled) {
-                failPendingBatchMessages(ex);
+                detachPendingBatchMessages(sends, ex);
             }
+            completeSends(sends);
 
         } else {
             // If we have a connection, we schedule the callback and recycle on the event loop thread to avoid any
@@ -2785,6 +2798,29 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 failPendingMessages(null, ex);
             }
         }
+    }
+
+    /** Fails an operation that {@link #failPendingMessages} has taken out of the pending queue. */
+    private void failDetachedOp(OpSendMsg op, PulsarClientException ex) {
+        // Give the op's permits and memory back before completing its callback, like the other completion
+        // paths: a caller woken by the failed send, or a retry from the callback, must find them released.
+        releaseSemaphoreForSendOp(op);
+        try {
+            ex.setSequenceId(op.sequenceId);
+            // if message is chunked then call callback only on last chunk
+            if (op.totalChunks <= 1 || (op.chunkId == op.totalChunks - 1)) {
+                // Need to protect ourselves from any exception being thrown in the future handler from the
+                // application
+                op.sendComplete(ex);
+            }
+        } catch (Throwable t) {
+            log.warn()
+                    .attr("sequenceId", op.sequenceId)
+                    .exception(t)
+                    .log("Got exception while completing the callback");
+        }
+
+        releaseOpCmdAndRecycle(op);
     }
 
     /**
@@ -2822,40 +2858,74 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     }
 
     /**
-     * fail any pending batch messages that were enqueued, however batch was not closed out.
+     * Takes the messages that were enqueued, but whose batch was not closed out, out of the batch container.
+     *
+     * @param sends gets the action that releases their permits and memory and fails their sends
      */
-    private void failPendingBatchMessages(PulsarClientException ex) {
+    private void detachPendingBatchMessages(ArrayDeque<Runnable> sends, PulsarClientException ex) {
         if (batchMessageContainer.isEmpty()) {
             return;
         }
         final int numMessagesInBatch = batchMessageContainer.getNumMessagesInBatch();
-        final long currentBatchSize = batchMessageContainer.getCurrentBatchSize();
-        final int batchAllocatedSizeBytes = batchMessageContainer.getBatchAllocatedSizeBytes();
-        semaphoreRelease(numMessagesInBatch);
-        client.getMemoryLimitController().releaseMemory(currentBatchSize + batchAllocatedSizeBytes);
-        batchMessageContainer.discard(ex);
+        final long memorySize = pendingBatchMemorySize();
+        final Consumer<Exception> failSends = batchMessageContainer.detach();
+        if (failSends != null) {
+            sends.add(() -> {
+                semaphoreRelease(numMessagesInBatch);
+                client.getMemoryLimitController().releaseMemory(memorySize);
+                failSends.accept(ex);
+            });
+        } else {
+            // A container of an application that can't detach its messages. It may get more of them until this runs.
+            sends.add(() -> {
+                semaphoreRelease(batchMessageContainer.getNumMessagesInBatch());
+                client.getMemoryLimitController().releaseMemory(pendingBatchMemorySize());
+                batchMessageContainer.discard(ex);
+            });
+        }
+    }
+
+    private long pendingBatchMemorySize() {
+        return batchMessageContainer.getCurrentBatchSize() + batchMessageContainer.getBatchAllocatedSizeBytes();
     }
 
     @Override
     public CompletableFuture<Void> flushAsync() {
+        final LastSendFutureWrapper lastSend;
         synchronized (ProducerImpl.this) {
-            if (isBatchMessagingEnabled()) {
-                batchMessageAndSend(false);
-            }
-            CompletableFuture<MessageId> lastSendFuture = this.lastSendFuture;
-            if (!(lastSendFuture == this.lastSendFutureWrapper.lastSendFuture)) {
-                this.lastSendFutureWrapper = LastSendFutureWrapper.create(lastSendFuture);
+            final boolean alreadyDeferring = deferringFailedSends;
+            deferringFailedSends = true;
+            try {
+                if (isBatchMessagingEnabled()) {
+                    batchMessageAndSend(false);
+                }
+                CompletableFuture<MessageId> lastSendFuture = this.lastSendFuture;
+                if (!(lastSendFuture == this.lastSendFutureWrapper.lastSendFuture)) {
+                    this.lastSendFutureWrapper = LastSendFutureWrapper.create(lastSendFuture);
+                }
+                // A callback of a failed send can send and flush again. This flush doesn't wait for that.
+                lastSend = this.lastSendFutureWrapper;
+            } finally {
+                deferringFailedSends = alreadyDeferring;
+                completeFailedSends();
             }
         }
 
-        return this.lastSendFutureWrapper.handleOnce();
+        return lastSend.handleOnce();
     }
 
     @Override
     protected void triggerFlush() {
         if (isBatchMessagingEnabled()) {
             synchronized (ProducerImpl.this) {
-                batchMessageAndSend(false);
+                final boolean alreadyDeferring = deferringFailedSends;
+                deferringFailedSends = true;
+                try {
+                    batchMessageAndSend(false);
+                } finally {
+                    deferringFailedSends = alreadyDeferring;
+                    completeFailedSends();
+                }
             }
         }
     }
@@ -2894,7 +2964,14 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             lastBatchSendNanoTime = System.nanoTime();
             scheduleBatchFlushTask(conf.getBatchingMaxPublishDelayMicros());
         } else {
-            batchMessageAndSend(true);
+            final boolean alreadyDeferring = deferringFailedSends;
+            deferringFailedSends = true;
+            try {
+                batchMessageAndSend(true);
+            } finally {
+                deferringFailedSends = alreadyDeferring;
+                completeFailedSends();
+            }
         }
     }
 
@@ -2943,14 +3020,14 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             }
             PulsarClientException.InvalidMessageException sizeError = getMessageSizeError(op);
             if (sizeError != null) {
-                failSendOp(op, sizeError);
+                failSendOpAfterFlush(op, sizeError);
                 return;
             }
             final State state = getState();
             if (state == State.Terminated || state == State.Closed || state == State.ProducerFenced) {
                 // The producer is in a terminal state and will never reconnect. Fail the message immediately
                 // rather than leaving it stuck in pendingMessages until sendTimeout.
-                failSendOp(op, getTerminalException(state));
+                failSendOpAfterFlush(op, getTerminalException(state));
                 return;
             }
             pendingMessages.add(op);
@@ -2990,9 +3067,82 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 // anymore, so drop it on top of the op's own release.
                 ReferenceCountUtil.safeRelease(op.cmd);
             }
-            failSendOp(op, t instanceof PulsarClientException clientException
+            failSendOpAfterFlush(op, t instanceof PulsarClientException clientException
                     ? clientException : new PulsarClientException(t, op.sequenceId));
         }
+    }
+
+    /**
+     * Completes the sends that failed during a flush, at the end of the synchronized block that covers the flush.
+     * While {@link #deferringFailedSends} is set, the operations that fail in {@link #processOpSendMsg} are only
+     * collected. A send's callback is application code and can send again. Its message must find the batch container
+     * empty or complete, and must not get ahead of a message that already has its sequence ID: neither of the other
+     * operations of the flush, nor of the message that caused it.
+     */
+    private void completeFailedSends() {
+        if (!deferringFailedSends && failedSends != null) {
+            final ArrayDeque<Runnable> sends = failedSends;
+            failedSends = null;
+            completeSends(sends);
+        }
+    }
+
+    private void failSendOpAfterFlush(OpSendMsg op, PulsarClientException exception) {
+        if (!deferringFailedSends) {
+            failSendOp(op, exception);
+            return;
+        }
+        if (op.chunkedMessageCtx != null) {
+            // Tells the builder of the chunks to stop
+            op.chunkedMessageCtx.sendFailed = true;
+        }
+        if (failedSends == null) {
+            failedSends = new ArrayDeque<>();
+        }
+        failedSends.add(() -> failSendOp(op, exception));
+    }
+
+    /**
+     * Completes sends that have already left the pending queue and the batch container. Each action releases what its
+     * send holds and catches what the callback throws. They stay reachable for {@link #completeRemainingSends}.
+     */
+    private void completeSends(ArrayDeque<Runnable> sends) {
+        final CompletingSends outer = completingSends;
+        completingSends = new CompletingSends(sends, outer);
+        try {
+            runAll(sends);
+        } finally {
+            completingSends = outer;
+            if (!sends.isEmpty()) {
+                // An error like a stack overflow escaped. The next flush, send timeout or close completes the rest.
+                if (failedSends == null) {
+                    failedSends = sends;
+                } else {
+                    failedSends.addAll(sends);
+                }
+            }
+        }
+    }
+
+    /**
+     * Completes the other detached operations and batches when a callback closes the producer, before the close ends.
+     * It can't reach the messages of the batch whose callbacks are running: they are completed after the callback.
+     * Everything that was in the batch container at a timeout counts as one batch, also with several sub-batches.
+     */
+    private static void completeRemainingSends(CompletingSends completing) {
+        if (completing != null) {
+            completeRemainingSends(completing.outer());
+            runAll(completing.sends());
+        }
+    }
+
+    private static void runAll(ArrayDeque<Runnable> sends) {
+        for (Runnable send = sends.poll(); send != null; send = sends.poll()) {
+            send.run();
+        }
+    }
+
+    private record CompletingSends(ArrayDeque<Runnable> sends, CompletingSends outer) {
     }
 
     /**
@@ -3231,6 +3381,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
      * Check if final message size for non-batch and non-chunked messages is larger than max message size.
      */
     private PulsarClientException.InvalidMessageException getMessageSizeError(OpSendMsg op) {
+        if (op.sizeError != null) {
+            return op.sizeError;
+        }
         if (op.msg != null && !isChunkingEnabled()) {
             int messageSize = op.getMessageHeaderAndPayloadSize();
             if (messageSize > getMaxMessageSize()) {
