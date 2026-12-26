@@ -257,6 +257,30 @@ public class ProducerBatchFailureTest {
         assertThat(waiting).isCompletedExceptionally();
     }
 
+    /** The error escapes while a message that doesn't fit into the failed batch is sent. That one must not fail. */
+    @Test(dataProvider = "builders")
+    public void errorInTheCompletionDoesNotFailTheNextMessage(String name, BatcherBuilder builder) {
+        create(builder, null);
+        sendTooLarge("a");
+        long memoryOfFailedSend = memory.currentUsage();
+        // The error comes before the failed send's memory is given back, so that memory stays reserved.
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            throw new StackOverflowError("injected");
+        }).doCallRealMethod().when(producer).semaphoreRelease(anyInt());
+
+        CompletableFuture<MessageId> next = send("a", 200_000);
+
+        SoftAssertions softly = new SoftAssertions();
+        softly.assertThat(next).as("next message, before the flush").isNotDone();
+        softly.assertThat(producer.availableSendPermitsForTesting()).as("permits").isEqualTo(PERMITS - 1);
+        flushAndAcknowledge(softly);
+        softly.assertThat(next).as("next message").isCompleted();
+        softly.assertThat(producer.availableSendPermitsForTesting()).as("permits at the end").isEqualTo(PERMITS);
+        softly.assertThat(memory.currentUsage()).as("memory").isEqualTo(memoryOfFailedSend);
+        softly.assertAll();
+    }
+
     @DataProvider
     public Object[][] afterAnError() {
         return new Object[][] {{"flush"}, {"timeout"}, {"close"}};

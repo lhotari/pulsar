@@ -1991,6 +1991,64 @@ public class ProducerImplTest {
     }
 
     /**
+     * Handing over the first chunk fails, as when its connection shuts down. The callback runs after the claims of the
+     * chunks that are never built have been given back, and can send again.
+     */
+    @Test
+    public void sendFromTheCallbackOfAFailedChunk() throws Exception {
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setBatchingEnabled(false);
+        conf.setChunkingEnabled(true);
+        conf.setMaxPendingMessages(100);
+        PulsarClientImpl client = mockedPulsarClient();
+        MemoryLimitController memory = new MemoryLimitController(1024 * 1024);
+        when(client.getMemoryLimitController()).thenReturn(memory);
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(ProducerImpl.State.Connecting);
+        ConnectionHandler connectionHandler = mock(ConnectionHandler.class);
+        when(connectionHandler.getMaxMessageSize()).thenReturn(1024);
+        doReturn(connectionHandler).when(producer).getConnectionHandler();
+        AtomicInteger commands = new AtomicInteger();
+        doAnswer(invocation -> {
+            ByteBuf payload = invocation.getArgument(5);
+            ByteBuf header = Unpooled.buffer();
+            commands.incrementAndGet();
+            header.writeInt(4 + 4 + payload.readableBytes());
+            header.writeInt(0);
+            return ByteBufPair.get(header, payload);
+        }).when(producer).sendMessage(anyLong(), anyLong(), anyInt(), any(), any(), any());
+        doThrow(new IllegalStateException("mocked shutdown")).doCallRealMethod()
+                .when(producer).updateLastSeqPushed(any());
+        SendCallback resend = mock(SendCallback.class);
+        List<Long> memoryInCallback = new ArrayList<>();
+        List<Integer> permitsInCallback = new ArrayList<>();
+        SendCallback callback = mock(SendCallback.class);
+        doAnswer(invocation -> {
+            memoryInCallback.add(memory.currentUsage());
+            permitsInCallback.add(producer.availableSendPermitsForTesting());
+            producer.sendAsync(newMessage(new byte[10]), resend);
+            return null;
+        }).when(callback).sendComplete(any(), any());
+
+        producer.sendAsync(newMessage(new byte[10 * 1024]), callback);
+
+        verify(callback).sendComplete(any(PulsarClientException.class), any());
+        assertThat(memoryInCallback).containsExactly(0L);
+        assertThat(permitsInCallback).containsExactly(100);
+        assertThat(commands).as("commands of the first chunk and the new message").hasValue(2);
+        verify(resend, never()).sendComplete(any(), any());
+        assertThat(producer.getPendingQueueSize()).isEqualTo(1);
+        assertThat(memory.currentUsage()).isEqualTo(10);
+        assertThat(producer.availableSendPermitsForTesting()).isEqualTo(99);
+
+        producer.failPendingMessages(null, new PulsarClientException.TimeoutException("timed out"));
+
+        verify(resend).sendComplete(any(PulsarClientException.TimeoutException.class), any());
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(producer.availableSendPermitsForTesting()).isEqualTo(100);
+    }
+
+    /**
      * The client memory for a chunked message is reserved once, by canEnqueueRequest before the chunk loop,
      * but released per chunk operation (every release site releases op.uncompressedSize). Every chunk op used
      * to carry the full message size, so each of the N chunk acks released the whole reservation again and the

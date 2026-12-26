@@ -780,7 +780,13 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         readStartIndex = ((chunkId + 1) * payloadChunkSize);
                     } finally {
                         deferringFailedSends = alreadyDeferring;
-                        completeFailedSends();
+                        try {
+                            completeFailedSends();
+                        } catch (Throwable t) {
+                            // An error in the completion of other sends must not fail this message, which can be in
+                            // the batch container or the pending queue by now. The rest of them is completed later.
+                            log.warn().exception(t).log("Got exception while completing failed sends");
+                        }
                     }
                 }
             }
@@ -2691,7 +2697,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 return;
             }
 
-            // Only finds sends if an error like a stack overflow has interrupted their completion
+            // Only finds sends if an error like a stack overflow has interrupted the completion of the one before them.
+            // That one isn't completed again, as its callback may have run.
             completeFailedSends();
 
             OpSendMsg firstMsg = pendingMessages.peek();
@@ -3120,6 +3127,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     /**
      * Completes the other detached operations and batches when a callback closes the producer, before the close ends.
      * It can't reach the messages of the batch whose callbacks are running: they are completed after the callback.
+     * Everything that was in the batch container at a timeout counts as one batch, also with several sub-batches.
      */
     private static void completeRemainingSends(CompletingSends completing) {
         if (completing != null) {
