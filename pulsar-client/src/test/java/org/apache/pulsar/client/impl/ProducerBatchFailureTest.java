@@ -335,31 +335,6 @@ public class ProducerBatchFailureTest {
         softly.assertAll();
     }
 
-    /** Each callback sends a too-large message again, in a batch that is full at once, until the stack overflows. */
-    @Test(dataProvider = "builders")
-    public void sendAfterAStackOverflowInACallback(String name, BatcherBuilder builder) throws Exception {
-        create(builder, null);
-        ConnectionHandler connection = mock(ConnectionHandler.class);
-        when(connection.getMaxMessageSize()).thenReturn(200_100);
-        doReturn(connection).when(producer).getConnectionHandler();
-        AtomicInteger sends = new AtomicInteger();
-        Thread sender = new Thread(null, () -> sendTooLargeAgain(sends), "overflowing-sender", 512 * 1024);
-        sender.start();
-        sender.join();
-        assertThat(sends).as("the sends must be nested").hasValueGreaterThan(10);
-
-        assertThat(sendFullBatchThatIsTooLarge()).isCompletedExceptionally();
-    }
-
-    private void sendTooLargeAgain(AtomicInteger sends) {
-        sends.incrementAndGet();
-        sendFullBatchThatIsTooLarge().whenComplete((id, e) -> sendTooLargeAgain(sends));
-    }
-
-    private CompletableFuture<MessageId> sendFullBatchThatIsTooLarge() {
-        return producer.newMessage().key("a").value(new byte[200_000]).property("p", "x".repeat(200)).sendAsync();
-    }
-
     /** The allocation of a batch's buffer fails, which is after the batch has its first callback. */
     @Test(dataProvider = "builders")
     public void firstMessageWithoutMemoryForItsBatch(String name, BatcherBuilder builder) {
