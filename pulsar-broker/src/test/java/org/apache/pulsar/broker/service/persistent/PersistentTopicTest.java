@@ -52,6 +52,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -801,6 +802,41 @@ public class PersistentTopicTest extends BrokerTestBase {
 
         doReturn(false).when(replicator).hasBacklog();
         assertThat(topic.shouldProducerMigrate()).as("resource initialization needs another check").isFalse();
+    }
+
+    @DataProvider(name = "closeWithoutWaitingClientDisconnect")
+    public Object[][] closeWithoutWaitingClientDisconnect() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /**
+     * Another close starts while the first step of a transfer is closing the replicators: one that waits for the
+     * clients to disconnect, such as an unload of the topic, or one that doesn't, like the second step of the transfer.
+     */
+    @Test(dataProvider = "closeWithoutWaitingClientDisconnect")
+    public void testCloseDuringTransferCompletes(boolean closeWithoutWaitingClientDisconnect) throws Exception {
+        String topicName = "persistent://prop/ns-abc/close-during-transfer-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get().get();
+        CompletableFuture<Void> secondClose = new CompletableFuture<>();
+        AtomicBoolean secondCloseStarted = new AtomicBoolean();
+        Replicator replicator = mock(Replicator.class);
+        doAnswer(invocation -> {
+            if (secondCloseStarted.compareAndSet(false, true)) {
+                FutureUtil.completeAfter(secondClose, topic.close(true, closeWithoutWaitingClientDisconnect));
+            }
+            return CompletableFuture.completedFuture(null);
+        }).when(replicator).terminate();
+        topic.getReplicators().put("remote", replicator);
+
+        CompletableFuture<Void> transfer = topic.close(false, false);
+
+        assertThat(transfer).as("transfer").succeedsWithin(Duration.ofSeconds(10));
+        assertThat(secondClose).as("second close").succeedsWithin(Duration.ofSeconds(10));
+        assertThat(topic.close(true, false)).as("later close that waits for the clients")
+                .succeedsWithin(Duration.ofSeconds(10));
+        assertThat(topic.getCloseFuture()).succeedsWithin(Duration.ofSeconds(10));
+        assertThat(pulsar.getBrokerService().getTopicReference(topicName)).isEmpty();
     }
 
     @Test
