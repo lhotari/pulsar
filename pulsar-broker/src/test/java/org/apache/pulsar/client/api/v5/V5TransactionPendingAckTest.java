@@ -19,13 +19,16 @@
 package org.apache.pulsar.client.api.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.common.collect.Sets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -43,6 +46,7 @@ import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
+import org.apache.pulsar.common.api.proto.TxnAction;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
@@ -52,6 +56,7 @@ import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
+import org.apache.pulsar.metadata.api.MetadataStore;
 import org.assertj.core.api.SoftAssertions;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
@@ -61,8 +66,8 @@ import org.testng.annotations.Test;
 
 /**
  * The acknowledgments that a transaction has pending on a segment must take effect when the transaction commits, and
- * be released when it aborts: also when the segment has changed from being shared by consumers to belonging to one,
- * which acknowledges cumulatively.
+ * be released when it aborts: also when the segment was loaded again in between, and when the segment has changed
+ * from being shared by consumers to belonging to one, which acknowledges cumulatively.
  */
 @Test(groups = "broker")
 public class V5TransactionPendingAckTest extends MockedPulsarServiceBaseTest {
@@ -72,6 +77,10 @@ public class V5TransactionPendingAckTest extends MockedPulsarServiceBaseTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(20);
 
     private PulsarClient v5Client;
+
+    private enum Acks { INDIVIDUAL, PART_OF_BATCH, CUMULATIVE }
+
+    private enum Reload { NONE, UNLOAD, COMMIT_WHILE_UNLOADED, BROKER_RESTART }
 
     @BeforeMethod
     @Override
@@ -104,6 +113,226 @@ public class V5TransactionPendingAckTest extends MockedPulsarServiceBaseTest {
             v5Client = null;
         }
         super.internalCleanup();
+    }
+
+    @DataProvider
+    public static Object[][] reloads() {
+        List<Object[]> cases = new ArrayList<>();
+        for (Acks acks : Acks.values()) {
+            for (Reload reload : Reload.values()) {
+                cases.add(new Object[] {acks, reload});
+            }
+        }
+        return cases.toArray(new Object[0][]);
+    }
+
+    /**
+     * Consumes and produces in one transaction, and loads the input's segment again before the commit is applied. The
+     * new load doesn't apply cumulative acks: such an ack can cover a message that its consumer never got, because
+     * the ack of another transaction hid it.
+     */
+    @Test(dataProvider = "reloads")
+    public void testCommitWithPendingAcks(Acks acks, Reload reload) throws Exception {
+        String input = newScalableTopic();
+        String output = newScalableTopic();
+        String segment = segmentOf(input);
+        sendInput(input, acks == Acks.PART_OF_BATCH);
+        assertThat(topic(segment).getManagedLedger().getNumberOfEntries())
+                .isEqualTo(acks == Acks.PART_OF_BATCH ? 1 : 4);
+
+        Transaction txn = v5Client.newTransaction();
+        try (var producer = v5Client.newProducer(Schema.string()).topic(output).create()) {
+            producer.newMessage().transaction(txn).value("output").send();
+        }
+        List<String> notAcknowledged;
+        if (acks == Acks.CUMULATIVE) {
+            try (var consumer = streamConsumer(input)) {
+                List<Message<String>> messages = receive(consumer, 4);
+                consumer.acknowledgeCumulative(messages.get(1).id(), txn);
+                awaitPendingAcks(segment, 1);
+            }
+            notAcknowledged = reload == Reload.NONE ? List.of("m-2", "m-3") : List.of("m-0", "m-1", "m-2", "m-3");
+        } else {
+            try (var consumer = queueConsumer(input)) {
+                for (int i = 0; i < 4; i++) {
+                    Message<String> message = consumer.receive(TIMEOUT);
+                    assertThat(message).isNotNull();
+                    if (List.of("m-0", "m-2").contains(message.value())) {
+                        consumer.acknowledge(message.id(), txn);
+                    }
+                }
+                awaitPendingAcks(segment, 2);
+            }
+            notAcknowledged = List.of("m-1", "m-3");
+        }
+        TxnID txnId = TxnIds.fromKey(pendingAcks(segment).get(0).txnId());
+
+        switch (reload) {
+            case NONE -> txn.commit();
+            case UNLOAD -> {
+                reload(input, segment);
+                txn.commit();
+            }
+            case COMMIT_WHILE_UNLOADED -> {
+                topic(segment).close().get(20, TimeUnit.SECONDS);
+                txn.commit();
+                load(input, segment);
+            }
+            case BROKER_RESTART -> {
+                v5Client.close();
+                restartBroker();
+                v5Client = newV5Client();
+                load(input, segment);
+                // The client that has the transaction doesn't know the new broker's address
+                pulsar.getTransactionCoordinatorV5().endTransaction(txnId, TxnAction.COMMIT_VALUE)
+                        .get(20, TimeUnit.SECONDS);
+            }
+            default -> throw new IllegalArgumentException(reload.toString());
+        }
+        if (acks == Acks.CUMULATIVE) {
+            awaitPendingAcks(segment, 0);
+        } else {
+            // The records stay until the cursor has written the acks
+            awaitAcknowledged(segment, acks == Acks.PART_OF_BATCH);
+        }
+
+        List<String> deliveredAgain = acks == Acks.CUMULATIVE
+                ? receiveAll(streamConsumer(input)) : receiveAll(queueConsumer(input));
+        List<String> delivered = receiveAll(queueConsumer(output));
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(delivered).as("output").containsExactly("output");
+            softly.assertThat(deliveredAgain).as("input that is delivered again")
+                    .containsExactlyInAnyOrderElementsOf(notAcknowledged);
+        });
+    }
+
+    /** The messages from before the load are delivered again as long as their transaction is open. */
+    @Test
+    public void testOtherTransactionCannotAcknowledgeMessageOfTransactionCommittedAfterReload() throws Exception {
+        String topicName = newScalableTopic();
+        String segment = segmentOf(topicName);
+        sendInput(topicName, false);
+        Transaction txn = v5Client.newTransaction();
+        acknowledgeInTransaction(topicName, segment, txn, "m-0", "m-2");
+        reload(topicName, segment);
+
+        try (var consumer = queueConsumer(topicName)) {
+            Message<String> again = null;
+            for (int i = 0; i < 4; i++) {
+                Message<String> message = consumer.receive(TIMEOUT);
+                assertThat(message).isNotNull();
+                again = message.value().equals("m-0") ? message : again;
+            }
+            assertThat(again).as("m-0 while its transaction is open").isNotNull();
+            txn.commit();
+            awaitAcknowledged(segment, false);
+
+            Transaction other = v5Client.newTransaction();
+            MessageId id = again.id();
+            assertThatThrownBy(() -> {
+                consumer.acknowledge(id, other);
+                other.commit();
+            }).isInstanceOf(PulsarClientException.TransactionConflictException.class);
+        }
+    }
+
+    /**
+     * The cursor confirms acks before it has written them. A crash in between is simulated by putting back what the
+     * cursor had stored before the acks: closing the segment can't lose them.
+     */
+    @Test
+    public void testCrashBetweenCommitAndWriteOfTheCursor() throws Exception {
+        String topicName = newScalableTopic();
+        String segment = segmentOf(topicName);
+        sendInput(topicName, false);
+        // The cursor stores the generation of the acks before the first one
+        Transaction aborted = v5Client.newTransaction();
+        acknowledgeInTransaction(topicName, segment, aborted, "m-0", "m-1");
+        aborted.abort();
+        awaitPendingAcks(segment, 0);
+        MetadataStore store = pulsar.getLocalMetadataStore();
+        String cursorPath = "/managed-ledgers/" + topic(segment).getManagedLedger().getName() + "/" + SUBSCRIPTION;
+        topic(segment).close().get(20, TimeUnit.SECONDS);
+        byte[] storedBeforeAcks = store.get(cursorPath).get(20, TimeUnit.SECONDS).orElseThrow().getValue();
+        load(topicName, segment);
+
+        Transaction txn = v5Client.newTransaction();
+        // Not the first message, so that the cursor's position can't pass the acks, and their records stay
+        acknowledgeInTransaction(topicName, segment, txn, "m-1", "m-3");
+        txn.commit();
+        awaitAcknowledged(segment, false);
+        topic(segment).close().get(20, TimeUnit.SECONDS);
+        store.put(cursorPath, storedBeforeAcks, Optional.empty()).get(20, TimeUnit.SECONDS);
+        load(topicName, segment);
+
+        assertThat(receiveAll(queueConsumer(topicName))).containsExactlyInAnyOrder("m-0", "m-2");
+    }
+
+    @DataProvider
+    public static Object[][] resets() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /** A reset asks for the messages again, so it also undoes the acks that a transaction had before it. */
+    @Test(dataProvider = "resets")
+    public void testResetUndoesAcksFromBeforeTheLoad(boolean commitBeforeReset) throws Exception {
+        String topicName = newScalableTopic();
+        String segment = segmentOf(topicName);
+        sendInput(topicName, false);
+        Transaction txn = v5Client.newTransaction();
+        acknowledgeInTransaction(topicName, segment, txn, "m-0", "m-2");
+        reload(topicName, segment);
+        if (commitBeforeReset) {
+            txn.commit();
+            awaitAcknowledged(segment, false);
+        }
+
+        PersistentTopic loaded = topic(segment);
+        loaded.getSubscription(SUBSCRIPTION).resetCursor(loaded.getManagedLedger().getFirstPosition())
+                .get(20, TimeUnit.SECONDS);
+        if (!commitBeforeReset) {
+            txn.commit();
+        }
+        reload(topicName, segment);
+
+        assertThat(receiveAll(queueConsumer(topicName))).containsExactlyInAnyOrder("m-0", "m-1", "m-2", "m-3");
+    }
+
+    /**
+     * The consumer that gets the whole segment doesn't receive the message that the open transaction has acknowledged,
+     * and its own cumulative ack covers it. After a reload and the abort, both messages must come again.
+     */
+    @Test
+    public void testReloadLosesNoMessageOfAbortedTransactionThatCumulativeAckCovers() throws Exception {
+        String topicName = newUnscaledTopic();
+        String segment = segmentOf(topicName);
+        StreamConsumer<String> staying = streamConsumer(topicName);
+        StreamConsumer<String> leaving = streamConsumer(topicName);
+        awaitSubscription(segment, SubType.Key_Shared, 2);
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topicName)
+                .batchingPolicy(BatchingPolicy.ofDisabled()).create();
+        String key = findKey(producer, leaving, staying);
+        producer.newMessage().key(key).value("in-transaction").send();
+        Transaction txn = v5Client.newTransaction();
+        leaving.acknowledgeCumulative(leaving.receive(TIMEOUT).id(), txn);
+        awaitPendingAcks(segment, 1);
+        leaving.close();
+        awaitSubscription(segment, SubType.Exclusive, 1);
+        producer.newMessage().key(key).value("later").send();
+        Message<String> later = staying.receive(TIMEOUT);
+        assertThat(later.value()).isEqualTo("later");
+        Transaction other = v5Client.newTransaction();
+        staying.acknowledgeCumulative(later.id(), other);
+        awaitPendingAcks(segment, 2);
+        staying.close();
+
+        reload(topicName, segment);
+        other.commit();
+        txn.abort();
+        awaitPendingAcks(segment, 0);
+
+        assertThat(receiveAll(streamConsumer(topicName))).containsExactly("in-transaction", "later");
     }
 
     @DataProvider
@@ -375,6 +604,42 @@ public class V5TransactionPendingAckTest extends MockedPulsarServiceBaseTest {
                 segment.getSegmentId()).toString();
     }
 
+    private void sendInput(String topicName, boolean oneBatch) throws Exception {
+        BatchingPolicy batching = oneBatch
+                ? BatchingPolicy.builder().maxMessages(4).maxPublishDelay(Duration.ofSeconds(10)).build()
+                : BatchingPolicy.ofDisabled();
+        try (var producer = v5Client.newProducer(Schema.string()).topic(topicName).batchingPolicy(batching)
+                .create()) {
+            List<CompletableFuture<?>> sends = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                sends.add(producer.async().newMessage().key("key").value("m-" + i).send());
+            }
+            for (CompletableFuture<?> send : sends) {
+                send.get(20, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private QueueConsumer<String> queueConsumer(String topicName) throws Exception {
+        return v5Client.newQueueConsumer(Schema.string()).topic(topicName).subscriptionName(SUBSCRIPTION)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST).subscribe();
+    }
+
+    /** Acknowledges two messages individually. */
+    private void acknowledgeInTransaction(String topicName, String segment, Transaction txn, String first,
+                                          String second) throws Exception {
+        try (var consumer = queueConsumer(topicName)) {
+            for (int i = 0; i < 4; i++) {
+                Message<String> message = consumer.receive(TIMEOUT);
+                assertThat(message).isNotNull();
+                if (List.of(first, second).contains(message.value())) {
+                    consumer.acknowledge(message.id(), txn);
+                }
+            }
+            awaitPendingAcks(segment, 2);
+        }
+    }
+
     private StreamConsumer<String> streamConsumer(String topicName) throws Exception {
         return v5Client.newStreamConsumer(Schema.string()).topic(topicName).subscriptionName(SUBSCRIPTION)
                 .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST).subscribe();
@@ -412,6 +677,17 @@ public class V5TransactionPendingAckTest extends MockedPulsarServiceBaseTest {
         return values;
     }
 
+    private static List<String> receiveAll(QueueConsumer<String> consumer) throws Exception {
+        List<String> values = new ArrayList<>();
+        try (consumer) {
+            Message<String> message;
+            while ((message = consumer.receive(Duration.ofSeconds(3))) != null) {
+                values.add(message.value());
+            }
+        }
+        return values;
+    }
+
     private PersistentTopic topic(String segment) throws Exception {
         return (PersistentTopic) pulsar.getBrokerService().getTopic(segment, false).get(20, TimeUnit.SECONDS)
                 .orElseThrow();
@@ -420,6 +696,29 @@ public class V5TransactionPendingAckTest extends MockedPulsarServiceBaseTest {
     private PendingAckHandleImpl pendingAckHandle(String segment) throws Exception {
         PersistentSubscription subscription = topic(segment).getSubscription(SUBSCRIPTION);
         return (PendingAckHandleImpl) subscription.getPendingAckHandle();
+    }
+
+    /** Loads the segment, and waits until the pending acks are recovered. */
+    private void load(String topicName, String segment) throws Exception {
+        v5Client.newProducer(Schema.string()).topic(topicName).create().close();
+        pendingAckHandle(segment).pendingAckHandleFuture().get(20, TimeUnit.SECONDS);
+    }
+
+    private void reload(String topicName, String segment) throws Exception {
+        topic(segment).close().get(20, TimeUnit.SECONDS);
+        load(topicName, segment);
+    }
+
+    /** Waits until the cursor has the acks of two messages, or of m-0 and m-2 if they are in one batch. */
+    private void awaitAcknowledged(String segment, boolean oneBatch) {
+        Awaitility.await().atMost(TIMEOUT).untilAsserted(() -> {
+            if (oneBatch) {
+                assertThat(cursor(segment).getDeletedBatchIndexesAsLongArray(
+                        topic(segment).getManagedLedger().getLastConfirmedEntry())).isEqualTo(new long[] {0b1010L});
+            } else {
+                assertThat(cursor(segment).getNumberOfEntriesInBacklog(true)).isEqualTo(2);
+            }
+        });
     }
 
     private List<TxnMetadataStore.OpRecord> pendingAcks(String segment) throws Exception {

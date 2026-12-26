@@ -263,8 +263,8 @@ public class TxnAckGenerationTest {
         String before = generation.getOrCreate().join();
         TxnAckGeneration.Reset first = generation.newReset();
         TxnAckGeneration.Reset second = generation.newReset();
-        first.start(TIMEOUT).join();
-        second.start(TIMEOUT).join();
+        first.start(TIMEOUT, Runnable::run).join();
+        second.start(TIMEOUT, Runnable::run).join();
 
         TxnAckGeneration.Reset endsFirst = firstStartedEndsFirst ? first : second;
         endsFirst.end();
@@ -282,13 +282,13 @@ public class TxnAckGenerationTest {
     @Test(dataProvider = "booleans")
     public void testFailedResetDuringAnotherOneKeepsGenerationFromBefore(boolean secondHasStored) {
         TxnAckGeneration.Reset first = generation.newReset();
-        first.start(TIMEOUT).join();
+        first.start(TIMEOUT, Runnable::run).join();
         if (!secondHasStored) {
             doReturn(CompletableFuture.failedFuture(new ManagedLedgerException("not stored")))
                     .when(cursor).putCursorProperty(any(), any());
         }
         TxnAckGeneration.Reset second = generation.newReset();
-        assertThat(second.start(TIMEOUT)).isDone().matches(started -> started.isCompletedExceptionally()
+        assertThat(second.start(TIMEOUT, Runnable::run)).isDone().matches(started -> started.isCompletedExceptionally()
                 != secondHasStored);
 
         second.end();
@@ -322,14 +322,14 @@ public class TxnAckGenerationTest {
         doAnswer(invocation -> storing.thenCompose(__ -> store(invocation))).doAnswer(this::store)
                 .when(cursor).putCursorProperty(any(), any());
         TxnAckGeneration.Reset failed = generation.newReset();
-        assertThat(failed.start(Duration.ofMillis(10))).failsWithin(10, TimeUnit.SECONDS)
+        assertThat(failed.start(Duration.ofMillis(10), Runnable::run)).failsWithin(10, TimeUnit.SECONDS)
                 .withThrowableThat().withCauseInstanceOf(TimeoutException.class);
         TxnAckGeneration.Reset other = generation.newReset();
         if (endsBeforeTheOtherStarts) {
             failed.end();
-            other.start(TIMEOUT).join();
+            other.start(TIMEOUT, Runnable::run).join();
         } else {
-            other.start(TIMEOUT).join();
+            other.start(TIMEOUT, Runnable::run).join();
             failed.end();
         }
         String ofOther = stored();
@@ -351,8 +351,8 @@ public class TxnAckGenerationTest {
                 .when(cursor).putCursorProperty(any(), any());
         TxnAckGeneration.Reset first = generation.newReset();
         TxnAckGeneration.Reset second = generation.newReset();
-        CompletableFuture<Void> firstStarted = first.start(TIMEOUT);
-        CompletableFuture<Void> secondStarted = second.start(TIMEOUT);
+        CompletableFuture<Void> firstStarted = first.start(TIMEOUT, Runnable::run);
+        CompletableFuture<Void> secondStarted = second.start(TIMEOUT, Runnable::run);
 
         answers.get(answersInOrder ? 0 : 1).complete(null);
         answers.get(answersInOrder ? 1 : 0).complete(null);
@@ -364,6 +364,38 @@ public class TxnAckGenerationTest {
         assertThat(generation.getOrCreate()).isCompletedWithValue(stored());
     }
 
+    @Test
+    public void testAcksFromBeforeTheLoadDontCountFromTheStartOfAReset() {
+        String before = generation.getOrCreate().join();
+        assertThat(generation.isCurrent(before)).isTrue();
+        assertThat(generation.isCurrent("other")).isFalse();
+        assertThat(generation.isCurrent(null)).isFalse();
+
+        startReset(TIMEOUT).join();
+        assertThat(generation.isCurrent(before)).isFalse();
+        assertThat(generation.isCurrent(stored())).isFalse();
+        TxnAckGeneration.Reset first = reset;
+        startReset(TIMEOUT).join();
+        first.end();
+        assertThat(generation.isCurrent(stored())).as("another reset is in progress").isFalse();
+
+        reset.end();
+        assertThat(generation.isCurrent(before)).isFalse();
+        assertThat(generation.isCurrent(stored())).isTrue();
+    }
+
+    @Test
+    public void testAcksFromBeforeTheLoadCountAgainAfterAResetThatChangedNothing() {
+        String before = generation.getOrCreate().join();
+        doReturn(CompletableFuture.failedFuture(new ManagedLedgerException("not stored")))
+                .when(cursor).putCursorProperty(any(), any());
+
+        assertThat(startReset(TIMEOUT)).isCompletedExceptionally();
+        reset.end();
+
+        assertThat(generation.isCurrent(before)).isTrue();
+    }
+
     @DataProvider
     public Object[] booleans() {
         return new Object[] {true, false};
@@ -371,7 +403,7 @@ public class TxnAckGenerationTest {
 
     private CompletableFuture<Void> startReset(Duration timeout) {
         reset = generation.newReset();
-        return reset.start(timeout);
+        return reset.start(timeout, Runnable::run);
     }
 
     private CompletableFuture<Void> store(InvocationOnMock invocation) {

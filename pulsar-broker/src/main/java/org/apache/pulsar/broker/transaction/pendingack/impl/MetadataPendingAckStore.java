@@ -23,6 +23,8 @@ import io.netty.util.Timer;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -31,7 +33,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -39,6 +43,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.service.BrokerServiceException;
@@ -49,6 +54,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
+import org.apache.pulsar.broker.transaction.pendingack.TxnAckGeneration;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.util.CleanupTask;
@@ -148,6 +154,11 @@ public class MetadataPendingAckStore implements PendingAckStore {
 
     /** The ack records of the txns that haven't ended yet, by txnIdKey. Guarded by {@link #lock}. */
     private final Map<String, List<AckRecord>> ackRecords = new HashMap<>();
+    /**
+     * The individual acks that the load has found, by txnIdKey, until their txn has ended. The handle doesn't know
+     * them, so their messages can be delivered again until then. Guarded by {@link #lock}.
+     */
+    private final Map<String, List<LoadedAck>> loadedAcks = new HashMap<>();
     /** The txns with an append that failed, so that it isn't known which records exist. Guarded by {@link #lock}. */
     private final Set<String> txnsWithFailedAppends = new HashSet<>();
     /** The oldest one is the first. Guarded by {@link #lock}. */
@@ -159,6 +170,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
     private final CompletableFuture<Void> recoveryFuture = new CompletableFuture<>();
     private volatile AutoCloseable eventSubscription;
     private volatile PendingAckHandleImpl handle;
+    private volatile ExecutorService handleExecutor;
     private volatile boolean closed;
 
     /** The future completes once the outcome has been applied. */
@@ -166,6 +178,10 @@ public class MetadataPendingAckStore implements PendingAckStore {
     }
 
     private record AckRecord(TxnMetadataStore.OpRecord op, long ledgerId, long entryId, boolean cumulative) {
+    }
+
+    /** @param ackSet the messages of the batch that are left, null if the whole entry is acknowledged */
+    private record LoadedAck(Position position, long[] ackSet, String generation) {
     }
 
     /**
@@ -206,6 +222,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
     @Override
     public void replayAsync(PendingAckHandleImpl pendingAckHandle, ExecutorService executorService) {
         this.handle = pendingAckHandle;
+        this.handleExecutor = executorService;
         try {
             this.eventSubscription = txnStore.subscribeSubscriptionEvents(
                     segmentName, subscriptionName, path -> triggerReconcile());
@@ -232,6 +249,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
                 if (txnIdKey != null) {
                     txnIdKeys.add(txnIdKey);
                     addAckRecord(txnIdKey, op, r.getStat());
+                    addLoadedAck(txnIdKey, op);
                 }
             }
 
@@ -245,7 +263,12 @@ public class MetadataPendingAckStore implements PendingAckStore {
             public void onCompleted() {
             }
         })
+        .exceptionally(e -> {
+            // Oxia's timeout and connection failures come as they are, and the handle only retries this one
+            throw new CompletionException(MetadataStoreException.wrap(FutureUtil.unwrapCompletionException(e)));
+        })
         .thenCompose(__ -> {
+            Map<String, TxnState> endedTxns = new ConcurrentHashMap<>();
             List<CompletableFuture<Void>> reads = new ArrayList<>(txnIdKeys.size());
             for (String txnIdKey : txnIdKeys) {
                 reads.add(txnStore.getHeader(txnIdKey).thenAccept(opt -> {
@@ -255,14 +278,18 @@ public class MetadataPendingAckStore implements PendingAckStore {
                         trackOpenTxn(txnIdKey);
                     }
                     if (state.isTerminal()) {
-                        // Schedule cleanup — applyTerminal's "remove → applied" gate fires once
-                        // and processes (handle commit/abort + delete op records).
-                        applyTerminal(txnIdKey, state);
+                        endedTxns.put(txnIdKey, state);
                     }
                 }));
             }
-            return FutureUtil.waitForAll(reads);
+            return FutureUtil.waitForAll(reads).thenApply(ignore -> endedTxns);
         })
+        // Before the handle is ready, since a consumer would get the messages again
+        .thenCompose(endedTxns -> applyLoadedAcks(endedTxns.keySet().stream()
+                .filter(txnIdKey -> endedTxns.get(txnIdKey) == TxnState.COMMITTED).toList())
+                // Schedule cleanup — applyTerminal's "remove → applied" gate fires once
+                // and processes (handle commit/abort + delete op records).
+                .thenRun(() -> endedTxns.forEach(this::applyTerminal)))
         .whenComplete((__, err) -> {
             if (err != null) {
                 log.error().attr("segment", segmentName).attr("sub", subscriptionName)
@@ -300,6 +327,80 @@ public class MetadataPendingAckStore implements PendingAckStore {
             }
             // Drain any events that fired during recovery.
             triggerReconcile();
+        });
+    }
+
+    // ---- Acks from before the load -----------------------------------------
+
+    /** Cumulative acks aren't restored: one can cover a message that its consumer never got. */
+    private void addLoadedAck(String txnIdKey, TxnOp op) {
+        if (Boolean.TRUE.equals(op.getCumulative()) || op.getGeneration() == null) {
+            return;
+        }
+        LoadedAck ack = new LoadedAck(PositionFactory.create(op.getLedgerId(), op.getEntryId()), op.getAckSet(),
+                op.getGeneration());
+        synchronized (lock) {
+            loadedAcks.computeIfAbsent(txnIdKey, __ -> new ArrayList<>(1)).add(ack);
+        }
+    }
+
+    /** Acknowledges the messages of the loaded acks of committed txns. If it fails, it can be called again. */
+    private CompletableFuture<Void> applyLoadedAcks(Collection<String> committedTxns) {
+        synchronized (lock) {
+            if (Collections.disjoint(loadedAcks.keySet(), committedTxns)) {
+                return CompletableFuture.completedFuture(null);
+            }
+        }
+        CompletableFuture<Void> applied = new CompletableFuture<>();
+        // A reset of the cursor waits for a task that is running there already. A CleanupTask, so that a shutdown runs
+        // it, and the load ends
+        handleExecutor.execute((CleanupTask) () -> FutureUtil.completeAfter(applied,
+                FutureUtil.supplySafely(() -> acknowledgeLoadedAcks(committedTxns))));
+        return applied;
+    }
+
+    /** Runs on the handle's executor, see {@link TxnAckGeneration.Reset#start}. */
+    private CompletableFuture<Void> acknowledgeLoadedAcks(Collection<String> committedTxns) {
+        if (subscription.getPendingAckHandle() == null) {
+            // The handle starts the load in the subscription's constructor, and retries this exception
+            return FutureUtil.failedFuture(new MetadataStoreException("The subscription isn't initialized yet"));
+        }
+        List<LoadedAck> acks = new ArrayList<>();
+        synchronized (lock) {
+            if (closed) {
+                // The records stay for the next owner of the topic
+                return FutureUtil.failedFuture(new IllegalStateException("PendingAckStore is closed"));
+            }
+            committedTxns.forEach(txnIdKey -> acks.addAll(loadedAcks.getOrDefault(txnIdKey, List.of())));
+        }
+        Position lastEntry = subscription.getCursor().getManagedLedger().getLastConfirmedEntry();
+        Map<String, Boolean> currentGenerations = new HashMap<>();
+        // The messages of each entry that are left, none if the whole entry is acknowledged. The parts of a batch are
+        // merged, since a cursor without batch index acks only takes whole entries
+        Map<Position, BitSet> entries = new TreeMap<>();
+        for (LoadedAck ack : acks) {
+            if (ack.position().compareTo(lastEntry) <= 0 && currentGenerations.computeIfAbsent(ack.generation(),
+                    subscription.getTxnAckGeneration()::isCurrent)) {
+                entries.merge(ack.position(), ack.ackSet() == null ? new BitSet() : BitSet.valueOf(ack.ackSet()),
+                        (left, other) -> {
+                            left.and(other);
+                            return left;
+                        });
+            }
+        }
+        log.info().attr("segment", segmentName).attr("sub", subscriptionName).attr("txns", committedTxns.size())
+                .attr("acks", acks.size()).attr("entries", entries.size())
+                .log("Applying the acks that committed transactions had before the load");
+        CompletableFuture<Void> acknowledged = entries.isEmpty() ? CompletableFuture.completedFuture(null)
+                : subscription.acknowledgeMessageAsync(entries.entrySet().stream()
+                        .map(entry -> entry.getValue().isEmpty() ? entry.getKey()
+                                : AckSetStateUtil.createPositionWithAckSet(entry.getKey().getLedgerId(),
+                                        entry.getKey().getEntryId(), entry.getValue().toLongArray()))
+                        .toList(), AckType.Individual, Map.of());
+        return acknowledged.thenRun(() -> {
+            synchronized (lock) {
+                loadedAcks.keySet().removeAll(committedTxns);
+            }
         });
     }
 
@@ -546,7 +647,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
                 handleCall = deleteRecordsFoundByScan(txnIdKey)
                         .thenCompose(__ -> h.abortTxn(txnID, null, 0L));
             } else if (state == TxnState.COMMITTED) {
-                handleCall = h.commitTxn(txnID, Map.of(), 0L);
+                handleCall = applyLoadedAcks(List.of(txnIdKey)).thenCompose(__ -> h.commitTxn(txnID, Map.of(), 0L));
             } else {
                 handleCall = h.abortTxn(txnID, null, 0L);
             }
@@ -563,6 +664,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
                 if (err == null) {
                     records = Objects.requireNonNullElse(ackRecords.remove(txnIdKey), List.of());
                     failedAppends = txnsWithFailedAppends.remove(txnIdKey);
+                    loadedAcks.remove(txnIdKey);
                 }
                 if (err != null) {
                     // Re-add so a future event or check can retry.
