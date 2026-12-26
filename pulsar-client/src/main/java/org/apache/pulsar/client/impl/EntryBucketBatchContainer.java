@@ -25,6 +25,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
 import org.apache.pulsar.common.scalable.ScalableTopicHashing;
@@ -127,9 +128,10 @@ class EntryBucketBatchContainer extends AbstractBatchMessageContainer {
     }
 
     @Override
-    public void discard(Exception ex) {
-        batches.forEach((k, v) -> v.discard(ex));
+    public Consumer<Exception> detach() {
+        List<Consumer<Exception>> detached = batches.values().stream().map(BatchMessageContainerImpl::detach).toList();
         clear();
+        return ex -> detached.forEach(failSends -> failSends.accept(ex));
     }
 
     @Override
@@ -160,10 +162,7 @@ class EntryBucketBatchContainer extends AbstractBatchMessageContainer {
             }
         } catch (Throwable t) {
             for (int i = 0; i < ops.size(); i++) {
-                ProducerImpl.OpSendMsg op = ops.get(i);
-                if (op != null) {
-                    sorted.get(i).releaseOrphanedOpCmd(op);
-                }
+                sorted.get(i).releaseOrphanedOpCmd(ops.get(i));
             }
             throw t;
         }
