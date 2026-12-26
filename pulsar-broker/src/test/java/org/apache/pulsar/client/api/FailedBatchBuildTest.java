@@ -27,7 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
@@ -108,12 +108,49 @@ public class FailedBatchBuildTest extends SharedPulsarBaseTest {
         assertThat(received).as("the messages whose sends succeeded, in order").isEqualTo(successful);
     }
 
+    /** The message fills the batch at once, and nothing is sent or flushed after it. */
+    @Test(dataProvider = "builders")
+    public void fullBatchIsBuiltAgainWithoutAnotherMessage(BatcherBuilder builder) throws Exception {
+        String topic = newTopicName();
+        // With the default delay, the flush that a new producer schedules has already run
+        @Cleanup
+        Producer<String> producer = newProducerBuilder(topic, builder, "only").batchingMaxMessages(1).create();
+        @Cleanup
+        Consumer<String> consumer = newConsumer(topic);
+
+        assertThat(producer.newMessage().key("a").value("only").sendAsync()).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(consumer.receive(5, TimeUnit.SECONDS).getValue()).isEqualTo("only");
+    }
+
+    /** The default publish delay is a millisecond, and every attempt logs a warning with a stack trace. */
+    @Test(dataProvider = "buildersAndMessagesPerBatch")
+    public void batchThatNeverBuildsIsNotRetriedAllTheTime(BatcherBuilder builder, int messagesPerBatch)
+            throws Exception {
+        CryptoFailing crypto = new CryptoFailing("only", Integer.MAX_VALUE);
+        @Cleanup
+        Producer<String> producer = newProducerBuilder(newTopicName(), builder, "only").messageCrypto(crypto)
+                .batchingMaxMessages(messagesPerBatch).sendTimeout(2, TimeUnit.SECONDS).create();
+
+        assertThat(producer.newMessage().key("a").value("only").sendAsync()).failsWithin(10, TimeUnit.SECONDS);
+        assertThat(crypto.attempts.get()).as("attempts to build the batch").isBetween(2, 50);
+    }
+
+    @DataProvider
+    public Object[][] buildersAndMessagesPerBatch() {
+        return new Object[][] {{BatcherBuilder.DEFAULT, 1}, {BatcherBuilder.DEFAULT, 10},
+                {BatcherBuilder.KEY_BASED, 1}, {BatcherBuilder.KEY_BASED, 10}};
+    }
+
     private Producer<String> newProducer(String topic, BatcherBuilder builder, String failingPayload)
             throws Exception {
+        return newProducerBuilder(topic, builder, failingPayload)
+                .batchingMaxPublishDelay(1, TimeUnit.MINUTES).create();
+    }
+
+    private ProducerBuilder<String> newProducerBuilder(String topic, BatcherBuilder builder, String failingPayload) {
         return pulsarClient.newProducer(Schema.STRING).topic(topic).batcherBuilder(builder)
-                .batchingMaxPublishDelay(1, TimeUnit.MINUTES)
                 .addEncryptionKey("key").cryptoKeyReader(new NoKeys())
-                .messageCrypto(new CryptoFailingOnce(failingPayload)).create();
+                .messageCrypto(new CryptoFailing(failingPayload, 1));
     }
 
     private Consumer<String> newConsumer(String topic) throws Exception {
@@ -134,12 +171,14 @@ public class FailedBatchBuildTest extends SharedPulsarBaseTest {
     }
 
     /** Copies the payload without naming a key, so that a consumer can read it as an unencrypted one. */
-    private static class CryptoFailingOnce implements MessageCrypto<MessageMetadata, MessageMetadata> {
-        private final AtomicBoolean failed = new AtomicBoolean();
+    private static class CryptoFailing implements MessageCrypto<MessageMetadata, MessageMetadata> {
+        private final AtomicInteger attempts = new AtomicInteger();
         private final String failingPayload;
+        private final int failures;
 
-        CryptoFailingOnce(String failingPayload) {
+        CryptoFailing(String failingPayload, int failures) {
             this.failingPayload = failingPayload;
+            this.failures = failures;
         }
 
         @Override
@@ -160,7 +199,7 @@ public class FailedBatchBuildTest extends SharedPulsarBaseTest {
         public void encrypt(Set<String> encKeys, CryptoKeyReader keyReader, Supplier<MessageMetadata> metadata,
                             ByteBuffer payload, ByteBuffer outBuffer) throws PulsarClientException {
             String text = StandardCharsets.UTF_8.decode(payload.duplicate()).toString();
-            if (text.contains(failingPayload) && failed.compareAndSet(false, true)) {
+            if (text.contains(failingPayload) && attempts.incrementAndGet() <= failures) {
                 throw new PulsarClientException.CryptoException("injected");
             }
             outBuffer.put(payload);
