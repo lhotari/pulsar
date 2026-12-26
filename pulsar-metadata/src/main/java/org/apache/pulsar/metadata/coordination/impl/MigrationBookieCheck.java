@@ -60,11 +60,11 @@ class MigrationBookieCheck {
 
     private static final String BROKER_MESSAGE = "The BookKeeper client of this broker doesn't use Pulsar's metadata"
             + " driver. After the migration, the bookies could delete the ledgers that it creates. If its bookies"
-            + " belong to another cluster with its own metadata, set its bookkeeperMetadataServiceUri to"
+            + " belong to another cluster with its own metadata, remove bookkeeper_metadataServiceUri and set"
+            + " bookkeeperMetadataServiceUri to"
             + " metadata-store: with the same servers and path, with ';' instead of ',' between the servers and without"
             + " /ledgers at the end.";
-    private static final String COPY_NOT_STARTED = " The copy of the metadata wasn't started. The migration has failed,"
-            + " and the answer to another start names the steps that are needed after that.";
+    private static final String COPY_NOT_STARTED = " The copy of the metadata wasn't started.";
     private static final String ADVICE = """
              Before a migration, while ZooKeeper is still in use, all bookies, autorecovery processes and brokers have \
             to use Pulsar's metadata driver for the same metadata as before. If that is in the metadata store of the \
@@ -173,11 +173,13 @@ class MigrationBookieCheck {
         long deadlineNanos = System.nanoTime() + TARGET_TIMEOUT.toNanos();
         // A bookie that stops meanwhile stays in this set. Otherwise the check would pass because of that.
         Set<String> expected = new TreeSet<>();
-        // A bookie with Pulsar's driver can't register again in the source at this time. So a new session belongs to
-        // another process, and a registration in the target can be left over from the old one.
-        Set<String> replaced = new TreeSet<>();
+        // A bookie with Pulsar's driver can't register in the source any more. So a session that the first check hasn't
+        // seen belongs to another process, and a registration in the target can be left over from an earlier one. This
+        // also rejects a bookie that registered between the first check and the start.
+        Set<String> unchecked = new TreeSet<>();
+        Set<String> missing = Set.of();
         while (true) {
-            Set<String> missing;
+            boolean timedOut = System.nanoTime() + POLL_INTERVAL.toNanos() - deadlineNanos >= 0;
             try {
                 Registrations registrations = registeredInSource(deadlineNanos);
                 expected.addAll(registrations.sessions().keySet());
@@ -186,27 +188,35 @@ class MigrationBookieCheck {
                     return;
                 }
                 if (brokerUsesOtherDriver) {
-                    throw new MetadataStoreException(BROKER_MESSAGE + COPY_NOT_STARTED + ADVICE);
+                    throw new MetadataStoreException(BROKER_MESSAGE + COPY_NOT_STARTED + ADVICE
+                            + " " + MigrationCoordinator.FAILED_BEFORE_MESSAGE);
                 }
                 registrations.sessions().forEach((bookie, sessions) -> {
-                    if (checkedSessions.containsKey(bookie) && !checkedSessions.get(bookie).containsAll(sessions)) {
-                        replaced.add(bookie);
+                    if (!checkedSessions.getOrDefault(bookie, Set.of()).containsAll(sessions)) {
+                        unchecked.add(bookie);
                     }
                 });
-                missing = new TreeSet<>(expected);
+                Set<String> notInTarget = new TreeSet<>(expected);
                 // Compare with the current registrations only: one that was seen earlier can be gone
-                missing.removeAll(registeredInTarget(deadlineNanos));
-                missing.addAll(replaced);
+                notInTarget.removeAll(registeredInTarget(deadlineNanos));
+                notInTarget.addAll(unchecked);
+                missing = notInTarget;
             } catch (TimeoutException e) {
-                throw new MetadataStoreException("Timed out checking the bookies that are registered in the target", e);
+                // The result of the previous attempt says more than that the time is up
+                if (missing.isEmpty()) {
+                    throw new MetadataStoreException("Timed out checking the registered bookies."
+                            + COPY_NOT_STARTED + " " + MigrationCoordinator.FAILED_BEFORE_MESSAGE, e);
+                }
+                timedOut = true;
             }
             if (missing.isEmpty()) {
                 return;
             }
-            if (System.nanoTime() + POLL_INTERVAL.toNanos() - deadlineNanos >= 0) {
+            if (timedOut) {
                 throw new MetadataStoreException("After the preparation, these bookies aren't registered in the"
                         + " target: " + missing + ". They don't take part in the migration, or were stopped or"
-                        + " restarted during it." + COPY_NOT_STARTED + ADVICE);
+                        + " restarted during it." + COPY_NOT_STARTED + ADVICE + " "
+                        + MigrationCoordinator.FAILED_BEFORE_MESSAGE);
             }
             TimeUnit.NANOSECONDS.sleep(POLL_INTERVAL.toNanos());
         }

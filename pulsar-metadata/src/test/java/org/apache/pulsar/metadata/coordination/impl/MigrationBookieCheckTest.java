@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import io.oxia.client.api.AsyncOxiaClient;
+import io.oxia.client.api.OxiaClientBuilder;
 import java.io.File;
 import java.nio.file.Files;
 import java.time.Duration;
@@ -199,7 +200,8 @@ public class MigrationBookieCheckTest extends BaseMetadataStoreTest {
                 throw new IllegalStateException(e);
             }
         })).isInstanceOf(MetadataStoreException.class).isNotInstanceOf(MigrationRefusedException.class)
-                .hasMessageContaining(message).hasMessageContaining("The migration has failed");
+                .hasMessageContaining(message)
+                .hasMessageContaining("The last migration failed. Before another attempt");
 
         assertThat(readPhase()).isEqualTo(MigrationPhase.FAILED);
         @Cleanup
@@ -238,23 +240,33 @@ public class MigrationBookieCheckTest extends BaseMetadataStoreTest {
                 .thenReturn(CompletableFuture.completedFuture(List.of(AVAILABLE + "a")))
                 .thenReturn(CompletableFuture.completedFuture(List.of(AVAILABLE + "b", AVAILABLE + "readonly")));
 
-        assertThatThrownBy(() -> new MigrationBookieCheck(store.getSourceStore(), client, false)
-                .checkRegisteredInTarget()).hasMessageContaining("aren't registered in the target: [a]");
+        MigrationBookieCheck check = new MigrationBookieCheck(store.getSourceStore(), client, false);
+        check.checkBeforeStart(System.nanoTime() + TimeUnit.SECONDS.toNanos(30));
+        assertThatThrownBy(check::checkRegisteredInTarget)
+                .hasMessageContaining("aren't registered in the target: [a]");
     }
 
-    /** The registration in the target is left over from the process that passed the first check. */
-    @Test(timeOut = 60000)
-    public void testBookieIsReplacedAfterTheFirstCheck() throws Exception {
-        register(store, "bookie");
+    @DataProvider
+    public Object[][] earlierBookies() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    /** The registration in the target is left over from a process that registered before or after the first check. */
+    @Test(dataProvider = "earlierBookies", timeOut = 60000)
+    public void testBookieIsReplacedAfterTheFirstCheck(boolean registeredBefore) throws Exception {
+        if (registeredBefore) {
+            register(store, "bookie");
+        }
         AsyncOxiaClient client = mock(AsyncOxiaClient.class);
         when(client.list(any(), any())).thenReturn(CompletableFuture.completedFuture(List.of()));
         when(client.list(eq(AVAILABLE), any()))
                 .thenReturn(CompletableFuture.completedFuture(List.of(AVAILABLE + "bookie")));
         MigrationBookieCheck check = new MigrationBookieCheck(store.getSourceStore(), client, false);
         check.checkBeforeStart(System.nanoTime() + TimeUnit.SECONDS.toNanos(30));
-        check.checkRegisteredInTarget();
 
-        store.delete(AVAILABLE + "bookie", Optional.empty()).get();
+        if (registeredBefore) {
+            store.delete(AVAILABLE + "bookie", Optional.empty()).get();
+        }
         @Cleanup
         ZKMetadataStore other = newSessionWithoutParticipant();
         register(other, "bookie");
@@ -331,9 +343,10 @@ public class MigrationBookieCheckTest extends BaseMetadataStoreTest {
         assertThat(started).isFalse();
         assertThat(store.getMigrationPhase()).isEqualTo(MigrationPhase.NOT_STARTED);
         assertThat(store.hasTargetStore()).isFalse();
+        assertThat(store.getSourceStore().get(MigrationState.MIGRATION_FLAG_PATH).get()).isEmpty();
         @Cleanup
-        MetadataStoreExtended target = newStore(oxiaUrl);
-        assertThat(target.getChildrenFromStore("/").get()).isEmpty();
+        AsyncOxiaClient target = OxiaClientBuilder.create(getOxiaServerConnectString()).asyncClient().get();
+        assertThat(target.list("", "").get()).isEmpty();
     }
 
     private MigrationCoordinator coordinator(boolean brokerUsesOtherDriver) throws Exception {

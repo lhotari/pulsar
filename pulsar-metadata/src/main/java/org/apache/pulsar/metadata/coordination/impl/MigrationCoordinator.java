@@ -82,7 +82,7 @@ public class MigrationCoordinator implements AutoCloseable {
             "The migration state was changed at the same time, for example by another start."
                     + " Check the migration status.";
 
-    private static final String FAILED_BEFORE_MESSAGE = """
+    static final String FAILED_BEFORE_MESSAGE = """
             The last migration failed. Before another attempt: \
             1. Read the migration state in ZooKeeper with 'get -s %1$s'. If metadataStoreUrl contains a path, the node \
             is below it. Go on only if the phase is FAILED, and note the dataVersion. \
