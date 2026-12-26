@@ -466,8 +466,8 @@ public interface ManagedLedger {
     /**
      * Whether this managed ledger has to be closed and opened again after terminating it, since its ledgers have
      * entries whose add had failed. They are part of the terminated managed ledger, but its in-memory state doesn't
-     * account for them: the backlog of the cursors is too low by their number, and the waiting reads weren't notified
-     * of them. To be called when the termination has completed.
+     * account for them: the backlog of the cursors is too low by their number, and the waiting reads may not have been
+     * notified of them. To be called when the termination has completed.
      *
      * @return true if the managed ledger has to be opened again
      */
