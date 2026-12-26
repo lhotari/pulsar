@@ -20,6 +20,8 @@ package org.apache.pulsar.broker.service;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import lombok.Data;
@@ -28,6 +30,7 @@ import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.impl.ChunkMessageIdImpl;
 import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
 import org.apache.pulsar.zookeeper.ZookeeperServerTest;
 import org.testng.annotations.AfterClass;
@@ -138,6 +141,44 @@ public class OneWayReplicatorSchemaValidationEnforcedTest extends OneWayReplicat
             Message<String> received = consumer.receive(10, TimeUnit.SECONDS);
             assertThat(received).isNotNull();
             assertThat(received.getValue()).isEqualTo("schema-less");
+        }
+    }
+
+    /**
+     * The replicator starts with chunks in the topic, so it sends some before their schema is registered in the remote
+     * cluster. They wait in its producer and must keep their chunk ids.
+     */
+    @Test(timeOut = 60000)
+    public void testReplicationOfChunksThatWaitForTheirSchema() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("persistent://" + nonReplicatedNamespace + "/tp_");
+        admin2.topics().createNonPartitionedTopic(topicName);
+        admin1.topics().createNonPartitionedTopic(topicName);
+        List<String> sent = new ArrayList<>();
+        String replicationStartAt = pulsar1.getConfig().getReplicationStartAt();
+        pulsar1.getConfig().setReplicationStartAt("earliest");
+        try (org.apache.pulsar.client.api.Consumer<String> consumer = client2.newConsumer(Schema.STRING)
+                .topic(topicName).subscriptionName("sub").subscribe();
+                Producer<String> producer = client1.newProducer(Schema.STRING).topic(topicName).enableBatching(false)
+                        .enableChunking(true).chunkMaxMessageSize(1000).create()) {
+            for (int i = 0; i < 5; i++) {
+                sent.add(i + "-" + "x".repeat(2000));
+                assertThat(producer.send(sent.get(i))).isInstanceOf(ChunkMessageIdImpl.class);
+            }
+
+            setTopicLevelClusters(topicName, List.of(cluster1, cluster2), admin1, pulsar1);
+
+            List<String> received = new ArrayList<>();
+            for (Message<String> message = consumer.receive(20, TimeUnit.SECONDS); message != null;
+                    message = received.size() < sent.size() ? consumer.receive(5, TimeUnit.SECONDS) : null) {
+                received.add(message.getValue());
+                consumer.acknowledge(message);
+            }
+            // Only the numbers of the messages, not their content, in the message of a failure
+            assertThat(received.stream().map(value -> value.substring(0, 1)).toList())
+                    .containsExactly("0", "1", "2", "3", "4");
+            assertThat(received.equals(sent)).as("content of the messages").isTrue();
+        } finally {
+            pulsar1.getConfig().setReplicationStartAt(replicationStartAt);
         }
     }
 

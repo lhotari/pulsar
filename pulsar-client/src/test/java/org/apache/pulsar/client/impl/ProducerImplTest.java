@@ -509,6 +509,19 @@ public class ProducerImplTest {
         }
     }
 
+    /** Operations are pooled: the next message must give its permit back, also after a chunk that had none. */
+    @Test
+    public void testReusedOpHoldsAPermitAgain() {
+        ProducerImpl.OpSendMsg op = ProducerImpl.OpSendMsg.create(LatencyHistogram.NOOP, newMessage("chunk"), null, 0,
+                mock(SendCallback.class));
+        assertThat(op.holdsPermit).isTrue();
+        op.holdsPermit = false;
+
+        op.initialize();
+
+        assertThat(op.holdsPermit).isTrue();
+    }
+
     @Test
     public void testChunkedMessageCtxDeallocate() {
         int totalChunks = 3;
@@ -1282,6 +1295,39 @@ public class ProducerImplTest {
             producer.newMessage(Schema.BOOL).value(true).sendAsync();
             fixture.rejectSchema();
             assertThat(fixture.retryDelays.get(5)).isBetween(95L, 105L);
+        }
+    }
+
+    /**
+     * A replicator sends each chunk of a message as a message of its own. A chunk that waits for the registration of
+     * its schema must keep its chunk id: the remote consumer couldn't complete the message otherwise.
+     */
+    @Test
+    public void testReplicatedChunksWaitingForSchemaKeepTheirChunkIds() throws Exception {
+        try (SchemaRetryFixture fixture = new SchemaRetryFixture(true)) {
+            ProducerImpl<byte[]> producer = fixture.producer;
+            List<Integer> writtenChunkIds = new ArrayList<>();
+            doAnswer(invocation -> {
+                writtenChunkIds.add(invocation.<MessageMetadata>getArgument(4).getChunkId());
+                return invocation.callRealMethod();
+            }).when(producer).sendMessage(anyLong(), anyLong(), anyInt(), any(), any(), any());
+            for (int chunkId = 0; chunkId < 2; chunkId++) {
+                MessageMetadata metadata = new MessageMetadata().setProducerName("source-producer").setSequenceId(5)
+                        .setPublishTime(1).setReplicatedFrom("source-cluster").setUuid("source-producer-5")
+                        .setChunkId(chunkId).setNumChunksFromMsg(2).setTotalChunkMsgSize(20);
+                // Not the producer's own schema, which it doesn't have to register
+                MessageImpl<String> chunk =
+                        MessageImpl.create(metadata, ByteBuffer.wrap(new byte[10]), Schema.STRING, null);
+                chunk.setSchemaInfoForReplicator(Schema.STRING.getSchemaInfo());
+                producer.sendAsync(chunk, mock(SendCallback.class));
+            }
+            assertThat(fixture.requests).hasSize(1);
+            assertThat(fixture.writes).hasValue(0);
+
+            fixture.requests.get(0).complete(new byte[] {1});
+
+            assertThat(fixture.writes).hasValue(2);
+            assertThat(writtenChunkIds).containsExactly(0, 1);
         }
     }
 
