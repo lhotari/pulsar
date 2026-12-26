@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -516,11 +517,11 @@ public class MetadataTransactionBufferTest {
     }
 
     /**
-     * The previous owner looks up the header for an abort's event, and is closed before it gets the answer. It then
-     * stores the abort while the new owner recovers.
+     * The previous owner looks up the header for an abort's event, and is closed before it gets the answer, while the
+     * new owner recovers. It leaves the abort to the new owner.
      */
     @Test(dataProvider = "recoveryReads")
-    public void abortStoredByClosedBufferDuringRecovery(RecoveryRead heldRead) throws Exception {
+    public void abortFoundByClosedBufferIsLeftToTheNextOwner(RecoveryRead heldRead) throws Exception {
         TxnID txnId = new TxnID(1, 1);
         String key = TxnIds.toKey(txnId);
         createOpenHeader(txnId);
@@ -547,15 +548,13 @@ public class MetadataTransactionBufferTest {
                 holdRecoveryRead(heldRead, key, reached, release));
         reached.get(10, TimeUnit.SECONDS);
         lookupReleased.complete(null);
-        Awaitility.await().untilAsserted(() -> {
-            List<GetResult> operations = new ArrayList<>();
-            txnStore.listOpsByTxn(key, ScanConsumer.collectInto(operations)).get();
-            assertThat(operations).isEmpty();
-        });
+        Awaitility.await().untilAsserted(() -> assertThat(previous.getOngoingTxnCount()).isZero());
         release.complete(null);
         tb.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS);
 
         assertThat(tb.isTxnAborted(txnId, position)).isTrue();
+        verify(previousStore, never()).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        verify(previousStore, never()).deleteWriteOpsForSegmentAndTxn(any(), any());
     }
 
     @DataProvider
@@ -1886,6 +1885,7 @@ public class MetadataTransactionBufferTest {
 
     private ManagedLedger mockManagedLedger() {
         ManagedLedger ml = mock(ManagedLedger.class);
+        when(ml.getLedgersInfo()).thenReturn(new TreeMap<>());
         when(ml.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 0));
         // asyncAddEntry: synthesize a unique increasing position, invoke addComplete.
         doAnswer(inv -> {
