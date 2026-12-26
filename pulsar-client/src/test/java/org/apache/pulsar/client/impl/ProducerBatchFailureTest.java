@@ -51,6 +51,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
+import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.commons.lang3.reflect.MethodUtils;
 import org.apache.pulsar.client.api.BatcherBuilder;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.MessageCrypto;
@@ -387,9 +390,9 @@ public class ProducerBatchFailureTest {
         softly.assertAll();
     }
 
-    /** The sub-batch after a too-large one goes ahead of the message that the callback sends. */
-    @Test(dataProvider = "multiBuilders")
-    public void nextSubBatchGoesFirst(String name, BatcherBuilder builder) {
+    /** The sub-batch after a too-large one goes ahead of the message that the callback sends, whoever flushes. */
+    @Test(dataProvider = "multiBuildersAndFlushes")
+    public void nextSubBatchGoesFirst(String name, BatcherBuilder builder, String flush) throws Exception {
         create(builder, null);
         String[] keys = keysOfDifferentBuckets(2);
         sendTooLarge(keys[0]).whenComplete((id, e) -> {
@@ -398,11 +401,42 @@ public class ProducerBatchFailureTest {
         });
         send(keys[1], 10);
 
-        producer.flushAsync();
+        switch (flush) {
+            case "flushAsync" -> producer.flushAsync();
+            case "triggerFlush" -> producer.triggerFlush();
+            case "timer" -> {
+                producer.setState(HandlerState.State.Ready);
+                FieldUtils.writeField(producer, "lastBatchSendNanoTime", 1L, true);
+                MethodUtils.invokeMethod(producer, true, "batchFlushTask");
+            }
+            default -> throw new IllegalArgumentException(flush);
+        }
 
         List<Long> sequenceIds = new ArrayList<>();
         producer.pendingMessages.forEach(op -> sequenceIds.add(op.sequenceId));
         assertThat(sequenceIds).containsExactly(1L, 2L);
+    }
+
+    @DataProvider
+    public Object[][] multiBuildersAndFlushes() {
+        return Stream.of("flushAsync", "triggerFlush", "timer")
+                .flatMap(flush -> Stream.of(multiBuilders()).map(b -> new Object[] {b[0], b[1], flush}))
+                .toArray(Object[][]::new);
+    }
+
+    /** A flush waits for the messages before it, not for one that a callback sends and flushes. */
+    @Test(dataProvider = "builders")
+    public void flushDoesNotWaitForTheMessageOfACallback(String name, BatcherBuilder builder) {
+        create(builder, null);
+        sendTooLarge("a").whenComplete((id, e) -> {
+            send("a", 10);
+            producer.flushAsync();
+        });
+
+        CompletableFuture<Void> flushed = producer.flushAsync();
+
+        assertThat(producer.pendingMessages.size()).isEqualTo(1);
+        assertThat(flushed).isDone();
     }
 
     /** The first callback closes the producer. The close ends the other batches before it closes the interceptors. */
