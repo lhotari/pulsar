@@ -55,14 +55,12 @@ import org.apache.pulsar.broker.transaction.buffer.TransactionBufferReader;
 import org.apache.pulsar.broker.transaction.buffer.TransactionMeta;
 import org.apache.pulsar.broker.transaction.metadata.AbortedTxnRecord;
 import org.apache.pulsar.broker.transaction.metadata.SegmentWatermark;
-import org.apache.pulsar.broker.transaction.metadata.TxnHeader;
 import org.apache.pulsar.broker.transaction.metadata.TxnIds;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
 import org.apache.pulsar.broker.transaction.metadata.TxnPaths;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
-import org.apache.pulsar.broker.transaction.metadata.Versioned;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
 import org.apache.pulsar.common.policies.data.TransactionInBufferStats;
@@ -97,11 +95,12 @@ import org.apache.pulsar.metadata.api.Stat;
  * max position via a secondary index so the TB can range-delete them when the segment ML trims its
  * older data.
  *
- * <p><b>Recovery.</b> Load the durable watermark + aborted set; scan {@code /txn/op} for this
- * segment to discover any txns still open at the time of the previous shutdown (their first
- * positions aren't known — the in-memory watermark stays pinned at the durable value until they
- * resolve, or below the whole segment when there is no durable value); subscribe to the
- * segment-event stream. Nothing is readable, and no watermark is stored, before all of those txns
+ * <p><b>Recovery.</b> Load the durable watermark; scan {@code /txn/op} for this segment to discover any
+ * txns still open at the time of the previous shutdown (their first positions aren't known — the
+ * in-memory watermark stays pinned at the durable value until they resolve, or below the whole segment
+ * when there is no durable value); load the aborted set, last because the previous owner may still be
+ * storing outcomes. The buffer subscribes to the segment-event stream before all this. Nothing is
+ * readable, and no watermark is stored, before all of those txns
  * are known. The broker makes a segment available only once its recovery succeeded.
  *
  * <p><b>TC ordering contract.</b> There is a TOCTOU window between the header authorization read
@@ -289,8 +288,45 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     }
                 });
 
-        // 2. Load the aborted-txn set (scan by segment-scoped index range).
-        CompletableFuture<Void> abortedLoad = watermarkLoad.thenCompose(__ ->
+        // The previous owner may still be storing the outcome of a txn: the aborted record, then the delete of
+        // the op records. So read in the opposite order: if the op records are gone already, the aborted scan
+        // that comes after finds the abort.
+
+        // 2. Scan /txn/op for this segment to discover txns that were open at last shutdown.
+        Map<String, Boolean> writeOpsByTxn = new ConcurrentHashMap<>();
+        CompletableFuture<Void> opsLoad = watermarkLoad.thenCompose(__ ->
+                txnStore.listWritesBySegment(segmentName, new ScanConsumer() {
+                    @Override
+                    public void onNext(GetResult r) {
+                        String txnIdKey = TxnPaths.txnIdFromOpPath(r.getStat().getPath());
+                        if (txnIdKey != null) {
+                            writeOpsByTxn.put(txnIdKey, Boolean.TRUE);
+                        }
+                    }
+
+                    @Override
+                    public void onError(Throwable throwable) {
+                        log.warn().attr("segment", segmentName).exception(throwable)
+                                .log("Op-scan errored during recovery");
+                    }
+
+                    @Override
+                    public void onCompleted() {
+                    }
+                }));
+
+        // 3. For each discovered txn, fetch its header and seed the in-memory state.
+        Map<String, TxnState> terminalTxns = new ConcurrentHashMap<>();
+        CompletableFuture<Void> headersLoad = opsLoad.thenCompose(__ -> {
+            List<CompletableFuture<Void>> reads = new ArrayList<>();
+            writeOpsByTxn.keySet().forEach(txnIdKey -> reads.add(readStateUnlessApplied(txnIdKey)
+                    .thenAccept(state -> state.ifPresent(s ->
+                            addRecoveredTxn(txnIdKey, s, terminalTxns)))));
+            return FutureUtil.waitForAll(reads);
+        });
+
+        // 4. Load the aborted-txn set (scan by segment-scoped index range).
+        CompletableFuture<Void> abortedLoad = headersLoad.thenCompose(__ ->
                 txnStore.scanAbortedTxns(segmentName,
                         TxnPaths.abortedByPositionSegmentLowerBound(segmentName),
                         TxnPaths.abortedByPositionSegmentUpperBound(segmentName),
@@ -316,39 +352,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                             }
                         }));
 
-        // 3. Scan /txn/op for this segment to discover txns that were open at last shutdown.
-        Map<String, Boolean> writeOpsByTxn = new ConcurrentHashMap<>();
-        CompletableFuture<Void> opsLoad = abortedLoad.thenCompose(__ ->
-                txnStore.listWritesBySegment(segmentName, new ScanConsumer() {
-                    @Override
-                    public void onNext(GetResult r) {
-                        String txnIdKey = TxnPaths.txnIdFromOpPath(r.getStat().getPath());
-                        if (txnIdKey != null) {
-                            writeOpsByTxn.put(txnIdKey, Boolean.TRUE);
-                        }
-                    }
-
-                    @Override
-                    public void onError(Throwable throwable) {
-                        log.warn().attr("segment", segmentName).exception(throwable)
-                                .log("Op-scan errored during recovery");
-                    }
-
-                    @Override
-                    public void onCompleted() {
-                    }
-                }));
-
-        // 4. For each discovered txn, fetch its header and seed the in-memory state.
-        Map<String, TxnState> terminalTxns = new ConcurrentHashMap<>();
-        opsLoad.thenCompose(__ -> {
-            List<CompletableFuture<Void>> reads = new ArrayList<>();
-            writeOpsByTxn.keySet().forEach(txnIdKey -> reads.add(
-                    txnStore.getHeader(txnIdKey).thenAccept(opt ->
-                            applyHeaderForRecovery(txnIdKey, opt, terminalTxns))));
-            return FutureUtil.waitForAll(reads);
-        })
-        .thenAccept(__ -> {
+        abortedLoad.thenAccept(__ -> {
             Position readable;
             synchronized (lock) {
                 recovered = true;
@@ -381,9 +385,57 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         });
     }
 
-    private void applyHeaderForRecovery(String txnIdKey, Optional<Versioned<TxnHeader>> opt,
-                                        Map<String, TxnState> terminalTxns) {
-        TxnState state = opt.map(v -> v.value().getState()).orElse(TxnState.ABORTED);
+    /**
+     * The state of a txn that had op records on this segment, or empty if the previous owner applied its outcome
+     * and the header is deleted. The coordinator deletes a header only when the txn has no op records left, so a
+     * missing header alone doesn't tell the outcome: if the op records are gone too, the aborted records do.
+     */
+    private CompletableFuture<Optional<TxnState>> readStateUnlessApplied(String txnIdKey) {
+        return txnStore.getHeader(txnIdKey).thenCompose(header -> {
+            if (header.isPresent()) {
+                return CompletableFuture.completedFuture(Optional.of(header.get().value().getState()));
+            }
+            // An op record that is still there was written after the header was deleted, long after the txn ended.
+            return hasWriteOps(txnIdKey).thenApply(exists ->
+                    exists ? Optional.of(TxnState.ABORTED) : Optional.<TxnState>empty());
+        });
+    }
+
+    /**
+     * The state of a txn that is open in this buffer. A previous owner that hasn't noticed the takeover can still
+     * apply the outcome, and without op records the coordinator then doesn't announce it here.
+     */
+    private CompletableFuture<TxnState> readStateOfOpenTxn(String txnIdKey) {
+        return readStateUnlessApplied(txnIdKey).thenCompose(state -> state.isPresent()
+                ? CompletableFuture.completedFuture(state.get())
+                : txnStore.getAbortedTxn(segmentName, txnIdKey).thenApply(aborted ->
+                        aborted.isPresent() ? TxnState.ABORTED : TxnState.COMMITTED));
+    }
+
+    private CompletableFuture<Boolean> hasWriteOps(String txnIdKey) {
+        AtomicBoolean found = new AtomicBoolean();
+        return txnStore.listOpsByTxn(txnIdKey, new ScanConsumer() {
+            @Override
+            public void onNext(GetResult r) {
+                TxnOp op = TxnMetadataStore.fromJson(r.getValue(), TxnOp.class);
+                if (op.getKind() == TxnOpKind.WRITE && segmentName.equals(op.getSegment())) {
+                    found.set(true);
+                }
+            }
+
+            @Override
+            public void onError(Throwable throwable) {
+                log.warn().attr("segment", segmentName).attr("txnId", txnIdKey).exception(throwable)
+                        .log("Op-scan of a txn errored");
+            }
+
+            @Override
+            public void onCompleted() {
+            }
+        }).thenApply(__ -> found.get());
+    }
+
+    private void addRecoveredTxn(String txnIdKey, TxnState state, Map<String, TxnState> terminalTxns) {
         synchronized (lock) {
             TxnEntry entry = new TxnEntry(state);
             if (state == TxnState.OPEN) {
@@ -894,8 +946,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }
         List<CompletableFuture<Void>> reads = new ArrayList<>(snapshot.size());
         for (String txnIdKey : snapshot) {
-            reads.add(txnStore.getHeader(txnIdKey).thenAccept(opt -> {
-                TxnState newState = opt.map(v -> v.value().getState()).orElse(TxnState.ABORTED);
+            reads.add(readStateOfOpenTxn(txnIdKey).thenAccept(newState -> {
                 if (newState.isTerminal()) {
                     enqueueApplyTerminal(txnIdKey, newState);
                 }
