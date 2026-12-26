@@ -2006,7 +2006,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
                 if (e == null) {
                     rpcLatencyHistogram.recordSuccess(now - this.lastSentAt);
-                } else {
+                } else if (this.lastSentAt != -1L) {
+                    // An operation that was never sent has no RPC latency
                     rpcLatencyHistogram.recordFailure(now - this.lastSentAt);
                 }
 
@@ -2690,6 +2691,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 return;
             }
 
+            // Only finds sends if an error like a stack overflow has interrupted their completion
+            completeFailedSends();
+
             OpSendMsg firstMsg = pendingMessages.peek();
             if (firstMsg == null && (batchMessageContainer == null || batchMessageContainer.isEmpty()
                     || batchMessageContainer.getFirstAddedTimestamp() == 0L)) {
@@ -2756,7 +2760,10 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
             // Take everything out before the first callback runs. A callback can send again, and its message must
             // neither be failed with the old ones nor get lost; it can also close the producer.
-            final ArrayDeque<Runnable> sends = new ArrayDeque<>(pendingMessages.size() + 1);
+            // Sends that are still collected here come first: they have failed before.
+            final ArrayDeque<Runnable> sends =
+                    failedSends != null ? failedSends : new ArrayDeque<>(pendingMessages.size() + 1);
+            failedSends = null;
             for (int i = pendingMessages.size(); i > 0; i--) {
                 final OpSendMsg op = pendingMessages.remove();
                 sends.add(() -> failDetachedOp(op, ex));
@@ -2853,14 +2860,26 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             return;
         }
         final int numMessagesInBatch = batchMessageContainer.getNumMessagesInBatch();
-        final long memorySize = batchMessageContainer.getCurrentBatchSize()
-                + batchMessageContainer.getBatchAllocatedSizeBytes();
+        final long memorySize = pendingBatchMemorySize();
         final Consumer<Exception> failSends = batchMessageContainer.detach();
-        sends.add(() -> {
-            semaphoreRelease(numMessagesInBatch);
-            client.getMemoryLimitController().releaseMemory(memorySize);
-            failSends.accept(ex);
-        });
+        if (failSends != null) {
+            sends.add(() -> {
+                semaphoreRelease(numMessagesInBatch);
+                client.getMemoryLimitController().releaseMemory(memorySize);
+                failSends.accept(ex);
+            });
+        } else {
+            // A container of an application that can't detach its messages. It may get more of them until this runs.
+            sends.add(() -> {
+                semaphoreRelease(batchMessageContainer.getNumMessagesInBatch());
+                client.getMemoryLimitController().releaseMemory(pendingBatchMemorySize());
+                batchMessageContainer.discard(ex);
+            });
+        }
+    }
+
+    private long pendingBatchMemorySize() {
+        return batchMessageContainer.getCurrentBatchSize() + batchMessageContainer.getBatchAllocatedSizeBytes();
     }
 
     @Override
@@ -3087,6 +3106,14 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             runAll(sends);
         } finally {
             completingSends = outer;
+            if (!sends.isEmpty()) {
+                // An error like a stack overflow escaped. The next flush, send timeout or close completes the rest.
+                if (failedSends == null) {
+                    failedSends = sends;
+                } else {
+                    failedSends.addAll(sends);
+                }
+            }
         }
     }
 
