@@ -18,6 +18,9 @@
  */
 package org.apache.pulsar.broker.transaction.pendingack.impl;
 
+import com.google.common.annotations.VisibleForTesting;
+import io.netty.util.Timer;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -29,6 +32,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.commons.lang3.tuple.MutablePair;
@@ -65,7 +69,8 @@ import org.apache.pulsar.metadata.api.ScanConsumer;
  *       sequence events. The events are wake-ups; the truth is the header. On each notification
  *       we re-read headers for every currently-open txn this subscription is involved in and
  *       call {@code PendingAckHandleImpl.commitTxn} / {@code abortTxn} for those that have gone
- *       terminal — then delete the corresponding {@code /txn/op} ack records.</li>
+ *       terminal — then delete the corresponding {@code /txn/op} ack records. Txns that stay open are
+ *       checked periodically too, since the TC sends no event for a txn it finds no ack record of.</li>
  *   <li><b>Recovery</b> (Option C) — on {@link #replayAsync}, subscribe to the event stream,
  *       scan {@code idx:acks-by-segment-subscription} for this {@code (segment, sub)}, group by
  *       {@code txnId}, fetch each header, and seed the in-memory open-txn set; then mark the
@@ -78,31 +83,52 @@ import org.apache.pulsar.metadata.api.ScanConsumer;
 @CustomLog
 public class MetadataPendingAckStore implements PendingAckStore {
 
+    /**
+     * How often the headers of the transactions that stay open are read again. It is only for the transactions whose
+     * event doesn't come, see {@link #checkOpenTxns()}.
+     */
+    @VisibleForTesting
+    static final Duration OPEN_TXN_CHECK_INTERVAL = Duration.ofSeconds(30);
+
     private final PersistentSubscription subscription;
     private final TxnMetadataStore txnStore;
+    private final Timer timer;
     private final String segmentName;
     private final String subscriptionName;
 
     private final Object lock = new Object();
     /** Set of txnIdKeys we believe are OPEN — populated on append + recovery, drained by reconcile. */
     private final Set<String> openTxns = new HashSet<>();
+    /** The txns that were open at the last {@link #checkOpenTxns()}. Guarded by {@link #lock}. */
+    private Set<String> openTxnsAtLastCheck = Set.of();
+    /** Whether {@link #checkOpenTxns()} is scheduled. Guarded by {@link #lock}. */
+    private boolean openTxnCheckScheduled;
     /** The txns taken out of {@link #openTxns} whose terminal state is being applied to the handle. */
     private final Map<String, CompletableFuture<Void>> applyingTxns = new HashMap<>();
     /**
      * The ack appends in progress, which {@link #closeAsync()} waits for: the ack records of a deleted subscription
      * are deleted once it is closed, and none must land after that. Guarded by {@link #lock}, like the
-     * {@link #closed} check of an append.
+     * {@link #closed} check of an append. The value is the txnIdKey.
      */
-    private final Set<CompletableFuture<Void>> appendsInProgress = new HashSet<>();
+    private final Map<CompletableFuture<Void>, String> appendsInProgress = new HashMap<>();
+    /** The outcomes that wait for the last append in progress of their txn. Guarded by {@link #lock}. */
+    private final Map<String, PostponedOutcome> postponedOutcomes = new HashMap<>();
+    /** The txns with an ack that was confirmed to the client, or found by the recovery. Guarded by {@link #lock}. */
+    private final Set<String> txnsWithConfirmedAcks = new HashSet<>();
 
     private final CompletableFuture<Void> recoveryFuture = new CompletableFuture<>();
     private volatile AutoCloseable eventSubscription;
     private volatile PendingAckHandleImpl handle;
     private volatile boolean closed;
 
-    public MetadataPendingAckStore(PersistentSubscription subscription, TxnMetadataStore txnStore) {
+    /** The future completes once the outcome has been applied. */
+    private record PostponedOutcome(TxnState state, CompletableFuture<Void> applied) {
+    }
+
+    public MetadataPendingAckStore(PersistentSubscription subscription, TxnMetadataStore txnStore, Timer timer) {
         this.subscription = subscription;
         this.txnStore = txnStore;
+        this.timer = timer;
         this.segmentName = subscription.getTopicName();
         this.subscriptionName = subscription.getName();
     }
@@ -156,7 +182,8 @@ public class MetadataPendingAckStore implements PendingAckStore {
                 reads.add(txnStore.getHeader(txnIdKey).thenAccept(opt -> {
                     TxnState state = opt.map(v -> v.value().getState()).orElse(TxnState.ABORTED);
                     synchronized (lock) {
-                        openTxns.add(txnIdKey);
+                        txnsWithConfirmedAcks.add(txnIdKey);
+                        trackOpenTxn(txnIdKey);
                     }
                     if (state.isTerminal()) {
                         // Schedule cleanup — applyTerminal's "remove → applied" gate fires once
@@ -223,15 +250,18 @@ public class MetadataPendingAckStore implements PendingAckStore {
     private CompletableFuture<Void> appendAcks(TxnID txnID, List<MutablePair<Position, Integer>> positions,
                                                boolean cumulative) {
         CompletableFuture<Void> appended = new CompletableFuture<>();
+        String txnIdKey = TxnIds.toKey(txnID);
         synchronized (lock) {
             if (closed) {
                 return FutureUtil.failedFuture(new IllegalStateException("PendingAckStore is closed"));
             }
-            appendsInProgress.add(appended);
+            appendsInProgress.put(appended, txnIdKey);
+            // The handle has the acks already, and keeps them if the append fails: the outcome of the txn must reach
+            // it in any case.
+            trackOpenTxn(txnIdKey);
         }
-        String txnIdKey = TxnIds.toKey(txnID);
-        // Append one TxnOp per position. PendingAckHandleImpl already validates the txn isn't
-        // terminal before calling us, so we don't repeat the header check here.
+        // Append one TxnOp per position. Nothing has checked that the txn is still open: if it isn't, the next check
+        // of the open txns applies its outcome to these acks too.
         CompletableFuture<?>[] appends = new CompletableFuture<?>[positions.size()];
         for (int i = 0; i < positions.size(); i++) {
             Position p = positions.get(i).getLeft();
@@ -240,16 +270,26 @@ public class MetadataPendingAckStore implements PendingAckStore {
             appends[i] = txnStore.appendOp(txnIdKey, op);
         }
         CompletableFuture.allOf(appends).whenComplete((__, err) -> {
-            synchronized (lock) {
-                appendsInProgress.remove(appended);
-                if (err == null) {
-                    openTxns.add(txnIdKey);
-                }
-            }
+            // Completed while the append still counts as in progress, so that an outcome can't be applied before the
+            // completion of the ack is queued on the handle's executor.
             if (err != null) {
                 appended.completeExceptionally(err);
             } else {
                 appended.complete(null);
+            }
+            PostponedOutcome postponedOutcome;
+            synchronized (lock) {
+                appendsInProgress.remove(appended);
+                if (err == null) {
+                    txnsWithConfirmedAcks.add(txnIdKey);
+                }
+                // Checked in this order, so that the appends are searched only for the few txns that have ended
+                postponedOutcome = postponedOutcomes.containsKey(txnIdKey)
+                        && !appendsInProgress.containsValue(txnIdKey) ? postponedOutcomes.remove(txnIdKey) : null;
+            }
+            if (postponedOutcome != null) {
+                FutureUtil.completeAfter(postponedOutcome.applied(),
+                        applyTerminal(txnIdKey, postponedOutcome.state()));
             }
         });
         return appended;
@@ -271,18 +311,60 @@ public class MetadataPendingAckStore implements PendingAckStore {
     // ---- Reconcile (event-driven) -----------------------------------------
 
     private void triggerReconcile() {
-        if (closed || !recoveryFuture.isDone() || recoveryFuture.isCompletedExceptionally()) {
-            return;
-        }
         Set<String> snapshot;
         synchronized (lock) {
             snapshot = new HashSet<>(openTxns);
         }
-        if (snapshot.isEmpty()) {
+        reconcile(snapshot);
+    }
+
+    private void trackOpenTxn(String txnIdKey) {
+        synchronized (lock) {
+            openTxns.add(txnIdKey);
+            scheduleOpenTxnCheck();
+        }
+    }
+
+    private void scheduleOpenTxnCheck() {
+        synchronized (lock) {
+            if (closed || openTxnCheckScheduled || openTxns.isEmpty() || recoveryFuture.isCompletedExceptionally()) {
+                return;
+            }
+            try {
+                timer.newTimeout(__ -> checkOpenTxns(), OPEN_TXN_CHECK_INTERVAL.toMillis(), TimeUnit.MILLISECONDS);
+                openTxnCheckScheduled = true;
+            } catch (IllegalStateException | RejectedExecutionException e) {
+                // The timer is stopped, because the broker is closing
+                log.debug().attr("segment", segmentName).attr("sub", subscriptionName).exception(e)
+                        .log("Not scheduling the check of the open transactions");
+            }
+        }
+    }
+
+    /**
+     * Reads the headers of the txns that were open at the last check already. The TC finds the participants of a txn by
+     * their ack records, so no event comes for a txn whose record couldn't be written, or was written after the end of
+     * the txn. The acks of such a txn would stay pending. Txns end by their timeout at the latest, so this ends too.
+     */
+    @VisibleForTesting
+    void checkOpenTxns() {
+        Set<String> stillOpen;
+        synchronized (lock) {
+            openTxnCheckScheduled = false;
+            stillOpen = new HashSet<>(openTxns);
+            stillOpen.retainAll(openTxnsAtLastCheck);
+            openTxnsAtLastCheck = Set.copyOf(openTxns);
+            scheduleOpenTxnCheck();
+        }
+        reconcile(stillOpen);
+    }
+
+    private void reconcile(Set<String> txnIdKeys) {
+        if (txnIdKeys.isEmpty() || closed || !recoveryFuture.isDone() || recoveryFuture.isCompletedExceptionally()) {
             return;
         }
-        List<CompletableFuture<Void>> reads = new ArrayList<>(snapshot.size());
-        for (String txnIdKey : snapshot) {
+        List<CompletableFuture<Void>> reads = new ArrayList<>(txnIdKeys.size());
+        for (String txnIdKey : txnIdKeys) {
             reads.add(txnStore.getHeader(txnIdKey).thenAccept(opt -> {
                 TxnState state = opt.map(v -> v.value().getState()).orElse(TxnState.ABORTED);
                 if (state.isTerminal()) {
@@ -326,15 +408,35 @@ public class MetadataPendingAckStore implements PendingAckStore {
      * delete the matching op records, drop from {@link #openTxns}. Idempotent: if the handle
      * doesn't know the txn (already applied / was never on this sub), the calls are inexpensive.
      *
-     * @return a future that completes once the handle has applied the state, the one of the apply in progress if
-     *         another caller is already applying it
+     * <p>While an ack of the txn is being appended, the state is postponed until the append is done, which the
+     * metadata store limits by its timeouts. The consumer changes its own pending acks when an ack completes, and an
+     * abort that has already released the message would make it remove the entry of the redelivered message. For a
+     * commit, it isn't known before whether an ack gets confirmed.
+     *
+     * @return a future that completes once the handle has applied the state, also if it is postponed, or the one of the
+     *         apply in progress if another caller is already applying it
      */
     private CompletableFuture<Void> applyTerminal(String txnIdKey, TxnState state) {
         CompletableFuture<Void> applied = new CompletableFuture<>();
+        boolean unconfirmed;
         synchronized (lock) {
-            if (!openTxns.remove(txnIdKey)) {
-                return applyingTxns.getOrDefault(txnIdKey, CompletableFuture.completedFuture(null));
+            if (closed) {
+                // The records stay for the next owner of the topic
+                return FutureUtil.failedFuture(new IllegalStateException("PendingAckStore is closed"));
             }
+            CompletableFuture<Void> applying = applyingTxns.get(txnIdKey);
+            if (applying != null) {
+                // If the txn is tracked again meanwhile, it stays tracked for the next check
+                return applying;
+            }
+            if (appendsInProgress.containsValue(txnIdKey)) {
+                return postponedOutcomes.computeIfAbsent(txnIdKey,
+                        __ -> new PostponedOutcome(state, new CompletableFuture<>())).applied();
+            }
+            if (!openTxns.remove(txnIdKey)) {
+                return CompletableFuture.completedFuture(null);
+            }
+            unconfirmed = state == TxnState.COMMITTED && !txnsWithConfirmedAcks.contains(txnIdKey);
             applyingTxns.put(txnIdKey, applied);
         }
         TxnID txnID = TxnIds.fromKey(txnIdKey);
@@ -343,6 +445,11 @@ public class MetadataPendingAckStore implements PendingAckStore {
         try {
             if (h == null) {
                 handleCall = CompletableFuture.completedFuture(null);
+            } else if (unconfirmed) {
+                // The client got an error for each ack, so it expects the messages again. The records are deleted
+                // first: one may exist in spite of the error, and a reload would take it for a committed ack.
+                handleCall = txnStore.deleteAckOpsForSegmentSubscriptionAndTxn(segmentName, subscriptionName, txnIdKey)
+                        .thenCompose(__ -> h.abortTxn(txnID, null, 0L));
             } else if (state == TxnState.COMMITTED) {
                 handleCall = h.commitTxn(txnID, Map.of(), 0L);
             } else {
@@ -357,8 +464,10 @@ public class MetadataPendingAckStore implements PendingAckStore {
             synchronized (lock) {
                 applyingTxns.remove(txnIdKey);
                 if (err != null) {
-                    // Re-add so a future event can retry.
-                    openTxns.add(txnIdKey);
+                    // Re-add so a future event or check can retry.
+                    trackOpenTxn(txnIdKey);
+                } else if (!openTxns.contains(txnIdKey)) {
+                    txnsWithConfirmedAcks.remove(txnIdKey);
                 }
             }
             if (err != null) {
@@ -374,6 +483,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
                         log.warn().attr("segment", segmentName).attr("sub", subscriptionName)
                                 .attr("txn", txnID).exception(cleanupErr)
                                 .log("Op-record cleanup failed; will retry on next reconcile");
+                        trackOpenTxn(txnIdKey);
                         return null;
                     });
         });
@@ -383,15 +493,15 @@ public class MetadataPendingAckStore implements PendingAckStore {
     // ---- Close -------------------------------------------------------------
 
     /**
-     * Completes once the ack appends in progress are done; no append starts after it is called. A failed append
-     * fails the ack it was for, not the close.
+     * Completes once the ack appends in progress are done; no append starts after it is called, and no outcome of a
+     * txn is applied. A failed append fails the ack it was for, not the close.
      */
     @Override
     public CompletableFuture<Void> closeAsync() {
         CompletableFuture<?>[] inProgress;
         synchronized (lock) {
             closed = true;
-            inProgress = appendsInProgress.toArray(new CompletableFuture<?>[0]);
+            inProgress = appendsInProgress.keySet().toArray(new CompletableFuture<?>[0]);
         }
         closeSubscriptionQuietly();
         return CompletableFuture.allOf(inProgress).exceptionally(__ -> null);
