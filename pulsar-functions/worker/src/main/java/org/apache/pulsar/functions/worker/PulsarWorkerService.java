@@ -69,6 +69,7 @@ import org.apache.pulsar.functions.worker.service.api.Sinks;
 import org.apache.pulsar.functions.worker.service.api.Sources;
 import org.apache.pulsar.functions.worker.service.api.Workers;
 import org.apache.pulsar.metadata.api.MetadataStoreException.AlreadyExistsException;
+import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 
 /**
  * A service component contains everything to run a worker except rest server.
@@ -276,6 +277,11 @@ public class PulsarWorkerService implements WorkerService {
             }
         } finally {
             admin.close();
+        }
+
+        if (!MetadataStoreFactory.isBasedOnZookeeper(internalConf.getMetadataStoreUrl())) {
+            // DistributedLog needs ZooKeeper, so packages can't be stored in BookKeeper
+            return null;
         }
 
         // initialize the dlog namespace
