@@ -37,6 +37,7 @@ import org.apache.pulsar.common.events.EventType;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
+import org.apache.pulsar.common.util.FutureUtil;
 
 @CustomLog
 public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbortedTxnProcessor {
@@ -143,12 +144,13 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
                             .attr("topic", topic.getName())
                             .attr("messageId", messageId)
                             .log("Transaction buffer take snapshot success");
-                            }).exceptionally(e -> {
-                log.warn()
-                        .attr("topic", topic.getName())
-                        .exception(e.getCause())
-                        .log("Transaction buffer take snapshot fail!");
-                return null;
+                            }).whenComplete((__, e) -> {
+                if (e != null) {
+                    log.warn()
+                            .attr("topic", topic.getName())
+                            .exception(FutureUtil.unwrapCompletionException(e))
+                            .log("Transaction buffer take snapshot fail!");
+                }
             });
         });
     }

@@ -24,6 +24,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
+import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -123,9 +124,16 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
     /**
      * Set while tasks are queued in {@link #pendingAppendingTxnBufferTasks}, and until a non-transactional publish
      * finds the queue empty, both under its lock. Volatile so that a non-transactional publish tells without the lock
-     * that no task is queued.
+     * that no task is queued. It stays set while the topic is being closed: what follows failed tasks has to fail, too.
      */
     private volatile boolean appendsQueued;
+
+    /**
+     * After a failed first snapshot, the topic is closed no earlier than this after its load. Its clients reconnect
+     * at once, load it again and send the same messages again, so a failure that lasts would otherwise repeat this
+     * several times per second. The messages wait meanwhile, as they do while a snapshot is written.
+     */
+    private static final long MIN_TIME_BEFORE_CLOSE_AFTER_FAILED_SNAPSHOT_MS = 5_000;
 
     private static AbortedTxnProcessor createSnapshotProcessor(PersistentTopic topic) {
         return topic.getBrokerService().getPulsar().getConfiguration().isTransactionBufferSegmentedSnapshotEnabled()
@@ -388,12 +396,12 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         if (trace != null) {
             trace.path(publishTracePath());
         }
+        CompletableFuture<Position> res = new CompletableFuture<>();
         long lockStart = PublishTrace.now(trace);
         synchronized (pendingAppendingTxnBufferTasks) {
             PublishTrace.finish(trace, Stage.ADMISSION_LOCK_WAIT, lockStart);
             // The first snapshot is in progress, the following publish tasks will be pending.
             if (!pendingAppendingTxnBufferTasks.isEmpty()) {
-                CompletableFuture<Position> res = new CompletableFuture<>();
                 buffer.retain();
                 if (trace != null) {
                     trace.admission("queued_behind_pending");
@@ -420,7 +428,6 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             }
 
             // Pending the current publishing and trigger new snapshot if needed.
-            CompletableFuture<Position> res = new CompletableFuture<>();
             buffer.retain();
             if (trace != null) {
                 trace.admission("queued_first");
@@ -429,100 +436,149 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                     context, trace, PublishTrace.now(trace)));
             // The non-transactional publishes that follow queue behind it.
             appendsQueued = true;
+        }
 
-            final java.util.function.Consumer<Throwable> failPendingTasks = throwable -> {
+        // Outside the lock, since a snapshot that fails at once closes the topic and fails the messages. The messages
+        // that follow queue behind this one.
+        final Runnable flushPendingTasks = () -> {
+            long drainLock = System.nanoTime();
+            try {
                 synchronized (pendingAppendingTxnBufferTasks) {
-                    PendingAppendTask pendingTask = null;
-                    while ((pendingTask = pendingAppendingTxnBufferTasks.poll()) != null) {
-                        pendingTask.fail(throwable);
+                    long lockAcquired = System.nanoTime();
+                    if (checkIfClosed()) {
+                        // closeAsync fails the tasks
+                        return;
                     }
-                }
-            };
-
-            final Runnable flushPendingTasks = () -> {
-                PendingAppendTask pendingTask = null;
-                long drainLock = System.nanoTime();
-                try {
-                    synchronized (pendingAppendingTxnBufferTasks) {
-                        long lockAcquired = System.nanoTime();
-                        if (checkIfClosed()) {
-                            failPendingTasks.accept(
-                                    new BrokerServiceException.ServiceUnitNotReadyException("Topic is closed"));
-                            return;
+                    long drain = System.nanoTime();
+                    PendingAppendTask pendingTask;
+                    while ((pendingTask = pendingAppendingTxnBufferTasks.peek()) != null) {
+                        if (pendingTask.trace() != null) {
+                            recordDequeue(pendingTask, drainLock, lockAcquired, drain, System.nanoTime());
                         }
-                        long drain = System.nanoTime();
-                        while ((pendingTask = pendingAppendingTxnBufferTasks.poll()) != null) {
-                            if (pendingTask.trace() != null) {
-                                recordDequeue(pendingTask, drainLock, lockAcquired, drain, System.nanoTime());
+                        if (pendingTask instanceof PendingAddEntryTask addEntryTask) {
+                            pendingAppendingTxnBufferTasks.remove();
+                            addEntryTask.addEntry();
+                            continue;
+                        }
+                        final PendingAppendingTxnBufferTask txnTask = (PendingAppendingTxnBufferTask) pendingTask;
+                        final ByteBuf data = txnTask.buffer;
+                        final CompletableFuture<Position> pendingFuture =
+                                txnTask.pendingPublishFuture;
+                        // If this throws, the task is still queued. What follows waits behind it until closeAsync
+                        // fails the tasks and releases their buffers.
+                        final CompletableFuture<Position> appendFuture = appendWithContext(txnTask.txnId,
+                                txnTask.buffer, txnTask.sequenceId, txnTask.context);
+                        pendingAppendingTxnBufferTasks.remove();
+                        appendFuture.whenComplete((positionAdded, ex3) -> {
+                            data.release();
+                            if (ex3 != null) {
+                                pendingFuture.completeExceptionally(ex3);
+                                return;
                             }
-                            if (pendingTask instanceof PendingAddEntryTask addEntryTask) {
-                                addEntryTask.addEntry();
-                                continue;
-                            }
-                            final PendingAppendingTxnBufferTask txnTask = (PendingAppendingTxnBufferTask) pendingTask;
-                            final ByteBuf data = txnTask.buffer;
-                            final CompletableFuture<Position> pendingFuture =
-                                    txnTask.pendingPublishFuture;
-                            appendWithContext(txnTask.txnId, txnTask.buffer,
-                                    txnTask.sequenceId, txnTask.context)
-                                    .whenComplete((positionAdded, ex3) -> {
-                                        data.release();
-                                        if (ex3 != null) {
-                                            pendingFuture.completeExceptionally(ex3);
-                                            return;
-                                        }
-                                        pendingFuture.complete(positionAdded);
-                                    });
-                        }
+                            pendingFuture.complete(positionAdded);
+                        });
                     }
-                } catch (Exception e) {
-                    // If there are some error when adding entries or caching entries, this log will be printed.
-                    log.error()
-                            .exception(e)
-                            .log("Failed to flush pending publishing requests after taking the first snapshot.");
-                    if (pendingTask != null) {
-                        pendingTask.fail(e);
-                    }
-                    failPendingTasks.accept(e);
                 }
-            };
+            } catch (Exception e) {
+                // If there are some error when adding entries or caching entries, this log will be printed.
+                log.error()
+                        .exception(e)
+                        .log("Failed to flush pending publishing requests after taking the first snapshot.");
+                closeTopicAfterFailure();
+            }
+        };
 
-            // Trigger the first snapshot.
-            transactionBufferFuture.whenComplete((ignore1, ex1) -> {
-                if (ex1 != null) {
-                    log.error().exception(ex1).log("Transaction buffer recover failed");
-                    failPendingTasks.accept(ex1);
-                    return;
-                }
-                if (changeToFirstSnapshotting()) {
-                    log.info().log("Start to take the first snapshot");
-                    // Flush pending publishing after the first snapshot finished.
-                    snapshotStartNs = System.nanoTime();
-                    takeFirstSnapshot().whenComplete((ignore2, ex2) -> {
-                        if (ex2 != null) {
-                            log.error()
-                                    .exception(ex2)
-                                    .log("Failed to take the first snapshot, flushing failed publishing requests");
-                            failPendingTasks.accept(ex2);
-                            return;
-                        }
-                        log.info()
-                                .attr("publishing", pendingAppendingTxnBufferTasks.size())
-                                .log("Finished to take the first snapshot, flushing publishing requests");
-                        flushPendingTasks.run();
-                    });
-                } else if (checkIfReady()) {
+        // Trigger the first snapshot.
+        transactionBufferFuture.whenComplete((ignore1, ex1) -> {
+            if (ex1 != null) {
+                log.error().exception(ex1).log("Transaction buffer recover failed");
+                closeTopicAfterFailure();
+                return;
+            }
+            if (changeToFirstSnapshotting()) {
+                log.info().log("Start to take the first snapshot");
+                // Flush pending publishing after the first snapshot finished.
+                snapshotStartNs = System.nanoTime();
+                takeFirstSnapshot().whenComplete((ignore2, ex2) -> {
+                    if (ex2 != null) {
+                        closeTopicAfterFailedFirstSnapshot(ex2);
+                        return;
+                    }
                     log.info()
                             .attr("publishing", pendingAppendingTxnBufferTasks.size())
-                            .log("No need to take the first snapshot, flushing publishing requests");
+                            .log("Finished to take the first snapshot, flushing publishing requests");
                     flushPendingTasks.run();
-                } else {
-                    log.error("Transaction buffer recover failed");
-                    failPendingTasks.accept(new BrokerServiceException.ServiceUnitNotReadyException(
-                            "Transaction Buffer recover failed, the current state is: " + getState()));
-                }
-            });
-            return res;
+                });
+            } else if (checkIfReady()) {
+                log.info()
+                        .attr("publishing", pendingAppendingTxnBufferTasks.size())
+                        .log("No need to take the first snapshot, flushing publishing requests");
+                flushPendingTasks.run();
+            } else {
+                log.error("Transaction buffer recover failed");
+                closeTopicAfterFailure();
+            }
+        });
+        return res;
+    }
+
+    /**
+     * Without the first snapshot, the next load of the topic wouldn't look for its transactions, so none of the waiting
+     * messages may be stored. The clients send them again after the topic has been loaded again.
+     */
+    private void closeTopicAfterFailedFirstSnapshot(Throwable error) {
+        if (checkIfClosed()) {
+            // closeAsync fails the tasks
+            return;
+        }
+        Throwable cause = FutureUtil.unwrapCompletionException(error);
+        long delayMs = Math.max(0, MIN_TIME_BEFORE_CLOSE_AFTER_FAILED_SNAPSHOT_MS
+                - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - recoveryStartNs));
+        log.error()
+                .attr("delayMs", delayMs)
+                .exception(cause)
+                .log("Failed to store the first transaction buffer snapshot. Closing the topic after the delay, so"
+                        + " that no message of a transaction is stored without it");
+        if (delayMs == 0 || !scheduleCloseOfTopicAfterFailure(delayMs)) {
+            closeTopicAfterFailure();
+        }
+    }
+
+    /**
+     * Closes the topic, which fences it and then closes this buffer: {@link #closeAsync} fails the waiting messages.
+     * Until then the queue isn't empty, and everything that is published waits in it. If a message was stored after
+     * them, they would be stored behind it when they are sent again, or be dropped as duplicates.
+     */
+    private void closeTopicAfterFailure() {
+        if (checkIfClosed()) {
+            return;
+        }
+        FutureUtil.supplySafely(() -> topic.close(true)).exceptionally(e -> {
+            log.error().exception(e).log("Failed to close the topic after a failure of its transaction buffer");
+            return null;
+        });
+        if (!checkIfClosed()) {
+            // A deletion or a close is under way: it closes the buffer later, or fails and the topic goes on
+            scheduleCloseOfTopicAfterFailure(MIN_TIME_BEFORE_CLOSE_AFTER_FAILED_SNAPSHOT_MS);
+        }
+    }
+
+    private boolean scheduleCloseOfTopicAfterFailure(long delayMs) {
+        try {
+            timer.newTimeout(__ -> closeTopicAfterFailure(), delayMs, TimeUnit.MILLISECONDS);
+            return true;
+        } catch (RuntimeException e) {
+            // The broker is shutting down
+            log.warn().exception(e).log("Failed to schedule the close of the topic");
+            return false;
+        }
+    }
+
+    private List<PendingAppendTask> takePendingTasks() {
+        synchronized (pendingAppendingTxnBufferTasks) {
+            List<PendingAppendTask> tasks = new ArrayList<>(pendingAppendingTxnBufferTasks);
+            pendingAppendingTxnBufferTasks.clear();
+            return tasks;
         }
     }
 
@@ -532,6 +588,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         if (appendsQueued) {
             PublishTrace trace = PublishTrace.from(ctx);
             long lockStart = PublishTrace.now(trace);
+            boolean closing;
             synchronized (pendingAppendingTxnBufferTasks) {
                 PublishTrace.finish(trace, Stage.ADMISSION_LOCK_WAIT, lockStart);
                 if (!pendingAppendingTxnBufferTasks.isEmpty()) {
@@ -542,8 +599,15 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                             numberOfMessages, callback, ctx, trace, PublishTrace.now(trace)));
                     return;
                 }
-                // The tasks queued before were all handed to the ledger or failed.
-                appendsQueued = false;
+                // The tasks queued before were all handed to the ledger, or failed if the buffer is closed. A topic
+                // whose deletion or close has failed goes on with a closed buffer: it stores non-transactional
+                // messages.
+                closing = checkIfClosed() && topic.isClosingOrDeleting();
+                appendsQueued = closing;
+            }
+            if (closing) {
+                callback.addFailed(ManagedLedgerException.getManagedLedgerException(closedException()), ctx);
+                return;
             }
         }
         ledger.asyncAddEntry(headersAndPayload, numberOfMessages, callback, ctx);
@@ -573,7 +637,8 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
     private CompletableFuture<Void> takeFirstSnapshot() {
         CompletableFuture<Void> firstSnapshottingFuture = new CompletableFuture<>();
-        snapshotAbortedTxnProcessor.takeAbortedTxnsSnapshot(maxReadPosition).thenRun(() -> {
+        FutureUtil.supplySafely(() ->
+                snapshotAbortedTxnProcessor.takeAbortedTxnsSnapshot(maxReadPosition)).thenRun(() -> {
             if (changeToReadyStateFromNoSnapshot()) {
                 timer.newTimeout(TopicTransactionBuffer.this,
                         takeSnapshotIntervalTime, TimeUnit.MILLISECONDS);
@@ -664,7 +729,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                 CompletableFuture<Void> completableFuture = new CompletableFuture<>();
         //Wait TB recover completely.
         getTransactionBufferFuture().thenRun(() -> {
-            checkNoAppendQueued(txnID);
+            checkIfCommitMarkerCanBeWritten(txnID);
             ByteBuf commitMarker = Markers.newTxnCommitMarker(-1L, txnID.getMostSigBits(),
                     txnID.getLeastSigBits());
             try {
@@ -770,10 +835,26 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             return switch (getState()) {
                 case Ready -> true;
                 case NoSnapshot, FirstSnapshotting -> false;
-                default -> throw new CompletionException(
-                        new BrokerServiceException.ServiceUnitNotReadyException("Topic is closed"));
+                default -> throw new CompletionException(closedException());
             };
         }
+    }
+
+    /**
+     * After the buffer is closed, the commit fails: messages of the transaction can have failed with the first
+     * snapshot, and are sent again to the next owner of the topic.
+     */
+    private void checkIfCommitMarkerCanBeWritten(TxnID txnID) {
+        synchronized (pendingAppendingTxnBufferTasks) {
+            checkNoAppendQueued(txnID);
+            if (checkIfClosed()) {
+                throw new CompletionException(closedException());
+            }
+        }
+    }
+
+    private static BrokerServiceException closedException() {
+        return new BrokerServiceException.ServiceUnitNotReadyException("Topic is closed");
     }
 
     /**
@@ -965,15 +1046,10 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         // Cancel snapshot recovery before completing futures whose callbacks may run inline.
         CompletableFuture<Void> processorCloseFuture = this.snapshotAbortedTxnProcessor.closeAsync();
         if (closeStarted) {
-            Throwable closeException =
-                    new BrokerServiceException.ServiceUnitNotReadyException("Topic is closed");
+            Throwable closeException = closedException();
             getTransactionBufferFuture().completeExceptionally(closeException);
-            synchronized (pendingAppendingTxnBufferTasks) {
-                PendingAppendTask pendingTask = null;
-                while ((pendingTask = pendingAppendingTxnBufferTasks.poll()) != null) {
-                    pendingTask.fail(closeException);
-                }
-            }
+            // Outside the lock: failing a publish takes the topic's monitor, whose holder can be closing this buffer
+            takePendingTasks().forEach(task -> task.fail(closeException));
         }
         return processorCloseFuture;
     }
