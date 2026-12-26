@@ -89,6 +89,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -455,6 +456,33 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         verify(publishContext, times(1)).completed(any(), anyLong(), anyLong());
         verify(publishContext).completed(null, 1, 2);
         assertThat(topic.getPendingWriteOps().get()).isZero();
+    }
+
+    @Test
+    public void testLastDispatchablePositionFoundBeforeTheReadLimitAdvancedIsNotKept() throws Exception {
+        pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(true);
+        Position before = PositionFactory.create(1, 2);
+        Position after = PositionFactory.create(1, 5);
+        AtomicReference<Position> maxReadPosition = new AtomicReference<>(before);
+        TransactionBuffer transactionBuffer = mock(TransactionBuffer.class);
+        doAnswer(__ -> maxReadPosition.get()).when(transactionBuffer).getMaxReadPosition();
+        TransactionBufferProvider transactionBufferProvider = mock(TransactionBufferProvider.class);
+        doReturn(transactionBuffer).when(transactionBufferProvider).newTransactionBuffer(any());
+        doReturn(transactionBufferProvider).when(pulsarTestContext.getPulsarService()).getTransactionBufferProvider();
+        CompletableFuture<Position> search = new CompletableFuture<>();
+        doReturn(search).when(ledgerMock).getLastDispatchablePosition(any(), eq(before));
+        doReturn(CompletableFuture.completedFuture(after)).when(ledgerMock)
+                .getLastDispatchablePosition(any(), eq(after));
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+
+        // A transaction ends while the search below the previous read limit is in progress
+        CompletableFuture<Position> found = topic.getLastDispatchablePosition();
+        maxReadPosition.set(after);
+        topic.updateLastDispatchablePosition(null);
+        search.complete(before);
+
+        assertThat(found.get()).isEqualTo(before);
+        assertThat(topic.getLastDispatchablePosition().get()).isEqualTo(after);
     }
 
     @Test
