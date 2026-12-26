@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.transaction.pendingack;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -128,6 +129,15 @@ public interface PendingAckHandle {
      * only the positions and batch indexes still reserved by ongoing transactions.
      */
     void rebuildIndividualAckPositionsAfterReset();
+
+    /**
+     * Has to be called before and after a reset of the cursor, so that the commits from before the reset aren't
+     * applied again when the topic is loaded the next time. The second call is for the commits during the reset.
+     * Succeeds without saving anything if the handle is closed and its log is deleted.
+     *
+     * @param timeout how long to wait for the pending ack log; nothing is saved anymore if it opens later
+     */
+    CompletableFuture<Void> saveCursorReset(Duration timeout);
 
     /**
      * Pending ack recover whether ready future.

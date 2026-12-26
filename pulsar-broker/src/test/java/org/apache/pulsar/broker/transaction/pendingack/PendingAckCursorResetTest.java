@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.transaction.pendingack;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -29,11 +30,13 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -43,20 +46,30 @@ import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
+import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
+import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.transaction.Transaction;
+import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.apache.pulsar.common.naming.TopicName;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -280,9 +293,15 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
         }
     }
 
-    @Test(timeOut = 60000)
-    public void testTimestampSeekDuringCommittedAckReplay() throws Exception {
-        String topic = NAMESPACE1 + "/testTimestampSeekDuringCommittedAckReplay";
+    @DataProvider
+    public Object[][] resetSavedInLog() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /** The log doesn't have the first reset if an older broker did it. The replay then applies the old commit. */
+    @Test(dataProvider = "resetSavedInLog", timeOut = 60000)
+    public void testTimestampSeekDuringCommittedAckReplay(boolean resetSavedInLog) throws Exception {
+        String topic = NAMESPACE1 + "/testTimestampSeekDuringCommittedAckReplay-" + resetSavedInLog;
         var builder = pulsarClient.newConsumer().topic(topic).subscriptionName("test")
                 .subscriptionType(SubscriptionType.Shared);
         MessageIdAdv first;
@@ -306,7 +325,12 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
         long logLedger = original.getPendingAckManageLedger().get(10, TimeUnit.SECONDS)
                 .getLastConfirmedEntry().getLedgerId();
         Position batch = PositionFactory.create(first.getLedgerId(), first.getEntryId());
-        original.resetCursor(batch).get(10, TimeUnit.SECONDS);
+        if (resetSavedInLog) {
+            original.resetCursor(batch).get(10, TimeUnit.SECONDS);
+        } else {
+            original.getCursor().resetCursor(batch);
+            original.getPendingAckHandle().rebuildIndividualAckPositionsAfterReset();
+        }
         admin.topics().unload(topic);
 
         var bkc = pulsarTestContexts.get(0).getMockBookKeeper();
@@ -406,11 +430,205 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
         // Check the cursor itself too. A stale pending-ack mask could otherwise hide the same index.
         Position position = PositionFactory.create(batch.getLedgerId(), batch.getEntryId());
         assertThat(cursor.getBatchPositionAckSet(position)).containsExactly(2L);
+        for (int i = 0; i < 2; i++) {
+            @Cleanup
+            Consumer<byte[]> reconnected = builder.subscribe();
+            assertThat(List.of(reconnected.receive(10, TimeUnit.SECONDS).getMessageId(),
+                    reconnected.receive(10, TimeUnit.SECONDS).getMessageId())).containsExactlyInAnyOrder(first, last);
+            assertNoMoreMessages(reconnected);
+            reconnected.close();
+            // The mark of the commit counts as before the reset, but the cursor has stored the ack
+            admin.topics().unload(topic);
+        }
+    }
+
+    /** The commit is written after the first save of the reset, and the cursor undoes its ack. */
+    @Test
+    public void testReloadAfterCumulativeCommitBeforeCursorIsReset() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/cumulative-commit-before-reset");
+        List<MessageId> ids = send(topic, "m-0", "m-1", "m-2");
+        Transaction txn = getTxn();
+        acknowledge(topic, AckType.Cumulative, ids.get(1), txn);
+        PersistentSubscription subscription = getSubscription(topic, "sub");
+        PendingAckHandle handle = subscription.getPendingAckHandle();
+
+        // The steps of a reset. The commit comes between the first two.
+        handle.saveCursorReset(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS);
+        txn.commit().get(10, TimeUnit.SECONDS);
+        subscription.getCursor().resetCursor(getPosition(ids.get(0)));
+        handle.rebuildIndividualAckPositionsAfterReset();
+        handle.saveCursorReset(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS);
+
+        assertEquals(receive(topic), List.of("m-0", "m-1", "m-2"));
+        admin.topics().unload(topic);
+        assertEquals(receive(topic), List.of("m-0", "m-1", "m-2"));
+    }
+
+    /** A cumulative commit doesn't wait for the reset, or it would undo it afterwards. */
+    @Test
+    public void testCumulativeCommitWhileCursorIsReset() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/cumulative-commit-during-reset");
+        List<MessageId> ids = send(topic, "m-0", "m-1", "m-2", "m-3");
+        // Opens the ledger of the cursor, so that the reset is written there
+        commit(topic, AckType.Cumulative, ids.get(0));
+        Transaction txn = getTxn();
+        acknowledge(topic, AckType.Cumulative, ids.get(2), txn);
+        PersistentSubscription subscription = getSubscription(topic, "sub");
+        ManagedCursorImpl cursor = (ManagedCursorImpl) subscription.getCursor();
+        long beforeReset = cursor.getCursorLedgerLastEntry();
+        assertThat(beforeReset).isNotNegative();
+
+        var gate = pulsarTestContexts.get(0).getMockBookKeeper().addEntryResponseGate();
+        try {
+            CompletableFuture<Void> reset = subscription.resetCursor(getPosition(ids.get(0)));
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> cursor.getCursorLedgerLastEntry() > beforeReset);
+            assertThat(txn.commit()).failsWithin(10, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class);
+            assertThat(reset).isNotDone();
+            gate.complete(null);
+            reset.get(10, TimeUnit.SECONDS);
+        } finally {
+            gate.complete(null);
+        }
+        assertEquals(receive(topic), List.of("m-0", "m-1", "m-2", "m-3"));
+        admin.topics().unload(topic);
+        assertEquals(receive(topic), List.of("m-0", "m-1", "m-2", "m-3"));
+    }
+
+    private static Position getPosition(MessageId messageId) {
+        MessageIdAdv id = (MessageIdAdv) messageId;
+        return PositionFactory.create(id.getLedgerId(), id.getEntryId());
+    }
+
+    @DataProvider
+    public Object[][] ackTypes() {
+        return new Object[][] {{AckType.Individual}, {AckType.Cumulative}};
+    }
+
+    /** The pending ack log still has the ack and the commit when the topic is loaded again. */
+    @Test(dataProvider = "ackTypes")
+    public void testReloadAfterReset(AckType ackType) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/reload-after-reset");
+        List<MessageId> ids = send(topic, "m-0", "m-1", "m-2", "m-3");
+        commit(topic, ackType, ids.get(1));
+        List<String> rest = ackType == AckType.Cumulative ? List.of("m-2", "m-3") : List.of("m-0", "m-2", "m-3");
+        assertEquals(receive(topic), rest);
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+        admin.topics().unload(topic);
+        assertEquals(receive(topic), List.of("m-0", "m-1", "m-2", "m-3"));
+
+        // Commits after the reset count
+        commit(topic, ackType, ids.get(1));
+        admin.topics().unload(topic);
+        assertEquals(receive(topic), rest);
+    }
+
+    /** The transaction acknowledges a message before the reset, and commits after it. */
+    @Test
+    public void testReloadAfterResetWithOpenTransaction() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/reload-after-reset-open");
+        List<MessageId> ids = send(topic, "m-0", "m-1", "m-2");
+        Transaction txn = getTxn();
+        acknowledge(topic, AckType.Individual, ids.get(1), txn);
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+        admin.topics().unload(topic);
+        assertEquals(receive(topic), List.of("m-0", "m-2"));
+        txn.commit().get();
+        admin.topics().unload(topic);
+        assertEquals(receive(topic), List.of("m-0", "m-2"));
+    }
+
+    @DataProvider
+    public Object[][] failedDeletions() {
+        return new Object[][] {{true, true}, {true, false}, {false, true}, {false, false}};
+    }
+
+    /** The deletion of a subscription deletes the pending ack log first, and then the cursor. */
+    @Test(dataProvider = "failedDeletions")
+    public void testResetAfterFailedDeletionOfSubscription(boolean logDeleted, boolean force) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/reset-after-failed-deletion");
+        List<MessageId> ids = send(topic, "m-0", "m-1", "m-2");
+        commit(topic, AckType.Individual, ids.get(1));
+        String cursorPath = TopicName.get(topic).getPersistenceNamingEncoding() + "/sub";
+        String logPath = TopicName.get(MLPendingAckStore.getTransactionPendingAckStoreSuffix(topic, "sub"))
+                .getPersistenceNamingEncoding();
+        pulsarTestContexts.get(0).getMockZooKeeper().failConditional(KeeperException.Code.BADVERSION,
+                (operation, path) -> operation == MockZooKeeper.Op.DELETE
+                        && path.equals("/managed-ledgers/" + (logDeleted ? cursorPath : logPath)));
+        assertThatThrownBy(() -> admin.topics().deleteSubscription(topic, "sub", force))
+                .isInstanceOf(PulsarAdminException.class);
+        assertEquals(admin.topics().getSubscriptions(topic), List.of("sub"));
+
+        if (!logDeleted) {
+            assertThatThrownBy(() -> admin.topics().resetCursor(topic, "sub", MessageId.earliest))
+                    .hasMessageContaining("The reset has changed nothing on subscription sub")
+                    .hasMessageContaining("The reset can be tried again after the topic has been unloaded");
+            admin.topics().unload(topic);
+        }
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+        assertEquals(receive(topic), List.of("m-0", "m-1", "m-2"));
+        admin.topics().unload(topic);
+        assertEquals(receive(topic), List.of("m-0", "m-1", "m-2"));
+    }
+
+    /** No log is created or opened for a subscription that never had transactional acks. */
+    @Test
+    public void testResetWithoutTransactionalAcks() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/reset-without-transactions");
+        send(topic, "m-0", "m-1");
+        assertEquals(receive(topic), List.of("m-0", "m-1"));
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+        assertEquals(receive(topic), List.of("m-0", "m-1"));
+
+        PersistentSubscription subscription = (PersistentSubscription) getPulsarServiceList().get(0).getBrokerService()
+                .getTopicIfExists(topic).get().orElseThrow().getSubscription("sub");
+        assertFalse(subscription.getPendingAckHandle().checkIfPendingAckStoreInit());
+        assertFalse(new MLPendingAckStoreProvider().checkInitializedBefore(subscription).get());
+    }
+
+    private List<MessageId> send(String topic, String... messages) throws Exception {
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, "sub", MessageId.earliest);
         @Cleanup
-        Consumer<byte[]> reconnected = builder.subscribe();
-        assertThat(List.of(reconnected.receive(10, TimeUnit.SECONDS).getMessageId(),
-                reconnected.receive(10, TimeUnit.SECONDS).getMessageId())).containsExactlyInAnyOrder(first, last);
-        assertNoMoreMessages(reconnected);
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        List<MessageId> ids = new ArrayList<>();
+        for (String message : messages) {
+            ids.add(producer.send(message));
+        }
+        return ids;
+    }
+
+    private void commit(String topic, AckType ackType, MessageId messageId) throws Exception {
+        Transaction txn = getTxn();
+        acknowledge(topic, ackType, messageId, txn);
+        txn.commit().get();
+    }
+
+    private void acknowledge(String topic, AckType ackType, MessageId messageId, Transaction txn) throws Exception {
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscribe();
+        if (ackType == AckType.Cumulative) {
+            consumer.acknowledgeCumulativeAsync(messageId, txn).get();
+        } else {
+            consumer.acknowledgeAsync(messageId, txn).get();
+        }
+    }
+
+    private List<String> receive(String topic) throws Exception {
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscribe();
+        List<String> received = new ArrayList<>();
+        Message<String> message;
+        while ((message = consumer.receive(2, TimeUnit.SECONDS)) != null) {
+            received.add(message.getValue());
+        }
+        return received;
     }
 
     /**
@@ -461,7 +679,9 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
 
             PendingAckHandle resettingHandle = mock(PendingAckHandle.class, delegatesTo(handle));
             doAnswer(invocation -> {
-                subscription.resetCursor(position).get(10, TimeUnit.SECONDS);
+                // Only these steps of the reset can run here: it also needs the thread that waits for the commit
+                subscription.getCursor().resetCursor(position);
+                handle.rebuildIndividualAckPositionsAfterReset();
                 handle.clearIndividualPosition(invocation.getArgument(0));
                 return null;
             }).when(resettingHandle).clearIndividualPosition(any());

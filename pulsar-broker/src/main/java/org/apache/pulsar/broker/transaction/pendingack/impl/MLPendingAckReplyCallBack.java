@@ -43,6 +43,7 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
     private final Logger log;
 
     private final PendingAckHandleImpl pendingAckHandle;
+    private boolean entriesBeforeCursorReset;
 
     public MLPendingAckReplyCallBack(PendingAckHandleImpl pendingAckHandle) {
         this.pendingAckHandle = pendingAckHandle;
@@ -58,6 +59,7 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
         try {
             pendingAckHandle.getInternalPinnedExecutor().execute(() -> {
                 log.info("Pending ack state reply success");
+                completeEntriesBeforeCursorReset();
                 pendingAckHandle.completeReplayOfIndividualAcks();
 
                 if (pendingAckHandle.changeToReadyState()) {
@@ -86,8 +88,26 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
         pendingAckHandle.exceptionHandleFuture(t);
     }
 
+    /**
+     * Called before the first entry after a reset, or at the end if no entry follows it. The later acks were checked
+     * with the state after the reset. Without entries from before a reset there is nothing to release, and the pending
+     * acks can have plain acks from before the log was created, which nothing else has.
+     */
+    private void completeEntriesBeforeCursorReset() {
+        if (entriesBeforeCursorReset) {
+            entriesBeforeCursorReset = false;
+            pendingAckHandle.markDeletedBeforeCursorReset = PositionFactory.EARLIEST;
+            pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
+        }
+    }
+
     @Override
-    public void handleMetadataEntry(PendingAckMetadataEntry pendingAckMetadataEntry) {
+    public void handleMetadataEntry(PendingAckMetadataEntry pendingAckMetadataEntry, boolean beforeCursorReset) {
+        if (beforeCursorReset) {
+            entriesBeforeCursorReset = true;
+        } else {
+            completeEntriesBeforeCursorReset();
+        }
         TxnID txnID = new TxnID(pendingAckMetadataEntry.getTxnidMostBits(),
                 pendingAckMetadataEntry.getTxnidLeastBits());
         AckType ackType = pendingAckMetadataEntry.getAckType();
@@ -96,7 +116,11 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
                 pendingAckHandle.handleAbort(txnID, ackType);
                 break;
             case COMMIT:
-                pendingAckHandle.handleCommit(txnID, ackType, Collections.emptyMap());
+                if (beforeCursorReset) {
+                    pendingAckHandle.handleCommitBeforeCursorReset(txnID, ackType);
+                } else {
+                    pendingAckHandle.handleCommit(txnID, ackType, Collections.emptyMap());
+                }
                 break;
             case ACK:
                 if (ackType == AckType.Cumulative) {

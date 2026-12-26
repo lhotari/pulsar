@@ -304,6 +304,128 @@ public class PendingAckReplayCompatibilityTest {
         acknowledge(ackType, TXN3, conflictingAcks).get(10, TimeUnit.SECONDS);
     }
 
+    @DataProvider
+    public Object[][] cumulativeAcksBeforeCursorReset() {
+        return new Object[][] {
+                // The first number is the entry that transaction 1 acknowledges and commits
+                {"rejected after the commit", List.of(List.of(1, 5), List.of(2, 5)), false},
+                {"rejected because of an ack without a transaction", List.of(List.of(2, 3), List.of(1, 5)), false},
+                {"pending", List.of(List.of(1, 5), List.of(2, 6)), true}
+        };
+    }
+
+    /** Older versions wrote records of rejected cumulative acks, and no mark for them if they were the only acks. */
+    @Test(dataProvider = "cumulativeAcksBeforeCursorReset")
+    public void testCumulativeAckBeforeCursorReset(String name, List<List<Integer>> acks, boolean pending)
+            throws Exception {
+        for (List<Integer> ack : acks) {
+            TxnID txn = new TxnID(0, ack.get(0));
+            log.appendCumulativeAck(txn, PositionFactory.create(3, ack.get(1)));
+        }
+        log.appendCommitMark(TXN1, AckType.Cumulative);
+        if (acks.get(0).get(0) == 1) {
+            // The other ack came after the commit
+            log.records.add(1, log.records.remove(2));
+        }
+        log.saveCursorReset();
+        load();
+
+        CompletableFuture<Void> ack = handle.cumulativeAcknowledgeMessage(TXN3, List.of(PositionFactory.create(3, 1)));
+        if (pending) {
+            assertThatThrownBy(() -> ack.get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(
+                    TransactionConflictException.class);
+        } else {
+            ack.get(10, TimeUnit.SECONDS);
+        }
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    /** Messages that were acknowledged before the reset can be acknowledged again after it. */
+    @Test
+    public void testCumulativeAckAfterCursorReset() throws Exception {
+        log.appendCumulativeAck(TXN1, PositionFactory.create(3, 5));
+        log.appendCommitMark(TXN1, AckType.Cumulative);
+        log.saveCursorReset();
+        log.appendCumulativeAck(TXN2, PositionFactory.create(3, 2));
+        load();
+        assertThatThrownBy(() -> handle.cumulativeAcknowledgeMessage(TXN3, List.of(PositionFactory.create(3, 1)))
+                .get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(TransactionConflictException.class);
+        handle.commitTxn(TXN2, Map.of(), 0).get(10, TimeUnit.SECONDS);
+        verify(subscription).acknowledgeMessageAsync(eq(List.of(PositionFactory.create(3, 2))),
+                eq(AckType.Cumulative), any());
+    }
+
+    /** The commit is only released, and that also has to work for the acks of clients that send no batch size. */
+    @Test
+    public void testPartOfBatchWithoutBatchSizeBeforeCursorReset() throws Exception {
+        log.appendIndividualAck(TXN1, List.of(part(0, 0b101)));
+        log.appendCommitMark(TXN1, AckType.Individual);
+        log.saveCursorReset();
+        load();
+        assertThat(pending()).isEmpty();
+        accept(TXN2, part(3, 0b101));
+    }
+
+    @DataProvider
+    public Object[][] logsWithCursorReset() {
+        // Whether the cursor keeps batch index acks, and whether the log has an entry after the reset
+        return new Object[][] {{true, true}, {true, false}, {false, true}, {false, false}};
+    }
+
+    /** As in the broker that did the reset, only the acks of the open transactions are left. */
+    @Test(dataProvider = "logsWithCursorReset")
+    public void testPartsOfBatchAfterCursorReset(boolean batchIndexAcks, boolean laterEntry) throws Exception {
+        log.appendIndividualAck(TXN1, List.of(part(0, 0b101)));
+        log.appendCommitMark(TXN1, AckType.Individual);
+        log.appendIndividualAck(TXN2, List.of(part(3, 0b110)));
+        log.saveCursorReset();
+        if (laterEntry) {
+            log.appendIndividualAck(TXN3, List.of(Y));
+        }
+        cursorKeepsBatchIndexAcks(batchIndexAcks);
+        load();
+        assertThat(pending().get(BATCH)).isEqualTo("[6]");
+    }
+
+    /** The reset releases what is left of aborted and committed acks without a batch size, before the later acks. */
+    @Test
+    public void testAckOfWholeBatchAfterCursorReset() throws Exception {
+        log.appendIndividualAck(TXN1, List.of(part(0, 0b101)));
+        log.appendCommitMark(TXN1, AckType.Individual);
+        log.appendIndividualAck(TXN2, List.of(part(0, 0b110)));
+        log.appendAbortMark(TXN2, AckType.Individual);
+        log.saveCursorReset();
+        log.appendIndividualAck(TXN3, List.of(MutablePair.of(BATCH, 3), Y));
+        load();
+        assertThat(commit(TXN3)).containsOnlyKeys(BATCH, Y.left);
+    }
+
+    /**
+     * A known limit: the replay takes the ack of transaction 2 for one that was rejected because of transaction 1. The
+     * messages are delivered again, although transaction 2 commits.
+     */
+    @Test
+    public void testCumulativeAckBetweenTwoCursorResets() throws Exception {
+        log.appendCumulativeAck(TXN1, PositionFactory.create(3, 5));
+        log.appendCommitMark(TXN1, AckType.Cumulative);
+        log.saveCursorReset();
+        log.appendCumulativeAck(TXN2, PositionFactory.create(3, 3));
+        log.saveCursorReset();
+        load();
+        handle.commitTxn(TXN2, Map.of(), 0).get(10, TimeUnit.SECONDS);
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    /** After the commit of a part of a batch, the rest of the batch can still be acknowledged. */
+    @Test
+    public void testPartOfBatchBeforeCursorReset() {
+        handle.handleCumulativeAckRecover(TXN1, part(3, 0b110).left);
+        handle.handleCommitBeforeCursorReset(TXN1, AckType.Cumulative);
+        handle.handleCumulativeAckRecover(TXN2, part(3, 0b100).left);
+        assertThatThrownBy(() -> handle.cumulativeAcknowledgeMessage(TXN3, List.of(Y.left)).get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TransactionConflictException.class);
+    }
+
     private CompletableFuture<Void> acknowledge(AckType ackType, TxnID txn,
                                                 List<MutablePair<Position, Integer>> acks) {
         return ackType == AckType.Cumulative ? handle.cumulativeAcknowledgeMessage(txn, List.of(acks.get(0).left))

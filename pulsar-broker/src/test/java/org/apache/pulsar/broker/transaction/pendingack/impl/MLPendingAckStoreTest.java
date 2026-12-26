@@ -18,10 +18,12 @@
  */
 package org.apache.pulsar.broker.transaction.pendingack.impl;
 
+import static org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore.CURSOR_RESET_PROPERTY;
 import static org.apache.pulsar.transaction.coordinator.impl.TxnLogBufferedWriter.BATCHED_ENTRY_DATA_PREFIX_MAGIC_NUMBER;
 import static org.apache.pulsar.transaction.coordinator.impl.TxnLogBufferedWriter.BATCHED_ENTRY_DATA_PREFIX_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.same;
@@ -41,6 +43,7 @@ import io.netty.util.TimerTask;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -55,6 +58,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -67,6 +71,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -341,6 +346,58 @@ public class MLPendingAckStoreTest extends TransactionTestBase {
                 second.release();
             }
         }
+    }
+
+    /** A reset is saved before and after it, so that a commit in between isn't applied either. */
+    @Test
+    public void testReplayAfterCommitDuringCursorReset() throws Exception {
+        List<MutablePair<Position, Integer>> first = List.of(MutablePair.of(PositionFactory.create(1, 1), 0));
+        List<MutablePair<Position, Integer>> second = List.of(MutablePair.of(PositionFactory.create(1, 2), 0));
+        MLPendingAckStore store = createPendingAckStore(new TxnLogBufferedWriterConfig());
+        store.appendIndividualAck(new TxnID(0, 1), first).get(10, TimeUnit.SECONDS);
+        store.saveCursorReset().get(10, TimeUnit.SECONDS);
+        store.appendCommitMark(new TxnID(0, 1), CommandAck.AckType.Individual).get(10, TimeUnit.SECONDS);
+        store.saveCursorReset().get(10, TimeUnit.SECONDS);
+        store.appendIndividualAck(new TxnID(0, 2), second).get(10, TimeUnit.SECONDS);
+        store.appendCommitMark(new TxnID(0, 2), CommandAck.AckType.Individual).get(10, TimeUnit.SECONDS);
+        closePendingAckStoreWithRetry(store);
+
+        MLPendingAckStore reopened = createPendingAckStore(new TxnLogBufferedWriterConfig());
+        List<String> replayed = new ArrayList<>();
+        PendingAckReplyCallBack callback = mock(PendingAckReplyCallBack.class);
+        doAnswer(invocation -> {
+            PendingAckMetadataEntry entry = invocation.getArgument(0);
+            return replayed.add(entry.getTxnidLeastBits() + " " + entry.getPendingAckOp()
+                    + (invocation.<Boolean>getArgument(1) ? " before the reset" : ""));
+        }).when(callback).handleMetadataEntry(any(), anyBoolean());
+        reopened.new PendingAckReplay(callback, internalPinnedExecutor).run();
+        verify(callback).replayComplete();
+        assertThat(replayed).containsExactly("1 ACK before the reset", "1 COMMIT before the reset", "2 ACK",
+                "2 COMMIT");
+        closePendingAckStoreWithRetry(reopened);
+    }
+
+    /** A broker that lost the topic without noticing it can still write its older position. */
+    @Test
+    public void testSaveCursorResetKeepsGreaterPosition() {
+        ManagedCursor cursor = createReplayCursorMock();
+        AtomicReference<Map<String, String>> properties = new AtomicReference<>(Map.of("other", "value"));
+        doAnswer(invocation -> {
+            Function<Map<String, String>, Map<String, String>> update = invocation.getArgument(0);
+            properties.set(update.apply(new HashMap<>(properties.get())));
+            return CompletableFuture.completedFuture(null);
+        }).when(cursor).updateCursorProperties(any());
+        MLPendingAckStore pendingAckStore = createPendingAckStoreForReplay(cursor);
+        Position last = pendingAckStore.getManagedLedger().join().getLastConfirmedEntry();
+        String saved = last.getLedgerId() + ":" + last.getEntryId();
+
+        assertThat(pendingAckStore.saveCursorReset()).isCompleted();
+        assertThat(properties.get()).containsOnly(Map.entry("other", "value"), Map.entry(CURSOR_RESET_PROPERTY, saved));
+
+        String greater = last.getLedgerId() + 1 + ":0";
+        properties.set(Map.of(CURSOR_RESET_PROPERTY, greater));
+        assertThat(pendingAckStore.saveCursorReset()).isCompleted();
+        assertThat(properties.get()).containsOnly(Map.entry(CURSOR_RESET_PROPERTY, greater));
     }
 
     private MLPendingAckStore createPendingAckStoreForReplay(ManagedCursor cursor) {
