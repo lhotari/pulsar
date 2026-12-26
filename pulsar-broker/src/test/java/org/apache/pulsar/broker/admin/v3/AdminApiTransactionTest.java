@@ -245,7 +245,9 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         return new Object[][] {
                 {false, false, "Ready"},
                 {true, true, "Ready"},
-                // The single-snapshot reader cannot recover a segmented snapshot.
+                // A topic with a segmented snapshot keeps using it after the setting is switched off.
+                {true, false, "Ready"},
+                // The snapshot is removed before the topic is loaded again.
                 {true, false, "NoSnapshot"}
         };
     }
@@ -270,6 +272,12 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
                     .getTransactionStatus(messageLedgerId), TransactionStatus.ABORTED);
         }
         admin.topics().unload(topic);
+        if (expectedState.equals("NoSnapshot")) {
+            var writer = pulsar.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotIndexService()
+                    .getReferenceWriter(TopicName.get(topic).getNamespaceObject());
+            writer.getFuture().get().writeAsync(topic, null).get();
+            writer.release();
+        }
         pulsar.getConfig().setTransactionBufferSegmentedSnapshotEnabled(segmentedSnapshotOnReload);
 
         // Hold the namespace's snapshot reader until the reloaded topic has served an admin request.

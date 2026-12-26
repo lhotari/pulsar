@@ -127,20 +127,32 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
      */
     private volatile boolean appendsQueued;
 
-    private static AbortedTxnProcessor createSnapshotProcessor(PersistentTopic topic) {
-        return topic.getBrokerService().getPulsar().getConfiguration().isTransactionBufferSegmentedSnapshotEnabled()
-                ? new SnapshotSegmentAbortedTxnProcessorImpl(topic)
-                : new SingleSnapshotAbortedTxnProcessorImpl(topic);
-    }
-
+    /**
+     * A topic that can have a segmented snapshot keeps using them after they have been switched off. The recovery from
+     * a single snapshot wouldn't find its open and aborted transactions.
+     */
     private static AbortedTxnProcessor.SnapshotType determineSnapshotType(PersistentTopic topic) {
-        return topic.getBrokerService().getPulsar().getConfiguration().isTransactionBufferSegmentedSnapshotEnabled()
-                ? AbortedTxnProcessor.SnapshotType.Segment
-                : AbortedTxnProcessor.SnapshotType.Single;
+        if (topic.getBrokerService().getPulsar().getConfiguration().isTransactionBufferSegmentedSnapshotEnabled()) {
+            return AbortedTxnProcessor.SnapshotType.Segment;
+        }
+        if (SnapshotSegmentAbortedTxnProcessorImpl.canHaveSegmentedSnapshot(topic)) {
+            LOG.info()
+                    .attr("topic", topic.getName())
+                    .log("The topic keeps using segmented transaction buffer snapshots, although they are disabled,"
+                            + " since it has used them before");
+            return AbortedTxnProcessor.SnapshotType.Segment;
+        }
+        return AbortedTxnProcessor.SnapshotType.Single;
     }
 
     public TopicTransactionBuffer(PersistentTopic topic) {
-        this(topic, createSnapshotProcessor(topic), determineSnapshotType(topic));
+        this(topic, determineSnapshotType(topic));
+    }
+
+    private TopicTransactionBuffer(PersistentTopic topic, AbortedTxnProcessor.SnapshotType snapshotType) {
+        this(topic, snapshotType == AbortedTxnProcessor.SnapshotType.Segment
+                ? new SnapshotSegmentAbortedTxnProcessorImpl(topic)
+                : new SingleSnapshotAbortedTxnProcessorImpl(topic), snapshotType);
     }
 
     @VisibleForTesting

@@ -38,6 +38,7 @@ import java.lang.management.ThreadInfo;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -178,6 +179,8 @@ public class SnapshotSegmentAbortedTxnProcessorStatsTest {
             when(topic.getManagedLedger()).thenReturn(managedLedger);
             when(managedLedger.getConfig()).thenReturn(new ManagedLedgerConfig());
             when(managedLedger.getLedgersInfo()).thenReturn(new TreeMap<>());
+            when(managedLedger.getProperties()).thenReturn(Map.of(
+                    SnapshotSegmentAbortedTxnProcessorImpl.SEGMENTED_SNAPSHOT_PROPERTY_NAME, "true"));
             ManagedLedgerFactory managedLedgerFactory = mock(ManagedLedgerFactory.class);
             ReadOnlyManagedLedger readOnlyManagedLedger = mock(ReadOnlyManagedLedger.class);
             when(brokerService.fetchPartitionedTopicMetadataAsync(any()))

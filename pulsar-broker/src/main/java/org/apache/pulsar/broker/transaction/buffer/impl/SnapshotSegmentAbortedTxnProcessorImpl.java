@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.transaction.buffer.impl;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -156,6 +157,14 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
 
     private static final String SNAPSHOT_PREFIX = "multiple-";
 
+    /**
+     * The property of a topic's managed ledger that tells that the topic can have a segmented snapshot. It is stored
+     * before the first index of a snapshot and before a recovery from a snapshot ends. It tells a later load where to
+     * look when segmented snapshots have been switched off.
+     */
+    @VisibleForTesting
+    public static final String SEGMENTED_SNAPSHOT_PROPERTY_NAME = "pulsar.transaction.buffer.segmented.snapshot";
+
     public SnapshotSegmentAbortedTxnProcessorImpl(PersistentTopic topic) {
         super(topic.getBrokerService().getPulsar().getTransactionSnapshotRecoverExecutorProvider()
                 .chooseThread(TopicName.get(topic.getName()).getNamespace()));
@@ -235,6 +244,45 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         }
     }
 
+    static boolean canHaveSegmentedSnapshot(PersistentTopic topic) {
+        return topic.getManagedLedger().getProperties().containsKey(SEGMENTED_SNAPSHOT_PROPERTY_NAME);
+    }
+
+    /**
+     * A topic that has recovered from a snapshot has the property. It can then only be missing at a topic's first
+     * snapshot, which is stored before the first message of a transaction.
+     *
+     * <p>If the property can't be stored, the topic is loaded again. The end of a transaction that waits for this load
+     * has to be tried again then, so the coordinator needs an error that tells so.
+     */
+    private void waitForSegmentedSnapshotProperty() throws Exception {
+        try {
+            wait(storeSegmentedSnapshotProperty(), "store that the topic can have a segmented snapshot");
+        } catch (CompletionException e) {
+            throw new BrokerServiceException.ServiceUnitNotReadyException(e.getMessage(), e.getCause());
+        }
+    }
+
+    private CompletableFuture<Void> storeSegmentedSnapshotProperty() {
+        if (canHaveSegmentedSnapshot(topic)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        topic.getManagedLedger().asyncSetProperty(SEGMENTED_SNAPSHOT_PROPERTY_NAME, "true",
+                new AsyncCallbacks.UpdatePropertiesCallback() {
+                    @Override
+                    public void updatePropertiesComplete(Map<String, String> properties, Object ctx) {
+                        future.complete(null);
+                    }
+
+                    @Override
+                    public void updatePropertiesFailed(ManagedLedgerException exception, Object ctx) {
+                        future.completeExceptionally(exception);
+                    }
+                }, null);
+        return future;
+    }
+
     private String buildKey(long sequenceId) {
         return SNAPSHOT_PREFIX + sequenceId + "-" + this.topic.getName();
     }
@@ -261,6 +309,11 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         if (indexes == null) {
             // Try recovering from the old format snapshot
             return recoverOldSnapshot(executor);
+        }
+        // The snapshot can be from a broker that didn't store the property. Reading the segments can write the index.
+        waitForSegmentedSnapshotProperty();
+        if (isClosed()) {
+            return null;
         }
         final var snapshot = indexes.getSnapshot();
         final var startReadCursorPosition = PositionFactory.create(snapshot.getMaxReadPositionLedgerId(),
@@ -426,6 +479,11 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         final var snapshot = pulsar.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotService()
                 .getTableView(executor).readLatest(topic.getName());
         if (isClosed() || snapshot == null) {
+            return null;
+        }
+        // The topic can use transactions now without an index, so its first index can be written much later
+        waitForSegmentedSnapshotProperty();
+        if (isClosed()) {
             return null;
         }
         handleOldSnapshot(snapshot);
@@ -819,14 +877,15 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
 
         private CompletableFuture<Void> updateSnapshotIndex(TransactionBufferSnapshotIndexesMetadata snapshotSegment) {
             TransactionBufferSnapshotIndexes snapshotIndexes = new TransactionBufferSnapshotIndexes();
-            CompletableFuture<Void> res = snapshotIndexWriter.getFuture()
-                    .thenCompose((indexesWriter) -> {
-                        snapshotIndexes.setIndexList(indexes.values().stream().toList());
-                        snapshotIndexes.setSnapshot(snapshotSegment);
-                        snapshotIndexes.setTopicName(topic.getName());
-                        return indexesWriter.writeAsync(topic.getName(), snapshotIndexes)
-                                .thenCompose(messageId -> CompletableFuture.completedFuture(null));
-                    });
+            // Before the property is stored, which can complete in another thread
+            snapshotIndexes.setIndexList(indexes.values().stream().toList());
+            snapshotIndexes.setSnapshot(snapshotSegment);
+            snapshotIndexes.setTopicName(topic.getName());
+            // Without the property, a load wouldn't find the index after segmented snapshots have been switched off
+            CompletableFuture<Void> res = storeSegmentedSnapshotProperty()
+                    .thenCompose(__ -> snapshotIndexWriter.getFuture())
+                    .thenCompose((indexesWriter) -> indexesWriter.writeAsync(topic.getName(), snapshotIndexes)
+                            .thenCompose(messageId -> CompletableFuture.completedFuture(null)));
             res.thenRun(() -> lastSnapshotTimestamps = System.currentTimeMillis()).exceptionally(e -> {
                 log.error()
                         .attr("topic", snapshotIndexes.getTopicName())
