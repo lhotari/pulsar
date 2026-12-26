@@ -169,6 +169,23 @@ public class DeleteTopicWithFencedLedgerTest extends BrokerTestBase {
         assertDeletedByInactiveTopicCheck(topic);
     }
 
+    /** Only a topic that its deletion has closed is loaded again, not one that is closed for another reason. */
+    @Test(timeOut = 60_000)
+    public void testInactiveTopicCheckDoesNotLoadClosedTopicAgain() throws Exception {
+        String topic = newTopic("prop/ns-abc");
+        load(topic, true).setFenced();
+        PersistentTopic persistentTopic = loaded(topic);
+        persistentTopic.getInactiveTopicPolicies().setMaxInactiveDurationSeconds(0);
+        persistentTopic.close().get(10, TimeUnit.SECONDS);
+
+        persistentTopic.checkGC();
+
+        // Longer than the delay of the second attempt to load a topic.
+        Awaitility.await().during(Duration.ofSeconds(3)).atMost(TIMEOUT).untilAsserted(() ->
+                assertThat(pulsar.getBrokerService().getTopics()).doesNotContainKey(topic));
+        assertThat(managedLedgerExists(topic)).isTrue();
+    }
+
     @Test(timeOut = 120_000)
     public void testInactivePartitionIsDeletedWithPartitionedMetadata() throws Exception {
         String topic = "persistent://prop/ns-abc/delete-fenced-" + UUID.randomUUID();

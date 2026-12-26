@@ -1789,7 +1789,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     /**
-     * Delete the managed ledger associated with this topic.
+     * Delete the managed ledger associated with this topic. If the managed ledger is fenced, this only closes the topic
+     * and fails with a {@link TopicFencedException}; use {@link BrokerService#deleteTopic(String, boolean)}, which then
+     * deletes the topic if this broker still owns it.
      *
      * @return Completable future indicating completion of delete operation Completed exceptionally with:
      *         IllegalStateException if topic is still active ManagedLedgerException if ledger delete operation fails
@@ -4237,7 +4239,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         CompletableFuture.delayedExecutor(1, SECONDS, brokerService.executor()))
                         .thenCompose(Function.identity())))
                 .exceptionally(ex -> {
-                    log.warn().exception(ex).log("Failed to load the topic again to delete it, its data stays");
+                    log.warn().exception(ex).log("Failed to close the topic and load it again to delete it");
                     return null;
                 });
     }
