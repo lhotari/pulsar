@@ -124,6 +124,7 @@ dependencies {
     testImplementation(testJar(":pulsar-broker-common"))
     testImplementation(testJar(":managed-ledger"))
     testImplementation(testJar(":pulsar-metadata"))
+    testImplementation(project(":pulsar-package-management:pulsar-package-bookkeeper-storage"))
     testImplementation(testJar(":pulsar-package-management:pulsar-package-core"))
     testImplementation(libs.bookkeeper.common) { artifact { classifier = "tests" } }
     testImplementation(libs.zookeeper) { artifact { classifier = "tests" } }

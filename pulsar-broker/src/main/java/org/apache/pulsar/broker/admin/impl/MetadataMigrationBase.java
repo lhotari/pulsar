@@ -53,10 +53,28 @@ public class MetadataMigrationBase extends AdminResource {
     /** How long the answer to a write that starts a migration just in time can take. */
     private static final int START_CONFIRMATION_SECONDS = 5;
 
+    private static final String BOOKKEEPER_PACKAGES_STORAGE_PROVIDER =
+            "org.apache.pulsar.packages.management.storage.bookkeeper.BookKeeperPackagesStorageProvider";
+
     private boolean usesOtherBookKeeperDriver() {
         return pulsar().getManagedLedgerStorage().getDefaultStorageClass()
                 instanceof BookkeeperManagedLedgerStorageClass storage
                 && !(storage.getBookKeeperClient().getMetadataClientDriver() instanceof PulsarMetadataClientDriver);
+    }
+
+    /** Not a reason to refuse: other brokers and separate function workers can have other settings. */
+    private void warnIfPackagesUseBookKeeper() {
+        boolean functions = pulsar().getWorkerConfig()
+                .filter(worker -> !worker.isFunctionsWorkerEnablePackageManagement()).isPresent();
+        boolean packages = config().isEnablePackagesManagement() && BOOKKEEPER_PACKAGES_STORAGE_PROVIDER
+                .equals(config().getPackagesManagementStorageProvider());
+        if (functions || packages) {
+            log.warn().attr("functionPackages", functions).attr("packageManagement", packages)
+                    .log("This broker stores packages in BookKeeper, which isn't supported with a metadata migration."
+                            + " A package that is stored after the migration, while brokers and function workers still"
+                            + " use the ZooKeeper URL, is lost without an error. Once they use the target URL, storing"
+                            + " a package in BookKeeper fails. Don't store packages until they use another storage");
+        }
     }
 
     @GET
@@ -97,7 +115,8 @@ public class MetadataMigrationBase extends AdminResource {
             @ApiResponse(responseCode = "204", description = "Migration started successfully"),
             @ApiResponse(responseCode = "400", description = "Invalid target URL"),
             @ApiResponse(responseCode = "409", description = "Migration already in progress or completed, the "
-                    + "last one failed and the state wasn't set back, the target isn't empty, or a bookie or "
+                    + "last one failed and the state wasn't set back, the target isn't empty, packages are "
+                    + "stored in BookKeeper, or a bookie or "
                     + "the BookKeeper client of this broker doesn't use Pulsar's metadata driver"),
             @ApiResponse(responseCode = "500", description = "Internal server error"),
             @ApiResponse(responseCode = "504", description = "The migration wasn't started in time, or the "
@@ -130,6 +149,7 @@ public class MetadataMigrationBase extends AdminResource {
                          MigrationCoordinator.withStartTimeout(store, targetUrl, startTimeout,
                                  usesOtherBookKeeperDriver())) {
                 log.info().attr("targetUrl", targetUrl).log("Starting metadata migration");
+                warnIfPackagesUseBookKeeper();
                 coordinator.startMigration(() -> started.complete(null));
                 log.info("Metadata migration completed successfully");
             } catch (MigrationCoordinator.MigrationRefusedException e) {
