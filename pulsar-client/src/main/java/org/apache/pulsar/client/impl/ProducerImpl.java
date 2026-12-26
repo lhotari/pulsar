@@ -189,8 +189,11 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
     private final ConnectionHandler connectionHandler;
 
+    private static final long FAILED_BATCH_RETRY_DELAY_MICROS = TimeUnit.MILLISECONDS.toMicros(100);
+
     // A batch flush task is scheduled when one of the following is true:
     // - A message is added to a message batch without also triggering a flush for that batch.
+    // - The build of a batch failed, and the batch is kept for a retry.
     // - A batch flush task executes with messages in the batchMessageContainer, thus actually triggering messages.
     // - A message was sent more recently than the configured BatchingMaxPublishDelayMicros. In this case, the task is
     //   scheduled to run BatchingMaxPublishDelayMicros after the most recent send time.
@@ -3056,6 +3059,11 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         .log("Failed to create batch message for sending."
                                 + " Batch payloads have been reset and messages"
                                 + " will be retried in subsequent batches.");
+                // Not after the publish delay, which can be very short: what made the build fail can last
+                if (batchFlushTask == null && getState() == State.Ready) {
+                    scheduleBatchFlushTask(
+                            Math.max(conf.getBatchingMaxPublishDelayMicros(), FAILED_BATCH_RETRY_DELAY_MICROS));
+                }
             } finally {
                 if (shouldScheduleNextBatchFlush) {
                     maybeScheduleBatchFlushTask();
