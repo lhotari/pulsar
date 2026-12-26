@@ -24,6 +24,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
@@ -45,6 +47,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -800,9 +803,13 @@ public class MetadataTransactionBufferTest {
         assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 21))).isFalse();
     }
 
-    /** The other apply doesn't know the entry, so it stores a lower position. */
+    /**
+     * The abort is applied, a message is refused, and then another lookup finds the abort too. It must not store the
+     * abort with a lower position, and must not delete the operation records: after a crash, nothing else would tell
+     * the next owner that the append in progress was aborted.
+     */
     @Test
-    public void abortedRecordOfAnotherApplyIsNotPrunedWhileTheAbortWaitsForAnEntry() throws Exception {
+    public void laterLookupDoesNotStoreTheAbortWhileItWaitsForAnEntry() throws Exception {
         TxnID txnId = new TxnID(1, 1);
         String key = TxnIds.toKey(txnId);
         createOpenHeader(txnId);
@@ -825,14 +832,19 @@ public class MetadataTransactionBufferTest {
         txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, TxnState.ABORTED)).get();
         Awaitility.await().untilAsserted(() -> assertThat(reads).hasSize(2));
         doAnswer(inv -> txnStore.getHeader(key)).when(spyStore).getHeader(key);
-        // The first apply waits for the entry. A refused append lets the second one find the txn again.
+        // The first apply waits for the entry. The second one comes after it, and after a refused append.
         reads.get(0).complete(null);
         Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnAborted(txnId, null)).isTrue());
         assertThat(tb.appendBufferToTxn(txnId, 1, payload("b"))).failsWithin(Duration.ofSeconds(10));
         reads.get(1).complete(null);
-        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow()
-                .value()).isEqualTo(new AbortedTxnRecord(5, 0)));
-        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+        // Applied after it
+        TxnID later = new TxnID(1, 2);
+        createOpenHeader(later);
+        appendAndAwaitSubmission(tb, later, new ArrayList<>(), submitted);
+        endAndPublishEvent(later, TxnState.COMMITTED);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(TxnIds.toKey(later))).isEmpty());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isEmpty();
+        assertThat(opRecords(key)).isNotEmpty();
         when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
 
         tb.pruneTrimmedAbortedTxns().get();
@@ -1523,6 +1535,93 @@ public class MetadataTransactionBufferTest {
     private Position storedWatermark() throws Exception {
         SegmentWatermark stored = txnStore.getSegmentWatermark(SEGMENT).get().orElseThrow().value();
         return PositionFactory.create(stored.ledgerId(), stored.entryId());
+    }
+
+    /** The first two messages read the header at once, and one of the reads ends after the abort was applied. */
+    @Test
+    public void lateHeaderReadDoesNotStoreTheAbortWhileItWaitsForAnEntry() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(spyStore);
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        List<CompletableFuture<Void>> reads = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            CompletableFuture<Void> release = new CompletableFuture<>();
+            reads.add(release);
+            return txnStore.getHeader(key).thenCombine(release, (header, __) -> header);
+        }).when(spyStore).getHeader(key);
+        CompletableFuture<Position> first = tb.appendBufferToTxn(txnId, 0, payload("a"));
+        CompletableFuture<Position> second = tb.appendBufferToTxn(txnId, 1, payload("b"));
+        Awaitility.await().untilAsserted(() -> assertThat(reads).hasSize(2));
+        doAnswer(inv -> txnStore.getHeader(key)).when(spyStore).getHeader(key);
+        reads.get(0).complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(submitted).hasSize(1));
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnAborted(txnId, null)).isTrue());
+
+        reads.get(1).complete(null);
+
+        assertThat(second).failsWithin(Duration.ofSeconds(10)).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        assertThat(submitted).hasSize(1);
+        assertThat(tb.trackedTxnCount()).isZero();
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isEmpty();
+        assertThat(opRecords(key)).isNotEmpty();
+        confirm(submitted.get(0), 21);
+        assertThat(first.get()).isEqualTo(PositionFactory.create(10, 21));
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow()
+                .value()).isEqualTo(new AbortedTxnRecord(10, 21)));
+    }
+
+    @Test(dataProvider = "outcomes")
+    public void refusedMessageOfAnEndedTxnLeavesNoEntry(TxnState outcome) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        MetadataTransactionBuffer tb = newBuffer(txnStore);
+        endAndPublishEvent(txnId, outcome);
+
+        assertThatThrownBy(() -> tb.appendBufferToTxn(txnId, 0, payload("a")).get())
+                .hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+
+        assertThat(tb.trackedTxnCount()).isZero();
+    }
+
+    /** Another transaction ends while the first operation record is on its way for so long that the header is gone. */
+    @Test
+    public void txnWithoutStoredOpRecordIsNotTakenForCommittedWhenItsHeaderIsGone() throws Exception {
+        CompletableFuture<Void> releaseOp = new CompletableFuture<>();
+        TxnMetadataStore holdingStore = spy(txnStore);
+        doAnswer(inv -> releaseOp.thenCompose(__ -> txnStore.appendOp(inv.getArgument(0), inv.getArgument(1))))
+                .when(holdingStore).appendOp(any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, holdingStore);
+        tb.checkIfTBRecoverCompletely().get();
+        TxnID late = new TxnID(1, 1);
+        createOpenHeader(late);
+        CompletableFuture<Position> append = tb.appendBufferToTxn(late, 0, payload("a"));
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isOne());
+        abortTxn(late);
+        String key = TxnIds.toKey(late);
+        txnStore.deleteHeader(key, txnStore.getHeader(key).get().orElseThrow().version()).get();
+        clearInvocations(holdingStore);
+
+        // The end of another transaction on the segment
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent("1-2", TxnState.COMMITTED)).get();
+        verify(holdingStore, after(500).never()).getHeader(key);
+        assertThat(tb.getCommittedTxnCount()).isZero();
+
+        releaseOp.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getAbortedTxnCount()).isOne());
+        assertThat(append).isCompleted();
+        assertThat(tb.isTxnAborted(late, append.get())).isTrue();
+        assertThat(tb.getCommittedTxnCount()).isZero();
+    }
+
+    private MetadataTransactionBuffer newBuffer(TxnMetadataStore metadata) throws Exception {
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, metadata);
+        tb.checkIfTBRecoverCompletely().get();
+        return tb;
     }
 
     /** The ledger's appends of transactions from now on complete only when the test completes them. */
