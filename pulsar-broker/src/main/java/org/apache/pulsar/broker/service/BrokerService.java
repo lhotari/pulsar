@@ -5597,6 +5597,7 @@ public class BrokerService implements Closeable {
             long segmentId = SegmentTopicName.getSegmentId(topicName);
             return scalableResources.getScalableTopicMetadataAsync(parent)
                     .thenApply(optMd -> optMd
+                            .filter(md -> !md.isDeleted())
                             .map(md -> md.getSegments().get(segmentId))
                             .map(seg -> seg.isActive())
                             .orElse(false));

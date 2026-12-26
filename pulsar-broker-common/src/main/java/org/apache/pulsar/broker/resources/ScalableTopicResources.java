@@ -25,6 +25,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -606,6 +607,22 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
         // subscriptions (and their consumer registrations), and the per-segment load
         // records — all of which must go with the topic.
         return getStore().deleteRecursive(topicPath(tn));
+    }
+
+    /**
+     * Delete a topic that is marked as deleted, unless its record has been deleted or replaced by the one of another
+     * topic with that name since {@code incarnationId} was read. The record is first emptied, which fails if it has
+     * changed meanwhile, and then deleted like any node with no record. So the record of a new topic stays.
+     */
+    public CompletableFuture<Void> deleteMarkedScalableTopicAsync(TopicName tn, String incarnationId) {
+        String path = topicPath(tn);
+        return getCache().getWithStats(path).thenCompose(record -> record
+                .filter(r -> r.getValue().isDeleted()
+                        && Objects.equals(r.getValue().getIncarnationId(), incarnationId))
+                .map(r -> getStore().put(path, new byte[0], Optional.of(r.getStat().getVersion()))
+                        .thenCompose(__ -> deleteScalableTopicWithoutRecordAsync(tn))
+                        .<Void>thenApply(__ -> null))
+                .orElseGet(() -> CompletableFuture.completedFuture(null)));
     }
 
     /**
