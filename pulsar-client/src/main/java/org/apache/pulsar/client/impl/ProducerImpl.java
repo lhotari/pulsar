@@ -189,8 +189,11 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
     private final ConnectionHandler connectionHandler;
 
+    private static final long FAILED_BATCH_RETRY_DELAY_MICROS = TimeUnit.MILLISECONDS.toMicros(100);
+
     // A batch flush task is scheduled when one of the following is true:
     // - A message is added to a message batch without also triggering a flush for that batch.
+    // - The build of a batch failed, and the batch is kept for a retry.
     // - A batch flush task executes with messages in the batchMessageContainer, thus actually triggering messages.
     // - A message was sent more recently than the configured BatchingMaxPublishDelayMicros. In this case, the task is
     //   scheduled to run BatchingMaxPublishDelayMicros after the most recent send time.
@@ -923,6 +926,17 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 doBatchSendAndAdd(msg, callback, payload);
             }
         } else {
+            // Only before the first chunk: a message that joins the batch between two chunks has a higher sequence ID,
+            // and must not fail a message whose first chunks are already written.
+            if (isBatchMessagingEnabled() && chunkId == 0) {
+                try {
+                    flushBatchBeforeUnbatchedMessage(msg);
+                } catch (Throwable t) {
+                    // This can already be the compressed payload. The caller releases everything else.
+                    ReferenceCountUtil.safeRelease(chunkPayload);
+                    throw t;
+                }
+            }
             // in this case compression has not been applied by the caller
             // but we have to compress the payload if compression is configured
             if (!compressed && chunkPayload.readableBytes() > conf.getCompressMinMsgBodySize()) {
@@ -1245,6 +1259,20 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             return ChecksumType.Crc32c;
         } else {
             return ChecksumType.None;
+        }
+    }
+
+    /**
+     * A failed build keeps the batch for a retry. A message that isn't batched must not go ahead of it: it has a higher
+     * sequence ID, so a broker with deduplication would drop the batch, whose sends would still succeed. This is
+     * checked before the message is built and becomes the last send that {@link #flushAsync()} waits for.
+     */
+    private void flushBatchBeforeUnbatchedMessage(MessageImpl<?> msg) throws PulsarClientException {
+        batchMessageAndSend(false);
+        if (!batchMessageContainer.isEmpty()) {
+            maybeScheduleBatchFlushTask();
+            throw new PulsarClientException("Failed to flush the previous batch before sending an unbatched message",
+                    msg.getSequenceId());
         }
     }
 
@@ -3031,6 +3059,11 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         .log("Failed to create batch message for sending."
                                 + " Batch payloads have been reset and messages"
                                 + " will be retried in subsequent batches.");
+                // Not after the publish delay, which can be very short: what made the build fail can last
+                if (batchFlushTask == null && getState() == State.Ready) {
+                    scheduleBatchFlushTask(
+                            Math.max(conf.getBatchingMaxPublishDelayMicros(), FAILED_BATCH_RETRY_DELAY_MICROS));
+                }
             } finally {
                 if (shouldScheduleNextBatchFlush) {
                     maybeScheduleBatchFlushTask();
