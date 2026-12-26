@@ -796,8 +796,12 @@ public class Consumer {
                             Consumer ackOwnerConsumer = positionPair.getLeft();
                             MutablePair<Position, Integer> posAndBatch = positionPair.getRight();
                             if (AckSetStateUtil.hasAckSet(posAndBatch.getLeft())) {
-                                if (((PersistentSubscription) subscription)
-                                        .checkIsCanDeleteConsumerPendingAck(posAndBatch.left)) {
+                                PersistentSubscription persistentSubscription = (PersistentSubscription) subscription;
+                                // After a failure, the consumer still has the messages, which must come again when it
+                                // leaves, unless they were acknowledged or skipped in the meantime
+                                if (e == null
+                                        ? persistentSubscription.checkIsCanDeleteConsumerPendingAck(posAndBatch.left)
+                                        : persistentSubscription.getCursor().isMessageDeleted(posAndBatch.left)) {
                                     ackOwnerConsumer.removePendingAckAndDecrementUnacked(
                                             posAndBatch.left.getLedgerId(), posAndBatch.left.getEntryId());
                                 }
