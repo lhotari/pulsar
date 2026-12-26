@@ -448,4 +448,42 @@ public class ClientDeduplicationTest extends SharedPulsarBaseTest {
             assertNotNull(msg);
         }
     }
+
+    @DataProvider
+    public static Object[][] deduplication() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /**
+     * If the callback's message stays unwritten, the receipt of the next one makes the producer reconnect and send both
+     * again. The broker then drops the first one as a duplicate, or without deduplication stores the second one twice.
+     */
+    @Test(dataProvider = "deduplication", timeOut = 60_000)
+    public void testMessageSentFromCallbackOfIncompatibleSchema(boolean deduplication) throws Exception {
+        final String topic = newTopicName();
+        admin.namespaces().setDeduplicationStatus(getNamespace(), deduplication);
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscribe();
+
+        CompletableFuture<CompletableFuture<MessageId>> fromCallback = producer.newMessage(Schema.BOOL).value(true)
+                .sendAsync().handle((id, ex) -> {
+                    assertTrue(ex instanceof PulsarClientException.IncompatibleSchemaException, "Got " + ex);
+                    return producer.sendAsync("from callback");
+                });
+        CompletableFuture<MessageId> first = fromCallback.get(10, TimeUnit.SECONDS);
+        CompletableFuture<MessageId> next = producer.sendAsync("next");
+        first.get(20, TimeUnit.SECONDS);
+        next.get(20, TimeUnit.SECONDS);
+
+        List<String> received = new ArrayList<>();
+        for (Message<String> msg = consumer.receive(10, TimeUnit.SECONDS); msg != null;
+                msg = consumer.receive(1, TimeUnit.SECONDS)) {
+            received.add(msg.getValue());
+        }
+        assertEquals(received.toString(), "[from callback, next]");
+    }
 }

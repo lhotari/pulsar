@@ -72,6 +72,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.tuple.Pair;
@@ -1331,6 +1332,123 @@ public class ProducerImplTest {
         }
     }
 
+    @DataProvider
+    public Object[][] failuresWhileResending() {
+        // incompatible schema or else messages that are too large, messages acknowledged before, failed messages,
+        // messages in front of them, messages behind them, messages that each callback sends
+        return new Object[][] {
+                {true, 0, 1, 0, 0, 1},
+                {true, 0, 1, 1, 1, 1},
+                {false, 0, 1, 0, 0, 1},
+                {false, 0, 1, 1, 1, 1},
+                {false, 0, 2, 1, 1, 1},
+                // The callback's messages make the array of the queue grow, which moves the messages in it
+                {true, 0, 1, 0, 15, 2},
+                {false, 0, 1, 0, 15, 2},
+                // Here, the position of the loop then has an earlier message again
+                {true, 40, 1, 45, 27, 2},
+        };
+    }
+
+    /** The callbacks run while the pending messages are written, before the producer is ready again. */
+    @Test(dataProvider = "failuresWhileResending", timeOut = 30_000)
+    public void testMessageSentFromCallbackOfFailureWhileResending(boolean incompatible, int acknowledged,
+                                                                   int failures, int inFront, int behind,
+                                                                   int sentByCallback) throws Exception {
+        try (SchemaRetryFixture fixture = new SchemaRetryFixture(false)) {
+            ProducerImpl<byte[]> producer = fixture.producer;
+            producer.getConnectionHandler().setMaxMessageSize(1024);
+            List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+            for (int i = 0; i < acknowledged; i++) {
+                sends.add(producer.newMessage().value(new byte[] {0}).sendAsync());
+            }
+            fixture.assertAllWrittenOnceAndAcknowledge(sends);
+            sends.clear();
+            fixture.written.clear();
+            for (int i = 0; i < inFront; i++) {
+                // Written at once, or else waiting for the same schema as the messages that are too large
+                sends.add(incompatible ? producer.newMessage().value(new byte[] {1}).sendAsync()
+                        : producer.newMessage(Schema.STRING).value("x").sendAsync());
+            }
+            List<CompletableFuture<Void>> callbacks = new ArrayList<>();
+            for (int i = 0; i < failures; i++) {
+                callbacks.add(sendTooLargeWithNewSchema(producer).handle((id, ex) -> {
+                    assertThat(ex).isNotNull();
+                    for (int j = 0; j < sentByCallback; j++) {
+                        sends.add(producer.newMessage().value(new byte[] {2}).sendAsync());
+                    }
+                    return null;
+                }));
+            }
+            for (int i = 0; i < behind; i++) {
+                sends.add(producer.newMessage().value(new byte[] {3}).sendAsync());
+            }
+
+            if (incompatible) {
+                fixture.rejectSchema();
+            } else {
+                fixture.requests.get(0).complete(new byte[] {0});
+            }
+            assertThat(callbacks).allSatisfy(callback -> assertThat(callback).isCompleted());
+            assertThat(sends).hasSize(inFront + behind + failures * sentByCallback);
+            fixture.assertAllWrittenOnceAndAcknowledge(sends);
+        }
+    }
+
+    @DataProvider
+    public Object[][] messagesOfCallback() {
+        return new Object[][] {{"new schema"}, {"chunked"}};
+    }
+
+    @Test(dataProvider = "messagesOfCallback", timeOut = 30_000)
+    public void testCallbackOfFailureWhileResendingSendsOtherMessages(String kind) throws Exception {
+        boolean chunked = kind.equals("chunked");
+        try (SchemaRetryFixture fixture = chunked ? chunkingFixture(false) : new SchemaRetryFixture(false)) {
+            ProducerImpl<byte[]> producer = fixture.producer;
+            List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+            producer.newMessage(Schema.STRING).value("x").sendAsync().whenComplete((id, ex) -> sends.add(
+                    chunked ? producer.newMessage().value(new byte[2500]).sendAsync()
+                            : producer.newMessage(Schema.INT32).value(1).sendAsync()));
+            fixture.rejectSchema();
+            assertThat(sends).hasSize(1);
+            if (!chunked) {
+                assertThat(fixture.written).isEmpty();
+                assertThat(fixture.requests).hasSize(2);
+                fixture.requests.get(1).complete(new byte[] {0});
+            }
+            assertThat(producer.pendingMessages.size()).isEqualTo(chunked ? 3 : 1);
+            fixture.assertAllWrittenOnceAndAcknowledge(sends);
+        }
+    }
+
+    /** The close empties the queue at once, with a message that the loop has already passed. */
+    @Test(timeOut = 30_000)
+    public void testCallbackOfFailureWhileResendingClosesConnectingProducer() throws Exception {
+        try (SchemaRetryFixture fixture = new SchemaRetryFixture(false)) {
+            ProducerImpl<byte[]> producer = fixture.producer;
+            producer.getConnectionHandler().setMaxMessageSize(1024);
+            CompletableFuture<MessageId> inFront = producer.newMessage(Schema.STRING).value("x").sendAsync();
+            CompletableFuture<Void> closed = sendTooLargeWithNewSchema(producer).handle((id, ex) -> {
+                producer.setState(HandlerState.State.Connecting);
+                return producer.closeAsync();
+            }).thenCompose(close -> close);
+            CompletableFuture<MessageId> behind = producer.newMessage().value(new byte[] {3}).sendAsync();
+
+            fixture.requests.get(0).complete(new byte[] {0});
+            assertThat(closed).isCompleted();
+            assertThat(inFront).isCompletedExceptionally();
+            assertThat(behind).isCompletedExceptionally();
+            assertThat(fixture.written).as("messages written").hasSize(1);
+            // The end of the loop, which makes the broker drop the producer
+            verify(fixture.cnx.channel()).close();
+        }
+    }
+
+    /** Only found to be too large when its command is built, after the schema is registered. */
+    private static CompletableFuture<MessageId> sendTooLargeWithNewSchema(ProducerImpl<byte[]> producer) {
+        return producer.newMessage(Schema.STRING).value("x").property("large", "y".repeat(2000)).sendAsync();
+    }
+
     @Test
     public void testSchemaRegistrationRetryStopsAfterProducerClose() throws Exception {
         try (SchemaRetryFixture fixture = new SchemaRetryFixture(true)) {
@@ -1607,6 +1725,7 @@ public class ProducerImplTest {
         private final List<Long> retryDelays = new ArrayList<>();
         private final List<ScheduledFuture<?>> retryTasks = new ArrayList<>();
         private final AtomicInteger writes = new AtomicInteger();
+        private final List<Object> written = new ArrayList<>();
 
         private SchemaRetryFixture(boolean replicationProducer) {
             this(replicationProducer, conf -> { });
@@ -1647,11 +1766,13 @@ public class ProducerImplTest {
             doAnswer(invocation -> {
                 ReferenceCountUtil.release(invocation.getArgument(0));
                 writes.incrementAndGet();
+                written.add(invocation.getArgument(0));
                 return null;
             }).when(ctx).write(any(), any());
             doAnswer(invocation -> {
                 ReferenceCountUtil.release(invocation.getArgument(0));
                 writes.incrementAndGet();
+                written.add(invocation.getArgument(0));
                 return null;
             }).when(ctx).writeAndFlush(any(), any());
             doAnswer(invocation -> {
@@ -1666,6 +1787,21 @@ public class ProducerImplTest {
             }).when(cnx).sendRequestWithId(any(), anyLong());
             producer.getConnectionHandler().switchClientCnx(cnx);
             producer.setState(HandlerState.State.Ready);
+        }
+
+        private void assertAllWrittenOnceAndAcknowledge(List<CompletableFuture<MessageId>> sends) {
+            assertThat(producer.getState()).isEqualTo(HandlerState.State.Ready);
+            List<Object> pending = new ArrayList<>();
+            producer.pendingMessages.forEach(op -> pending.add(op.cmd));
+            // As positions in the queue, since a command's own text says nothing
+            assertThat(written.stream().map(pending::indexOf)).as("positions of the messages written")
+                    .containsExactlyElementsOf(IntStream.range(0, pending.size()).boxed().toList());
+            for (int i = 0; i < pending.size(); i++) {
+                long sequenceId = producer.pendingMessages.peek().sequenceId;
+                producer.ackReceived(cnx, sequenceId, sequenceId, 1, i);
+            }
+            assertThat(producer.pendingMessages.size()).isZero();
+            assertThat(sends).allSatisfy(send -> assertThat(send).isCompleted());
         }
 
         private void rejectSchema() {
