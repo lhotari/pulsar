@@ -65,6 +65,7 @@ import org.apache.pulsar.transaction.coordinator.exceptions.CoordinatorException
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -192,6 +193,51 @@ public class TransactionCoordinatorV5Test {
             assertThat(event.getDecision()).isEqualTo(TxnState.ABORTED);
             assertThat(event.getTxnId()).isEqualTo(txnIdKey);
         }
+    }
+
+    @DataProvider
+    public Object[][] outcomePaths() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /** Each participant gets one event, on the path of the setting, also if it changes while the txn is open. */
+    @Test(dataProvider = "outcomePaths")
+    public void endTransaction_publishesToThePathOfTheSetting(boolean enabled) throws Exception {
+        assertThat(new ServiceConfiguration().isTransactionCoordinatorScalableTopicsOutcomePathsEnabled()).isFalse();
+        pulsar.getConfiguration().setTransactionCoordinatorScalableTopicsOutcomePathsEnabled(!enabled);
+        String topic = "segment://public/default/orders";
+        List<String> segments = List.of(topic + "/0000-ffff-0", topic + "/0000-ffff-0-1/0000-ffff-0");
+        List<String> subscriptions = List.of("sub", "sub-1", "sub-1-a");
+        TxnID txnId = tc.newTransaction(TC_ID, 60_000L, "owner").get();
+        for (String segment : segments) {
+            txnStore.appendOp(TxnIds.toKey(txnId), new TxnOp(TxnOpKind.WRITE, segment, null, 5L, 1L, null)).get();
+            for (String sub : subscriptions) {
+                txnStore.appendOp(TxnIds.toKey(txnId), new TxnOp(TxnOpKind.ACK, segment, sub, 5L, 2L, false)).get();
+            }
+        }
+        pulsar.getConfiguration().setTransactionCoordinatorScalableTopicsOutcomePathsEnabled(enabled);
+
+        tc.endTransaction(txnId, TxnAction.COMMIT_VALUE).get();
+
+        List<String> ofSegments = segments.stream().map(enabled ? TxnPaths::segmentOutcomesParent
+                : TxnPaths::segmentEventsParent).toList();
+        List<String> ofSubscriptions = segments.stream().flatMap(segment -> subscriptions.stream().map(sub -> enabled
+                ? TxnPaths.subscriptionOutcomesParent(segment, sub)
+                : TxnPaths.subscriptionEventsParent(segment, sub))).toList();
+        assertThat(published(TxnPaths.TXN_SEGMENT_OUTCOMES_PREFIX))
+                .containsExactlyInAnyOrderElementsOf(enabled ? ofSegments : List.of());
+        assertThat(published(TxnPaths.TXN_SEGMENT_EVENTS_PREFIX))
+                .containsExactlyInAnyOrderElementsOf(enabled ? List.of() : ofSegments);
+        assertThat(published(TxnPaths.TXN_SUBSCRIPTION_OUTCOMES_PREFIX))
+                .containsExactlyInAnyOrderElementsOf(enabled ? ofSubscriptions : List.of());
+        assertThat(published(TxnPaths.TXN_SUBSCRIPTION_EVENTS_PREFIX))
+                .containsExactlyInAnyOrderElementsOf(enabled ? List.of() : ofSubscriptions);
+    }
+
+    /** The paths under {@code prefix} that an event was published to, without the number of the event. */
+    private List<String> published(String prefix) throws Exception {
+        return store.getChildren(prefix).get().stream().filter(name -> name.matches(".*-\\d{20}"))
+                .map(name -> prefix + "/" + name.substring(0, name.length() - 21)).toList();
     }
 
     @Test

@@ -62,7 +62,8 @@ import org.apache.pulsar.metadata.api.ScanConsumer;
  *       <b>no-ops</b>. In v5 the TC owns the lifecycle: it CAS-updates the header and publishes
  *       subscription events; this store consumes those events.</li>
  *   <li><b>State transitions</b> — driven by {@code /txn/subscription-events/&lt;seg&gt;:&lt;sub&gt;-*}
- *       sequence events. The events are wake-ups; the truth is the header. On each notification
+ *       and {@code /txn/subscription-outcomes/&lt;seg&gt;:&lt;sub&gt;:-*} sequence events.
+ *       The events are wake-ups; the truth is the header. On each notification
  *       we re-read headers for every currently-open txn this subscription is involved in and
  *       call {@code PendingAckHandleImpl.commitTxn} / {@code abortTxn} for those that have gone
  *       terminal — then delete the corresponding {@code /txn/op} ack records.</li>

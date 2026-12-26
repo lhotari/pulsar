@@ -81,6 +81,7 @@ import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -182,6 +183,48 @@ public class MetadataTransactionBufferTest {
             assertThat(tb.getAbortedTxnCount()).isOne();
             assertThat(tb.getOngoingTxnCount()).isZero();
         });
+    }
+
+    /** An outcome can be signalled by both paths, by coordinators with different settings or a repeated end. */
+    @DataProvider
+    public Object[][] signals() {
+        return new Object[][] {{List.of(false, true)}, {List.of(true, false)}, {List.of(true, false, false, true)}};
+    }
+
+    @Test(dataProvider = "signals")
+    public void outcomeSignalledOnBothPaths_isAppliedOnce(List<Boolean> toOutcomes) throws Exception {
+        TxnID committed = new TxnID(1, 1);
+        TxnID aborted = new TxnID(1, 2);
+        createOpenHeader(committed);
+        createOpenHeader(aborted);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        tb.appendBufferToTxn(committed, 0, payload("a")).get();
+        Position abortedPos = tb.appendBufferToTxn(aborted, 0, payload("b")).get();
+
+        commitTxn(committed);
+        signal(committed, TxnState.COMMITTED, toOutcomes);
+        abortTxn(aborted);
+        signal(aborted, TxnState.ABORTED, toOutcomes);
+
+        // A later transaction shows that all the signals before it are handled
+        TxnID last = new TxnID(1, 3);
+        createOpenHeader(last);
+        tb.appendBufferToTxn(last, 0, payload("c")).get();
+        commitTxn(last);
+        signal(last, TxnState.COMMITTED, toOutcomes);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getCommittedTxnCount()).isEqualTo(2));
+        assertThat(tb.getAbortedTxnCount()).isOne();
+        assertThat(tb.getOngoingTxnCount()).isZero();
+        assertThat(tb.isTxnAborted(aborted, abortedPos)).isTrue();
+        assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
+    }
+
+    private void signal(TxnID txnId, TxnState state, List<Boolean> toOutcomes) throws Exception {
+        for (boolean outcomes : toOutcomes) {
+            new TxnMetadataStore(store, () -> outcomes)
+                    .publishSegmentEvent(SEGMENT, new TxnEvent(TxnIds.toKey(txnId), state)).get();
+        }
     }
 
     @Test
