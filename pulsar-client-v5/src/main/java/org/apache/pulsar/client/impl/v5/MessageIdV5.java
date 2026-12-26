@@ -65,7 +65,7 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
      * taken at the moment this message was delivered to the application.
      * Used by StreamConsumer for cumulative ack across all segments.
      */
-    private final Map<Long, MessageId> positionVector;
+    private final Map<Long, SegmentPosition> segmentPositions;
 
     /**
      * Parent scalable topic this message was delivered from. Set only by multi-topic
@@ -79,9 +79,9 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
      * Cross-topic position vector for multi-topic StreamConsumer cumulative ack.
      * Maps parent topic name → (segment id → latest-delivered msgId at the moment
      * this message entered the multiplexed queue). {@code null} for single-topic
-     * messages — use {@link #positionVector()} instead.
+     * messages — use {@link #segmentPositions()} instead.
      */
-    private final Map<String, Map<Long, MessageId>> multiTopicVector;
+    private final Map<String, Map<Long, SegmentPosition>> topicPositions;
 
     /**
      * Create a MessageIdV5 with a position vector for single-topic cumulative ack.
@@ -121,11 +121,38 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
                        Map<Long, MessageId> positionVector,
                        String parentTopic,
                        Map<String, Map<Long, MessageId>> multiTopicVector) {
+        this(segmentId, v4MessageId, SegmentPosition.withoutAttachment(positionVector), parentTopic,
+                withoutAttachments(multiTopicVector));
+    }
+
+    // The parameters are in another order than the public constructor's, which has the same erasure otherwise.
+    private MessageIdV5(long segmentId, MessageId v4MessageId, Map<Long, SegmentPosition> segmentPositions,
+                        String parentTopic, Map<String, Map<Long, SegmentPosition>> topicPositions) {
         this.v4MessageId = Objects.requireNonNull(v4MessageId);
         this.segmentId = segmentId;
-        this.positionVector = Map.copyOf(positionVector);
+        this.segmentPositions = segmentPositions;
         this.parentTopic = parentTopic;
-        this.multiTopicVector = multiTopicVector;
+        this.topicPositions = topicPositions;
+    }
+
+    /** The id of a message delivered by a stream consumer. The vector must be immutable. */
+    static MessageIdV5 delivered(MessageId v4MessageId, long segmentId, Map<Long, SegmentPosition> segmentPositions) {
+        return new MessageIdV5(segmentId, v4MessageId, segmentPositions, null, null);
+    }
+
+    /** This id, for a message forwarded by a multi-topic consumer. The vector must not change afterwards. */
+    MessageIdV5 withParentTopic(String parentTopic, Map<String, Map<Long, SegmentPosition>> topicPositions) {
+        return new MessageIdV5(segmentId, v4MessageId, segmentPositions, parentTopic, topicPositions);
+    }
+
+    private static Map<String, Map<Long, SegmentPosition>> withoutAttachments(
+            Map<String, Map<Long, MessageId>> multiTopicVector) {
+        if (multiTopicVector == null) {
+            return null;
+        }
+        Map<String, Map<Long, SegmentPosition>> positions = new HashMap<>();
+        multiTopicVector.forEach((topic, vector) -> positions.put(topic, SegmentPosition.withoutAttachment(vector)));
+        return positions;
     }
 
     /**
@@ -143,11 +170,16 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
     }
 
     /**
-     * Get the position vector — the latest delivered message ID per segment at the
+     * Get the position vector — the latest delivered position per segment at the
      * time this message was delivered. Used by StreamConsumer for cumulative ack.
      */
+    Map<Long, SegmentPosition> segmentPositions() {
+        return segmentPositions;
+    }
+
+    /** The message ids of the position vector, which is what {@link #toByteArray} preserves of it. */
     Map<Long, MessageId> positionVector() {
-        return positionVector;
+        return Map.copyOf(SegmentPosition.messageIds(segmentPositions));
     }
 
     /**
@@ -159,8 +191,19 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
         return parentTopic;
     }
 
+    /** The cross-topic position vector; {@code null} for single-topic messages. */
+    Map<String, Map<Long, SegmentPosition>> topicPositions() {
+        return topicPositions;
+    }
+
+    /** The message ids of the cross-topic position vector, or {@code null}. */
     Map<String, Map<Long, MessageId>> multiTopicVector() {
-        return multiTopicVector;
+        if (topicPositions == null) {
+            return null;
+        }
+        Map<String, Map<Long, MessageId>> vector = new HashMap<>();
+        topicPositions.forEach((topic, positions) -> vector.put(topic, SegmentPosition.messageIds(positions)));
+        return vector;
     }
 
     /**
@@ -188,7 +231,7 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
         byte[] v4Bytes = v4MessageId.toByteArray();
 
         // Pre-serialise position-vector entries so we can size the buffer.
-        Map<Long, byte[]> serializedPositions = serializeSegmentVector(positionVector);
+        Map<Long, byte[]> serializedPositions = serializeSegmentVector(positionVector());
         int positionBytes = 4; // count
         for (var entry : serializedPositions.entrySet()) {
             positionBytes += 8 + 4 + entry.getValue().length;
@@ -201,6 +244,7 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
         // Section 5: pre-serialise the multi-topic vector tree.
         Map<byte[], Map<Long, byte[]>> serializedMulti = null;
         int multiBytes = 4; // count or -1
+        Map<String, Map<Long, MessageId>> multiTopicVector = multiTopicVector();
         if (multiTopicVector != null) {
             serializedMulti = new HashMap<>(multiTopicVector.size());
             for (var entry : multiTopicVector.entrySet()) {
@@ -383,6 +427,6 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
     @Override
     public String toString() {
         return "MessageIdV5{segment=" + segmentId + ", id=" + v4MessageId
-                + ", positions=" + positionVector.size() + "}";
+                + ", positions=" + segmentPositions.size() + "}";
     }
 }

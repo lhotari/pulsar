@@ -92,8 +92,7 @@ final class MessageV5<T> implements Message<T> {
      * {@link #topic()} starts returning the parent.
      */
     MessageV5<T> withTopicOverride(String parentTopic) {
-        MessageIdV5 newId = new MessageIdV5(messageId.v4MessageId(), messageId.segmentId(),
-                messageId.positionVector(), parentTopic);
+        MessageIdV5 newId = messageId.withParentTopic(parentTopic, null);
         return new MessageV5<>(v4Message, newId, parentTopic, checkpointAttachment);
     }
 
