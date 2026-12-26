@@ -44,13 +44,16 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
+import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -863,6 +866,54 @@ public class ConsumerImplTest {
         assertThat(acknowledged).succeedsWithin(10, TimeUnit.SECONDS);
     }
 
+    @DataProvider
+    public static Object[][] receipts() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** Writing the acks can run callbacks of the application, for example those of other writes that fail with it. */
+    @Test(dataProvider = "receipts", timeOut = 60000)
+    public void testCallbackInWriteOfAcksDuringClose(boolean receipts) {
+        consumerConf = new ConsumerConfigurationData<>();
+        consumerConf.setAcknowledgementsGroupTimeMicros(TimeUnit.HOURS.toMicros(1));
+        consumerConf.setAckReceiptEnabled(receipts);
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.acknowledgeAsync(new MessageIdImpl(1, 1, -1));
+
+        AtomicReference<CompletableFuture<Void>> closed = new AtomicReference<>();
+        AtomicReference<Thread> closeThread = new AtomicReference<>();
+        Runnable callback = () -> {
+            closed.set(runInDaemonThread("close", () -> {
+                closeThread.set(Thread.currentThread());
+                consumer.closeAsync();
+            }));
+            // The close has got as far as it can during the write
+            Awaitility.await().until(() -> closed.get().isDone() || (closeThread.get() != null
+                    && EnumSet.of(Thread.State.WAITING, Thread.State.BLOCKED).contains(closeThread.get().getState())));
+            // Takes the lock of the consumer
+            consumer.resume();
+        };
+        ChannelHandlerContext ctx = cnx.ctx();
+        ChannelFuture written = mock(ChannelFuture.class);
+        doAnswer(invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            callback.run();
+            return written;
+        }).when(ctx).write(any());
+        doAnswer(invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            callback.run();
+            return null;
+        }).when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
+
+        assertThat(runInDaemonThread("flush", () -> consumer.getAcknowledgmentsGroupingTracker().flush()))
+                .succeedsWithin(20, TimeUnit.SECONDS);
+        assertThat(closed.get()).succeedsWithin(20, TimeUnit.SECONDS);
+    }
+
     // Acks a message with the grouping delay pending, then reconnects the consumer on a mocked connection and
     // returns the types of the commands it writes there.
     private List<BaseCommand.Type> reconnectWithPendingAck() {
@@ -873,6 +924,11 @@ public class ConsumerImplTest {
         ChannelHandlerContext ctx = cnx.ctx();
         List<BaseCommand.Type> written = new ArrayList<>();
         ChannelHandlerContext recordingCtx = mock(ChannelHandlerContext.class);
+        doReturn(ImmediateEventExecutor.INSTANCE).when(recordingCtx).executor();
+        doAnswer(invocation -> {
+            written.add(commandType(invocation.getArgument(0)));
+            return ctx.write(invocation.getArgument(0));
+        }).when(recordingCtx).write(any());
         doAnswer(invocation -> {
             written.add(commandType(invocation.getArgument(0)));
             return ctx.writeAndFlush(invocation.getArgument(0));
@@ -2679,6 +2735,7 @@ public class ConsumerImplTest {
         };
         doAnswer(capture).when(ctx).writeAndFlush(any(ByteBuf.class), any());
         doAnswer(capture).when(ctx).writeAndFlush(any(ByteBuf.class));
+        doAnswer(capture).when(ctx).write(any(ByteBuf.class));
         return writtenCommands;
     }
 
