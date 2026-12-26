@@ -1825,6 +1825,17 @@ public class PulsarClientImpl implements PulsarClient {
                 thenCombine(isUseProxy, Pair::of);
     }
 
+    /** A connection for a topic, with what the lookup that led to it answered. */
+    public record ConnectionWithLookup(ClientCnx cnx, LookupTopicResult lookupResult) {
+    }
+
+    public CompletableFuture<ConnectionWithLookup> getConnectionWithLookup(String topic) {
+        return lookup.getBroker(TopicName.get(topic)).thenCompose(result ->
+                getConnection(result.getLogicalAddress(), result.getPhysicalAddress(),
+                        cnxPool.genRandomKeyToSelectCon())
+                        .thenApply(cnx -> new ConnectionWithLookup(cnx, result)));
+    }
+
     /**
      * Only for test.
      */

@@ -32,7 +32,6 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.V5ClientBaseTest;
 import org.apache.pulsar.client.api.v5.schema.Schema;
-import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.awaitility.Awaitility;
@@ -83,12 +82,12 @@ public class V5NamespaceStreamConsumerTopicDeletionTest extends V5ClientBaseTest
 
         // The V5 client looks up a scalable topic only through this method.
         @Override
-        public CompletableFuture<ClientCnx> getConnection(String topic) {
+        public CompletableFuture<ConnectionWithLookup> getConnectionWithLookup(String topic) {
             lookups.computeIfAbsent(topic, __ -> new AtomicInteger()).incrementAndGet();
             if (heldTopics.contains(topic)) {
-                return lookupsReleased.thenCompose(__ -> super.getConnection(topic));
+                return lookupsReleased.thenCompose(__ -> super.getConnectionWithLookup(topic));
             }
-            return super.getConnection(topic);
+            return super.getConnectionWithLookup(topic);
         }
     }
 

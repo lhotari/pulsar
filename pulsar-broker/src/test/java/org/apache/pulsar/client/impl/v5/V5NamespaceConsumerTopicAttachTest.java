@@ -199,9 +199,9 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
         }
 
         @Override
-        public CompletableFuture<ClientCnx> getConnection(String topic) {
+        public CompletableFuture<ConnectionWithLookup> getConnectionWithLookup(String topic) {
             increment(lookups, topic);
-            return super.getConnection(topic);
+            return super.getConnectionWithLookup(topic);
         }
 
         // The connection pool and its I/O threads were passed in, so the client doesn't close them.
