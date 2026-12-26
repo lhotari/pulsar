@@ -228,6 +228,11 @@ public class TransactionImpl implements Transaction , TimerTask {
         actionFuture.whenComplete((ignored, ex) -> commitActions.remove(actionFuture));
     }
 
+    /** Completes with the final state once the transaction has one: committed, aborted, timed out or failed. */
+    public CompletableFuture<State> terminalState() {
+        return terminalFuture.copy();
+    }
+
     private CompletableFuture<Void> completeTerminalState(State terminalState) {
         terminalFuture.complete(terminalState);
         // Wait for any registered commit cleanup that is still executing.
