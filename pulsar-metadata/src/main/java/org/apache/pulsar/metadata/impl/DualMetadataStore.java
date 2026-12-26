@@ -163,6 +163,11 @@ public class DualMetadataStore implements MetadataStoreExtended {
         return migrationState.getPhase();
     }
 
+    /** Whether this store has connected to the target of a migration. It keeps that target until it's closed. */
+    public boolean hasTargetStore() {
+        return targetStore != null;
+    }
+
     public DualMetadataStore(MetadataStore sourceStore, MetadataStoreConfig config) throws MetadataStoreException {
         this.sourceStore = (MetadataStoreExtended) sourceStore;
         this.config = config;

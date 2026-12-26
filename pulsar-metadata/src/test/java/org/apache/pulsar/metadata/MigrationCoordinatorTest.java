@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -45,6 +46,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.ScanConsumer;
+import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
@@ -421,9 +423,22 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
                         .writeValueAsBytes(new MigrationState(MigrationPhase.FAILED, targetUrl)),
                 Optional.empty()).join();
 
-        // Re-running the migration must overwrite the leftover FAILED flag and complete
+        Stat failed = rawStore.get(MigrationState.MIGRATION_FLAG_PATH).join().orElseThrow().getStat();
+
+        // The operator has to restart the processes and to set the state back first
         @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
+        assertThatThrownBy(coordinator::startMigration)
+                .isInstanceOf(MigrationCoordinator.MigrationRefusedException.class)
+                .hasMessageContaining("The last migration failed.")
+                .hasMessageContaining("{\"phase\":\"NOT_STARTED\"}");
+        assertEquals(rawStore.get(MigrationState.MIGRATION_FLAG_PATH).join().orElseThrow().getStat(), failed);
+        assertTrue(targetStore.getChildren("/").join().isEmpty());
+
+        // As in the message
+        rawStore.put(MigrationState.MIGRATION_FLAG_PATH,
+                "{\"phase\":\"NOT_STARTED\"}".getBytes(StandardCharsets.UTF_8),
+                Optional.of(failed.getVersion())).join();
         coordinator.startMigration();
 
         Optional<GetResult> result = rawStore.get(MigrationState.MIGRATION_FLAG_PATH).join();

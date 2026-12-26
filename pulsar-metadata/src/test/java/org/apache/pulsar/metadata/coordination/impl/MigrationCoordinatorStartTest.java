@@ -100,7 +100,7 @@ public class MigrationCoordinatorStartTest {
         for (String key : keys) {
             client.put(key, new byte[]{1}).get();
         }
-        Optional<GetResult> before = writeState(MigrationPhase.FAILED);
+        Optional<GetResult> before = writeState(MigrationPhase.NOT_STARTED);
         AtomicInteger started = new AtomicInteger();
 
         @Cleanup
