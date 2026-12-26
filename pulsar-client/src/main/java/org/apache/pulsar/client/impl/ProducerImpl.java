@@ -2012,8 +2012,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
                 if (e == null) {
                     rpcLatencyHistogram.recordSuccess(now - this.lastSentAt);
-                } else if (this.lastSentAt != -1L) {
-                    // An operation that was never sent has no RPC latency
+                } else if (this.sizeError == null) {
+                    // A batch that was built too large isn't a failed RPC
                     rpcLatencyHistogram.recordFailure(now - this.lastSentAt);
                 }
 

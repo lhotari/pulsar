@@ -31,6 +31,7 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 import io.netty.buffer.ByteBuf;
@@ -64,6 +65,7 @@ import org.apache.pulsar.client.impl.ProducerImpl.OpSendMsg;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
+import org.apache.pulsar.client.impl.metrics.LatencyHistogram;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.scalable.ScalableTopicHashing;
@@ -255,6 +257,27 @@ public class ProducerBatchFailureTest {
         }
 
         assertThat(waiting).isCompletedExceptionally();
+    }
+
+    /** The latency of RPCs counts a timed-out batch, also if it was never written, but not one that is too large. */
+    @Test(dataProvider = "builders")
+    public void rpcLatencyOfFailedBatches(String name, BatcherBuilder builder) throws Exception {
+        create(builder, null);
+        LatencyHistogram histogram = mock(LatencyHistogram.class);
+        FieldUtils.writeField(producer, "rpcLatencyHistogram", histogram, true);
+
+        // A batch of one message and one of several messages
+        sendTooLarge("a");
+        producer.flushAsync();
+        sendTooLarge("a");
+        send("a", 10);
+        producer.flushAsync();
+        verifyNoInteractions(histogram);
+
+        send("a", 10);
+        producer.flushAsync();
+        producer.failPendingMessages(null, new PulsarClientException.TimeoutException("timed out"));
+        verify(histogram).recordFailure(anyLong());
     }
 
     /** The error escapes while a message that doesn't fit into the failed batch is sent. That one must not fail. */

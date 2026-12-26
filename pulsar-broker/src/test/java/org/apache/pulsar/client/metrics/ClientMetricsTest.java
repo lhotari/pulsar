@@ -20,7 +20,6 @@ package org.apache.pulsar.client.metrics;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
 import static org.testng.Assert.fail;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
@@ -231,8 +230,7 @@ public class ClientMetricsTest extends SharedPulsarBaseTest {
 
         // Make the client switch to non-existing broker to make publish fail
         client.updateServiceUrl("pulsar://invalid-address:6650");
-        // Otherwise the message could still be written to the old connection
-        Awaitility.await().until(() -> !producer.isConnected());
+
 
         try {
             producer.send("Hello");
@@ -255,8 +253,7 @@ public class ClientMetricsTest extends SharedPulsarBaseTest {
         assertCounterValue(metrics, "pulsar.client.producer.message.pending.count", 0, nsAttrsF);
         assertCounterValue(metrics, "pulsar.client.producer.message.pending.size", 0, nsAttrsF);
         assertHistoCountValue(metrics, "pulsar.client.producer.message.send.duration", 1, nsAttrsFailure);
-        // The message was never written to a connection, so it has no latency there
-        assertNull(metrics.get("pulsar.client.producer.rpc.send.duration"));
+        assertHistoCountValue(metrics, "pulsar.client.producer.rpc.send.duration", 1, nsAttrsFailure);
     }
 
     @Test
