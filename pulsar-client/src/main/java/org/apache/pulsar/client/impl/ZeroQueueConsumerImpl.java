@@ -61,7 +61,7 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
              boolean createTopicIfDoesNotExist, String parentConsumerInstanceId) {
         super(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer, false, subscribeFuture,
                 startMessageId, 0 /* startMessageRollbackDurationInSec */, schema, interceptors,
-                createTopicIfDoesNotExist, parentConsumerInstanceId);
+                createTopicIfDoesNotExist, parentConsumerInstanceId, null /* internalExecutor */);
     }
 
     @Override

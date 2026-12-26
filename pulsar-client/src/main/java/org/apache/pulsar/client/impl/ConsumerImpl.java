@@ -65,6 +65,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -327,9 +328,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                                long startMessageRollbackDurationInSec) {
         return newConsumerImpl(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                 parentConsumerHasListener, subscribeFuture, startMessageId, schema, interceptors,
-                createTopicIfDoesNotExist, startMessageRollbackDurationInSec, null);
+                createTopicIfDoesNotExist, startMessageRollbackDurationInSec, null, null);
     }
 
+    /**
+     * @param internalExecutor the consumer's internal pinned executor, or null for one of the client's internal
+     *                         executors. A multi-topics consumer passes its own, so that the hand-offs between it
+     *                         and its consumers stay on one thread
+     */
     static <T> ConsumerImpl<T> newConsumerImpl(PulsarClientImpl client,
                                                String topic,
                                                ConsumerConfigurationData<T> conf,
@@ -343,7 +349,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                                ConsumerInterceptors<T> interceptors,
                                                boolean createTopicIfDoesNotExist,
                                                long startMessageRollbackDurationInSec,
-                                               String parentConsumerInstanceId) {
+                                               String parentConsumerInstanceId,
+                                               ExecutorService internalExecutor) {
         if (conf.getReceiverQueueSize() == 0) {
             return new ZeroQueueConsumerImpl<>(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                     subscribeFuture,
@@ -354,7 +361,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     parentConsumerHasListener,
                     subscribeFuture, startMessageId,
                     startMessageRollbackDurationInSec /* rollback time in sec to start msgId */,
-                    schema, interceptors, createTopicIfDoesNotExist, parentConsumerInstanceId);
+                    schema, interceptors, createTopicIfDoesNotExist, parentConsumerInstanceId,
+                    internalExecutor);
         }
     }
 
@@ -367,7 +375,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                            boolean createTopicIfDoesNotExist) {
         this(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer, parentConsumerHasListener,
                 subscribeFuture, startMessageId, startMessageRollbackDurationInSec, schema, interceptors,
-                createTopicIfDoesNotExist, null);
+                createTopicIfDoesNotExist, null, null);
     }
 
     protected ConsumerImpl(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
@@ -376,9 +384,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                            MessageId startMessageId,
                            long startMessageRollbackDurationInSec, Schema<T> schema,
                            ConsumerInterceptors<T> interceptors,
-                           boolean createTopicIfDoesNotExist, String parentConsumerInstanceId) {
+                           boolean createTopicIfDoesNotExist, String parentConsumerInstanceId,
+                           ExecutorService internalExecutor) {
         super(client, topic, conf, conf.getReceiverQueueSize(), executorProvider, subscribeFuture, schema,
-                interceptors, parentConsumerInstanceId);
+                interceptors, parentConsumerInstanceId, internalExecutor);
         this.consumerId = client.newConsumerId();
         this.log = LOG.with()
                 .attr("topic", topic)
