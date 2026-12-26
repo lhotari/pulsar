@@ -127,7 +127,8 @@ public class DeleteTopicWithFencedLedgerTest extends BrokerTestBase {
         String path = "/managed-ledgers/" + TopicName.get(topic).getPersistenceNamingEncoding();
         mockZooKeeper.failConditional(KeeperException.Code.APIERROR,
                 (op, opPath) -> op == MockZooKeeper.Op.DELETE && opPath.equals(path));
-        assertThat(persistentTopic.deleteForcefully()).failsWithin(TIMEOUT).withThrowableOfType(ExecutionException.class);
+        assertThat(persistentTopic.deleteForcefully()).failsWithin(TIMEOUT)
+                .withThrowableOfType(ExecutionException.class);
         assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.FencedForDeletion);
 
         assertThat(persistentTopic.deleteForcefully()).succeedsWithin(TIMEOUT);
