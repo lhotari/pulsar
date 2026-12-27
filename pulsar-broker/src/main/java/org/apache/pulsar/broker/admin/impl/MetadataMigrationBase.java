@@ -36,10 +36,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.apache.pulsar.broker.admin.AdminResource;
+import org.apache.pulsar.broker.storage.BookkeeperManagedLedgerStorageClass;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.MetadataStore;
+import org.apache.pulsar.metadata.bookkeeper.PulsarMetadataClientDriver;
 import org.apache.pulsar.metadata.coordination.impl.MigrationCoordinator;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 
@@ -50,6 +52,12 @@ public class MetadataMigrationBase extends AdminResource {
 
     /** How long the answer to a write that starts a migration just in time can take. */
     private static final int START_CONFIRMATION_SECONDS = 5;
+
+    private boolean usesOtherBookKeeperDriver() {
+        return pulsar().getManagedLedgerStorage().getDefaultStorageClass()
+                instanceof BookkeeperManagedLedgerStorageClass storage
+                && !(storage.getBookKeeperClient().getMetadataClientDriver() instanceof PulsarMetadataClientDriver);
+    }
 
     @GET
     @Path("/status")
@@ -89,7 +97,8 @@ public class MetadataMigrationBase extends AdminResource {
             @ApiResponse(responseCode = "204", description = "Migration started successfully"),
             @ApiResponse(responseCode = "400", description = "Invalid target URL"),
             @ApiResponse(responseCode = "409", description = "Migration already in progress or completed, the "
-                    + "last one failed and the state wasn't set back, or the target isn't empty"),
+                    + "last one failed and the state wasn't set back, the target isn't empty, or a bookie or "
+                    + "the BookKeeper client of this broker doesn't use Pulsar's metadata driver"),
             @ApiResponse(responseCode = "500", description = "Internal server error"),
             @ApiResponse(responseCode = "504", description = "The migration wasn't started in time, or the "
                     + "broker couldn't confirm whether it started. The message says which.")
@@ -118,7 +127,8 @@ public class MetadataMigrationBase extends AdminResource {
         pulsar().getMetadataMigrationExecutor().execute(() -> {
             // The coordinator owns an Oxia client, which is closed however the migration ends
             try (MigrationCoordinator coordinator =
-                         MigrationCoordinator.withStartTimeout(store, targetUrl, startTimeout)) {
+                         MigrationCoordinator.withStartTimeout(store, targetUrl, startTimeout,
+                                 usesOtherBookKeeperDriver())) {
                 log.info().attr("targetUrl", targetUrl).log("Starting metadata migration");
                 coordinator.startMigration(() -> started.complete(null));
                 log.info("Metadata migration completed successfully");
