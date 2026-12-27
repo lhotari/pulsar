@@ -42,12 +42,14 @@ import io.netty.buffer.Unpooled;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -57,6 +59,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -98,6 +101,8 @@ import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.awaitility.Awaitility;
+import org.mockito.invocation.InvocationOnMock;
+import org.mockito.stubbing.Answer;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -400,7 +405,7 @@ public class MetadataTransactionBufferTest {
 
         tb.clearSnapshotAndClose().get();
         opScanReleased.complete(null);
-        // Recovery applies the terminal txns it finds before it completes: stateTail was complete
+        // Recovery applies the terminal txns it finds before it completes
         tb.checkIfTBRecoverCompletely().get();
 
         verify(spyStore, never()).putAbortedTxn(any(), any(), anyLong(), anyLong());
@@ -408,7 +413,7 @@ public class MetadataTransactionBufferTest {
     }
 
     @Test
-    public void clearSnapshotAndClose_stillAppliesQueuedOutcomeInMemory() throws Exception {
+    public void clearSnapshotAndClose_keepsWaitingOutcomeInMemory() throws Exception {
         // An outcome queued behind the state update in progress when the topic delete starts. Should the delete
         // fail, the topic keeps serving with this buffer: the outcome must still apply in memory, or the txn stays
         // open and keeps pinning maxReadPosition. Only its durable side effects are skipped.
@@ -830,7 +835,7 @@ public class MetadataTransactionBufferTest {
         List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
         appendAndAwaitSubmission(tb, txnId, new ArrayList<>(), submitted);
         verify(spyStore, timeout(10_000).times(2)).getHeader(key);
-        // Two reconciles read the header while the txn is open here
+        // A reconcile and the check of the holding txn read the header while the txn is open here
         List<CompletableFuture<Void>> reads = Collections.synchronizedList(new ArrayList<>());
         doAnswer(inv -> {
             CompletableFuture<Void> release = new CompletableFuture<>();
@@ -839,7 +844,8 @@ public class MetadataTransactionBufferTest {
         }).when(spyStore).getHeader(key);
         endAndPublishEvent(txnId, TxnState.ABORTED);
         Awaitility.await().untilAsserted(() -> assertThat(reads).hasSize(1));
-        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, TxnState.ABORTED)).get();
+        tb.checkHoldingTxn();
+        tb.checkHoldingTxn();
         Awaitility.await().untilAsserted(() -> assertThat(reads).hasSize(2));
         doAnswer(inv -> txnStore.getHeader(key)).when(spyStore).getHeader(key);
         // The first apply waits for the entry. The second one comes after it, and after a refused append.
@@ -1173,7 +1179,7 @@ public class MetadataTransactionBufferTest {
         Position position = tb.appendBufferToTxn(txnId, 0, payload("a")).get();
         endAndPublishEvent(txnId, TxnState.ABORTED);
         verify(failing, timeout(10_000)).putAbortedTxn(any(), any(), anyLong(), anyLong());
-        // Outcomes are stored one after the other
+        // Stored by a later turn, or by the same one
         TxnID other = new TxnID(1, 2);
         createOpenHeader(other);
         tb.appendBufferToTxn(other, 0, payload("b")).get();
@@ -1494,7 +1500,6 @@ public class MetadataTransactionBufferTest {
             return null;
         }).when(topic).updateLastDispatchablePosition(any());
 
-        // No state update is in progress, so the outcome is applied by the thread that enqueues it
         endAndPublishEvent(recovered, TxnState.COMMITTED);
         Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
                 assertThat(calls).containsExactly("callback", "reset"));
@@ -1937,9 +1942,9 @@ public class MetadataTransactionBufferTest {
         assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isPresent();
     }
 
-    /** The look has ended, but its result waits for the outcome of another txn to be stored. */
+    /** The result of the look is applied while the outcome of another txn is being stored: no message fits between. */
     @Test
-    public void txnIsNotTakenForCommittedWhenAMessageIsAcceptedBeforeTheResultIsApplied() throws Exception {
+    public void messageIsRefusedOnceTheLookHasEndedWhileAnotherOutcomeIsBeingStored() throws Exception {
         TxnID txn = new TxnID(1, 1);
         String key = TxnIds.toKey(txn);
         createOpenHeader(txn);
@@ -1969,18 +1974,1075 @@ public class MetadataTransactionBufferTest {
         tb.checkHoldingTxn();
         tb.checkHoldingTxn();
         verify(held, timeout(10_000)).getAbortedTxn(SEGMENT, key);
-        // Its result is waiting once this returns
         look.complete(Optional.empty());
-        Position accepted = tb.appendBufferToTxn(txn, 0, payload("a")).get();
-        when(ledger.getLastConfirmedEntry()).thenReturn(accepted);
-        stored.complete(null);
 
-        Awaitility.await().untilAsserted(() -> {
-            tb.checkHoldingTxn();
-            assertThat(tb.isTxnOngoing(txn)).isFalse();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnOngoing(txn)).isFalse());
+        assertThat(stored).as("storing the other outcome").isNotDone();
+        assertThatThrownBy(() -> tb.appendBufferToTxn(txn, 0, payload("a")).get())
+                .hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        stored.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+    }
+
+    /** The metadata store doesn't answer the write of the first outcome. */
+    @Test
+    public void outcomesAreVisibleWhileAnEarlierOneIsBeingStored() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 4);
+        CompletableFuture<Void> release = holdAbortedRecords(held);
+        endAndPublishEvent(txns.get(0), TxnState.ABORTED);
+        verify(held, timeout(10_000)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+
+        endAndPublishEvent(txns.get(1), TxnState.COMMITTED);
+        endAndPublishEvent(txns.get(2), TxnState.ABORTED);
+
+        Position lastHidden = ledger.getPreviousPosition(positionOf(txns.get(3)));
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getMaxReadPosition()).isEqualTo(lastHidden));
+        assertThat(tb.isTxnAborted(txns.get(1), positionOf(txns.get(1)))).isFalse();
+        assertThat(tb.isTxnAborted(txns.get(2), positionOf(txns.get(2)))).isTrue();
+        assertThatThrownBy(() -> tb.appendBufferToTxn(txns.get(1), 0, payload("late")).get())
+                .hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        assertThat(txnStore.getAbortedTxn(SEGMENT, TxnIds.toKey(txns.get(2))).get()).isEmpty();
+        assertThat(writeOpsOfTxns(txns)).as("nothing deleted").isEqualTo(4);
+
+        release.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOfTxns(txns)).isEqualTo(1));
+        assertThat(txnStore.getAbortedTxn(SEGMENT, TxnIds.toKey(txns.get(2))).get()).isPresent();
+    }
+
+    @Test
+    public void eventsDoNotReadATxnAgainWhileItsOutcomeWaitsToBeStored() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        Runnable event = captureSegmentEvents(held);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 3);
+        awaitReadsOfFirstAppends(held, txns);
+        String waiting = TxnIds.toKey(txns.get(1));
+        String open = TxnIds.toKey(txns.get(2));
+        CompletableFuture<Void> release = holdAbortedRecords(held);
+        end(txns.get(0), TxnState.ABORTED);
+        event.run();
+        verify(held, timeout(10_000)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        end(txns.get(1), TxnState.COMMITTED);
+        event.run();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnOngoing(txns.get(1))).isFalse());
+        clearInvocations(held);
+
+        for (int i = 0; i < 50; i++) {
+            event.run();
+        }
+
+        verify(held, timeout(10_000).atLeastOnce()).getHeader(open);
+        verify(held, never()).getHeader(waiting);
+        release.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOfTxns(txns)).isEqualTo(1));
+        assertThat(tb.getCommittedTxnCount()).isOne();
+    }
+
+    @DataProvider
+    public Object[][] failedRead() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** The end of a txn can come after the header was read, so an event during the read needs another one. */
+    @Test(dataProvider = "failedRead")
+    public void eventsDuringTheReadOfAHeaderCauseOneMoreRead(boolean failed) throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        Runnable event = captureSegmentEvents(held);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 2);
+        awaitReadsOfFirstAppends(held, txns);
+        List<CompletableFuture<Optional<Versioned<TxnHeader>>>> reads =
+                Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            CompletableFuture<Optional<Versioned<TxnHeader>>> read = new CompletableFuture<>();
+            reads.add(read);
+            return read;
+        }).when(held).getHeader(any());
+        Optional<Versioned<TxnHeader>> open = txnStore.getHeader(TxnIds.toKey(txns.get(0))).get();
+
+        for (int i = 0; i < 50; i++) {
+            event.run();
+        }
+        assertThat(reads).as("one of each open transaction").hasSize(2);
+
+        doCallRealMethod().when(held).getHeader(any());
+        for (TxnID txn : txns) {
+            end(txn, TxnState.COMMITTED);
+        }
+        clearInvocations(held);
+        for (CompletableFuture<Optional<Versioned<TxnHeader>>> read : List.copyOf(reads)) {
+            if (failed) {
+                read.completeExceptionally(new MetadataStoreException("not connected"));
+            } else {
+                read.complete(open);
+            }
+        }
+
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getCommittedTxnCount()).isEqualTo(2));
+        for (TxnID txn : txns) {
+            verify(held, times(1)).getHeader(TxnIds.toKey(txn));
+        }
+    }
+
+    /** The state of the read in progress is cleared, also when the read fails and no event came meanwhile. */
+    @Test
+    public void nextEventReadsTheHeaderAgainAfterAFailedRead() throws Exception {
+        TxnMetadataStore failing = spy(txnStore);
+        Runnable event = captureSegmentEvents(failing);
+        MetadataTransactionBuffer tb = newBuffer(failing);
+        TxnID txn = appendedTxns(tb, 1).get(0);
+        awaitReadsOfFirstAppends(failing, List.of(txn));
+        end(txn, TxnState.COMMITTED);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("not connected")))
+                .when(failing).getHeader(any());
+        event.run();
+        assertThat(tb.isTxnOngoing(txn)).isTrue();
+        doThrow(new IllegalStateException("closed")).when(failing).getHeader(any());
+        event.run();
+        assertThat(tb.isTxnOngoing(txn)).isTrue();
+
+        doCallRealMethod().when(failing).getHeader(any());
+        event.run();
+
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnOngoing(txn)).isFalse());
+    }
+
+    @DataProvider
+    public Object[][] lastAppendEndsAfterTheAbort() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "lastAppendEndsAfterTheAbort")
+    public void outcomeIsStoredWhenTheTopicFailsToTakeTheNewPosition(boolean appendEndsLater) throws Exception {
+        MetadataTransactionBuffer tb = newBuffer(txnStore);
+        TxnID txn = new TxnID(1, 1);
+        createOpenHeader(txn);
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        appendAndAwaitSubmission(tb, txn, new ArrayList<>(), submitted);
+        AtomicInteger failures = new AtomicInteger();
+        doAnswer(inv -> {
+            failures.incrementAndGet();
+            throw new IllegalStateException("topic");
+        }).when(topic).updateLastDispatchablePosition(any());
+
+        if (appendEndsLater) {
+            endAndPublishEvent(txn, TxnState.ABORTED);
+            Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnAborted(txn, null)).isTrue());
+            confirm(submitted.get(0), 1);
+        } else {
+            confirm(submitted.get(0), 1);
+            endAndPublishEvent(txn, TxnState.ABORTED);
+        }
+
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txn)).isZero());
+        assertThat(failures).hasValue(1);
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 1));
+        assertThat(txnStore.getAbortedTxn(SEGMENT, TxnIds.toKey(txn)).get()).isPresent();
+    }
+
+    /**
+     * The topic goes on with the closed buffer when its delete fails. No event comes any more then, so the one that
+     * came during the read must not get lost.
+     */
+    @Test
+    public void eventDuringAReadIsFollowedAfterTheTopicsDeleteHasStarted() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        Runnable event = captureSegmentEvents(held);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        TxnID txn = appendedTxns(tb, 1).get(0);
+        when(ledger.getLastConfirmedEntry()).thenReturn(positionOf(txn));
+        awaitReadsOfFirstAppends(held, List.of(txn));
+        Optional<Versioned<TxnHeader>> open = txnStore.getHeader(TxnIds.toKey(txn)).get();
+        CompletableFuture<Optional<Versioned<TxnHeader>>> read = new CompletableFuture<>();
+        doReturn(read).doCallRealMethod().when(held).getHeader(any());
+        event.run();
+        end(txn, TxnState.COMMITTED);
+        event.run();
+
+        tb.clearSnapshotAndClose().get(10, TimeUnit.SECONDS);
+        read.complete(open);
+
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getMaxReadPosition()).isEqualTo(positionOf(txn)));
+        assertThat(writeOpsOf(txn)).as("nothing is stored after the close").isOne();
+    }
+
+    @Test
+    public void waitingOutcomesAreStoredTogetherUpToTheLimit() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        int limit = MetadataTransactionBuffer.MAX_OUTCOMES_STORED_TOGETHER;
+        List<TxnID> txns = appendedTxns(tb, 1 + 2 * limit + limit / 2);
+        when(ledger.getLastConfirmedEntry()).thenReturn(positionOf(txns.get(txns.size() - 1)));
+        HeldDeletes deletes = new HeldDeletes(held);
+        endAndPublishEvent(txns.get(0), TxnState.COMMITTED);
+        assertThat(deletes.nextTurn(1)).hasSize(1);
+        clearInvocations(held);
+        for (TxnID txn : txns.subList(1, txns.size())) {
+            end(txn, txn.getLeastSigBits() % 2 == 0 ? TxnState.COMMITTED : TxnState.ABORTED);
+        }
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TxnIds.toKey(txns.get(1)), TxnState.COMMITTED)).get();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+
+        deletes.release();
+        assertThat(deletes.nextTurn(limit)).hasSize(limit);
+        deletes.release();
+        assertThat(deletes.nextTurn(limit)).hasSize(limit);
+        deletes.release();
+        assertThat(deletes.nextTurn(limit / 2)).hasSize(limit / 2);
+        deletes.release();
+
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+        verify(held, times(1)).casSegmentWatermark(any(), any(), any());
+        assertThat(txnStore.getSegmentWatermark(SEGMENT).get().orElseThrow().value())
+                .isEqualTo(new SegmentWatermark(10, txns.size()));
+    }
+
+    /** A txn with more records than the limit is stored alone, and the ones after it aren't held back. */
+    @Test
+    public void outcomesAreStoredTogetherUpToTheLimitOfTheirOpRecords() throws Exception {
+        int limit = MetadataTransactionBuffer.MAX_OP_RECORDS_DELETED_TOGETHER;
+        int[] opRecords = {1, limit / 2, limit + 1, limit / 2, limit / 2, 1};
+        List<TxnID> txns = new ArrayList<>();
+        for (int i = 0; i < opRecords.length; i++) {
+            TxnID txn = new TxnID(1, i + 1);
+            createOpenHeader(txn);
+            for (int j = 0; j < opRecords[i]; j++) {
+                txnStore.appendOp(TxnIds.toKey(txn), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+            }
+            txns.add(txn);
+        }
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        HeldDeletes deletes = new HeldDeletes(held);
+        for (TxnID txn : txns) {
+            endAndPublishEvent(txn, TxnState.COMMITTED);
+            Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnOngoing(txn)).isFalse());
+        }
+
+        for (List<Integer> turn : List.of(List.of(1), List.of(limit / 2), List.of(limit + 1),
+                List.of(limit / 2, limit / 2), List.of(1))) {
+            assertThat(deletes.nextTurn(turn.size())).isEqualTo(turn);
+            deletes.release();
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+    }
+
+    @Test
+    public void opRecordsAreDeletedAfterTheAbortedRecordsAndTheWatermark() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 5);
+        when(ledger.getLastConfirmedEntry()).thenReturn(positionOf(txns.get(4)));
+        HeldDeletes deletes = new HeldDeletes(held);
+        endAndPublishEvent(txns.get(0), TxnState.COMMITTED);
+        deletes.nextTurn(1);
+        List<CompletableFuture<Void>> abortedRecords = new ArrayList<>();
+        doAnswer(inv -> {
+            CompletableFuture<Void> release = new CompletableFuture<>();
+            abortedRecords.add(release);
+            return release;
+        }).when(held).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        CompletableFuture<Stat> watermark = new CompletableFuture<>();
+        doReturn(watermark).when(held).casSegmentWatermark(any(), any(), any());
+        clearInvocations(held);
+        for (TxnID txn : txns.subList(1, 5)) {
+            end(txn, txn.getLeastSigBits() <= 3 ? TxnState.ABORTED : TxnState.COMMITTED);
+        }
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent("event", TxnState.COMMITTED)).get();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+
+        deletes.release();
+        verify(held, timeout(10_000).times(2)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        abortedRecords.get(0).complete(null);
+        verify(held, after(200).never()).casSegmentWatermark(any(), any(), any());
+        abortedRecords.get(1).complete(null);
+        verify(held, timeout(10_000)).casSegmentWatermark(SEGMENT, new SegmentWatermark(10, 5), Optional.of(0L));
+        assertThat(deletes.pending()).isEmpty();
+        watermark.complete(new Stat(TxnPaths.segmentWatermarkPath(SEGMENT), 1, 0, 0, false, true));
+        assertThat(deletes.nextTurn(4)).hasSize(4);
+        deletes.release();
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+    }
+
+    /** No event comes after the last outcome, so the turn before it has to start the one that stores it. */
+    @Test
+    public void outcomeThatArrivesAtTheEndOfATurnIsStored() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        Runnable event = captureSegmentEvents(held);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        HeldDeletes deletes = new HeldDeletes(held);
+        for (int i = 0; i < 300; i++) {
+            TxnID first = new TxnID(2, i);
+            TxnID second = new TxnID(3, i);
+            for (TxnID txn : List.of(first, second)) {
+                createOpenHeader(txn);
+                tb.appendBufferToTxn(txn, 0, payload("txn")).get();
+            }
+            end(first, TxnState.COMMITTED);
+            event.run();
+            deletes.nextTurn(1);
+            end(second, TxnState.ABORTED);
+            // The first turn ends on another thread while the second outcome is applied on this one
+            CompletableFuture<Void> released = CompletableFuture.runAsync(deletes::release);
+            event.run();
+            released.get(10, TimeUnit.SECONDS);
+            deletes.nextTurn(1);
+            deletes.release();
+        }
+    }
+
+    private enum Step { ABORTED_RECORD, WATERMARK, DELETE }
+
+    @DataProvider
+    public Object[][] failingSteps() {
+        List<Object[]> cases = new ArrayList<>();
+        for (Step step : Step.values()) {
+            cases.add(new Object[]{step, false});
+            cases.add(new Object[]{step, true});
+        }
+        return cases.toArray(Object[][]::new);
+    }
+
+    /** The first turn fails, by a failed future or by an exception. The next one is stored without another event. */
+    @Test(dataProvider = "failingSteps")
+    public void outcomesWaitingBehindAFailedTurnAreStored(Step step, boolean thrown) throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        Runnable event = captureSegmentEvents(held);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 3);
+        awaitReadsOfFirstAppends(held, txns);
+        when(ledger.getLastConfirmedEntry()).thenReturn(positionOf(txns.get(2)));
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        for (Step each : Step.values()) {
+            AtomicBoolean first = new AtomicBoolean(true);
+            fail(held, each, inv -> {
+                if (!first.getAndSet(false)) {
+                    return callRealMethod(inv);
+                }
+                if (each != step) {
+                    // The next step of the first turn starts on the same thread
+                    return CompletableFuture.completedFuture(callRealMethod(inv).get(10, TimeUnit.SECONDS));
+                }
+                started.countDown();
+                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                if (thrown) {
+                    throw new IllegalStateException("not connected");
+                }
+                return FutureUtil.failedFuture(new MetadataStoreException("not connected"));
+            });
+        }
+        // The first turn runs on this thread, which the failing step blocks
+        CompletableFuture<Optional<Versioned<TxnHeader>>> read = new CompletableFuture<>();
+        doReturn(read).when(held).getHeader(TxnIds.toKey(txns.get(0)));
+        event.run();
+        end(txns.get(0), TxnState.ABORTED);
+        Optional<Versioned<TxnHeader>> ended = txnStore.getHeader(TxnIds.toKey(txns.get(0))).get();
+        CompletableFuture<Void> firstTurn = CompletableFuture.runAsync(() -> read.complete(ended));
+        assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+        end(txns.get(1), TxnState.ABORTED);
+        end(txns.get(2), TxnState.COMMITTED);
+        event.run();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+        release.countDown();
+        firstTurn.get(10, TimeUnit.SECONDS);
+
+        Awaitility.await().untilAsserted(() ->
+                assertThat(writeOpsOfTxns(txns.subList(1, 3))).isZero());
+        assertThat(writeOpsOf(txns.get(0))).as("not stored").isOne();
+        tb.storeFailedOutcomesAgain();
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+        for (TxnID aborted : txns.subList(0, 2)) {
+            assertThat(txnStore.getAbortedTxn(SEGMENT, TxnIds.toKey(aborted)).get()).isPresent();
+        }
+        assertAbortsNotKeptForStoring(tb, txns.subList(0, 2));
+    }
+
+    @Test
+    public void failedOutcomeDoesNotHoldTheOthersOfItsTurnBack() throws Exception {
+        TxnMetadataStore failing = spy(txnStore);
+        Runnable event = captureSegmentEvents(failing);
+        MetadataTransactionBuffer tb = newBuffer(failing);
+        List<TxnID> txns = appendedTxns(tb, 6);
+        HeldDeletes deletes = new HeldDeletes(failing);
+        end(txns.get(0), TxnState.COMMITTED);
+        event.run();
+        deletes.nextTurn(1);
+        TxnID abortFails = txns.get(1);
+        TxnID deleteFails = txns.get(2);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("not connected"))).when(failing)
+                .putAbortedTxn(eq(SEGMENT), eq(TxnIds.toKey(abortFails)), anyLong(), anyLong());
+        for (TxnID txn : txns.subList(1, 6)) {
+            end(txn, txn.getLeastSigBits() <= 4 ? TxnState.ABORTED : TxnState.COMMITTED);
+        }
+        event.run();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+        deletes.release();
+        deletes.nextTurn(4);
+        deletes.fail(TxnIds.toKey(deleteFails));
+        deletes.release();
+
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isEqualTo(2));
+        assertThat(writeOpsOf(abortFails)).isOne();
+        assertThat(writeOpsOf(deleteFails)).isOne();
+        deletes.stopHolding();
+        // One that ends later isn't held back either
+        TxnID later = new TxnID(1, 7);
+        createOpenHeader(later);
+        tb.appendBufferToTxn(later, 0, payload("txn")).get();
+        end(later, TxnState.ABORTED);
+        event.run();
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(later)).isZero());
+        assertThat(writeOpsOnSegment()).isEqualTo(2);
+
+        // The one that can't be stored yet is kept from being pruned with a lower position of another owner
+        txnStore.putAbortedTxn(SEGMENT, TxnIds.toKey(abortFails), 5, 0).get();
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
+        tb.pruneTrimmedAbortedTxns().get();
+        assertThat(tb.isTxnAborted(abortFails, positionOf(abortFails))).isTrue();
+
+        doCallRealMethod().when(failing).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        clearInvocations(failing);
+        tb.storeFailedOutcomesAgain();
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+        verify(failing, times(1)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        verify(failing).putAbortedTxn(SEGMENT, TxnIds.toKey(abortFails), 10, abortFails.getLeastSigBits());
+        assertAbortsNotKeptForStoring(tb, List.of(abortFails, deleteFails, txns.get(3), later));
+    }
+
+    @Test
+    public void failedOutcomesAreStoredAgainAfterAPauseThatGetsLonger() throws Exception {
+        List<Runnable> retries = Collections.synchronizedList(new ArrayList<>());
+        List<Long> pauses = Collections.synchronizedList(new ArrayList<>());
+        ScheduledFuture<?> scheduled = mock(ScheduledFuture.class);
+        mockBrokerExecutor((command, delayMs) -> {
+            if (delayMs == MetadataTransactionBuffer.HOLDING_TXN_CHECK_INTERVAL.toMillis()) {
+                return mock(ScheduledFuture.class);
+            }
+            pauses.add(delayMs);
+            retries.add(command);
+            return scheduled;
         });
-        assertThat(tb.isTxnAborted(txn, accepted)).isTrue();
-        assertThat(tb.getCommittedTxnCount()).isZero();
+        TxnMetadataStore failing = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(failing);
+        List<TxnID> txns = appendedTxns(tb, 2);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("not connected"))).when(failing)
+                .putAbortedTxn(any(), any(), anyLong(), anyLong());
+        endAndPublishEvent(txns.get(0), TxnState.ABORTED);
+        for (int i = 1; i <= 8; i++) {
+            int expected = i;
+            Awaitility.await().untilAsserted(() -> assertThat(retries).hasSize(expected));
+            if (i < 8) {
+                retries.get(i - 1).run();
+            }
+        }
+        assertThat(pauses).containsExactly(1_000L, 2_000L, 4_000L, 8_000L, 16_000L, 32_000L, 60_000L, 60_000L);
+        // Waits for the retry that is scheduled already
+        endAndPublishEvent(txns.get(1), TxnState.ABORTED);
+        verify(failing, timeout(10_000)).putAbortedTxn(eq(SEGMENT), eq(TxnIds.toKey(txns.get(1))), anyLong(),
+                anyLong());
+        assertThat(retries).hasSize(8);
+
+        tb.closeAsync().get();
+        verify(scheduled).cancel(false);
+        clearInvocations(failing);
+        retries.get(7).run();
+        verify(failing, after(200).never()).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        assertThat(writeOpsOnSegment()).as("left to the next owner").isEqualTo(2);
+    }
+
+    @Test
+    public void outcomesAreStoredAgainAfterAWatermarkWriteFailed() throws Exception {
+        TxnMetadataStore failing = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(failing);
+        List<TxnID> txns = appendedTxns(tb, 2);
+        when(ledger.getLastConfirmedEntry()).thenReturn(positionOf(txns.get(1)));
+        CompletableFuture<Stat> watermark = new CompletableFuture<>();
+        doReturn(watermark).doCallRealMethod().when(failing).casSegmentWatermark(any(), any(), any());
+        endAndPublishEvent(txns.get(0), TxnState.ABORTED);
+        verify(failing, timeout(10_000)).casSegmentWatermark(any(), any(), any());
+        watermark.completeExceptionally(new MetadataStoreException("timeout"));
+        assertThat(writeOpsOf(txns.get(0))).isOne();
+
+        endAndPublishEvent(txns.get(1), TxnState.COMMITTED);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txns.get(1))).isZero());
+        assertThat(writeOpsOf(txns.get(0))).isOne();
+        tb.storeFailedOutcomesAgain();
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+        // The aborted record was stored the first time
+        verify(failing, times(1)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        assertThat(txnStore.getSegmentWatermark(SEGMENT).get().orElseThrow().value())
+                .isEqualTo(new SegmentWatermark(10, 2));
+    }
+
+    private enum VersionRead { WORKS, FAILS, THROWS }
+
+    @DataProvider
+    public Object[][] versionReads() {
+        return Arrays.stream(VersionRead.values()).map(read -> new Object[]{read}).toArray(Object[][]::new);
+    }
+
+    /** The write is stored but reported as failed, so the next one finds a version that this buffer doesn't know. */
+    @Test(dataProvider = "versionReads")
+    public void laterOutcomesAreStoredAfterAWatermarkWriteThatTimedOutButWasStored(VersionRead versionRead)
+            throws Exception {
+        TxnMetadataStore failing = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(failing);
+        List<TxnID> txns = appendedTxns(tb, 13);
+        doAnswer(inv -> txnStore.casSegmentWatermark(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2))
+                .thenCompose(__ -> FutureUtil.failedFuture(new MetadataStoreException("timeout"))))
+                .doCallRealMethod().when(failing).casSegmentWatermark(any(), any(), any());
+        if (versionRead == VersionRead.FAILS) {
+            doReturn(FutureUtil.failedFuture(new MetadataStoreException("timeout"))).doCallRealMethod()
+                    .when(failing).getSegmentWatermark(any());
+        } else if (versionRead == VersionRead.THROWS) {
+            doThrow(new IllegalStateException("closed")).doCallRealMethod()
+                    .when(failing).getSegmentWatermark(any());
+        }
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 13));
+        endAndPublishEvent(txns.get(0), TxnState.COMMITTED);
+        verify(failing, timeout(10_000)).casSegmentWatermark(any(), any(), any());
+        Awaitility.await().untilAsserted(() ->
+                assertThat(txnStore.getSegmentWatermark(SEGMENT).get()).isPresent());
+
+        // Finds the conflict, and the second one too if the version wasn't read
+        int conflicts = versionRead == VersionRead.WORKS ? 1 : 2;
+        for (int i = 1; i < txns.size(); i++) {
+            TxnID txn = txns.get(i);
+            endAndPublishEvent(txn, i % 2 == 0 ? TxnState.COMMITTED : TxnState.ABORTED);
+            Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnOngoing(txn)).isFalse());
+            verify(failing, timeout(10_000).times(i + 1)).casSegmentWatermark(any(), any(), any());
+            if (i > conflicts) {
+                Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txn)).isZero());
+            }
+        }
+        tb.storeFailedOutcomesAgain();
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txns.get(0))).isZero());
+        assertThat(writeOpsOnSegment()).as("those of the conflicts").isEqualTo(conflicts);
+
+        tb.closeAsync().get();
+        assertEverythingIsStoredAfterALoad(txns.stream().filter(txn -> txn.getLeastSigBits() % 2 == 0).toList(),
+                txns.stream().filter(txn -> txn.getLeastSigBits() % 2 != 0).toList());
+    }
+
+    /** The conflict can come from another owner of the segment, which may still need the op records. */
+    @Test
+    public void opRecordsStayUntilTheNextLoadAfterAnotherOwnerStoredTheWatermark() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        Runnable event = captureSegmentEvents(held);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 5);
+        HeldDeletes deletes = new HeldDeletes(held);
+        end(txns.get(0), TxnState.COMMITTED);
+        event.run();
+        deletes.nextTurn(1);
+        long version = txnStore.getSegmentWatermark(SEGMENT).get().orElseThrow().version();
+        txnStore.casSegmentWatermark(SEGMENT, new SegmentWatermark(9, 7), Optional.of(version)).get();
+        for (TxnID txn : txns.subList(1, 4)) {
+            end(txn, txn.getLeastSigBits() == 3 ? TxnState.COMMITTED : TxnState.ABORTED);
+        }
+        event.run();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isEqualTo(1));
+        deletes.stopHolding();
+        deletes.release();
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txns.get(0))).isZero());
+
+        when(ledger.getLastConfirmedEntry()).thenReturn(positionOf(txns.get(4)));
+        endAndPublishEvent(txns.get(4), TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txns.get(4))).isZero());
+        tb.storeFailedOutcomesAgain();
+        assertThat(writeOpsOfTxns(txns.subList(1, 4))).as("not tried again").isEqualTo(3);
+
+        tb.closeAsync().get();
+        assertEverythingIsStoredAfterALoad(List.of(txns.get(1), txns.get(3), txns.get(4)),
+                List.of(txns.get(0), txns.get(2)));
+    }
+
+    /** The conflict counts for the whole turn, also for an outcome that would be tried again otherwise. */
+    @Test
+    public void abortThatFailedIsLeftToTheNextLoadAfterAVersionConflict() throws Exception {
+        TxnMetadataStore failing = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(failing);
+        TxnID txn = appendedTxns(tb, 1).get(0);
+        when(ledger.getLastConfirmedEntry()).thenReturn(positionOf(txn));
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("not connected"))).doCallRealMethod()
+                .when(failing).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        txnStore.casSegmentWatermark(SEGMENT, new SegmentWatermark(9, 7), Optional.of(-1L)).get();
+        endAndPublishEvent(txn, TxnState.ABORTED);
+        // By the recovery, and after the conflict
+        verify(failing, timeout(10_000).times(2)).getSegmentWatermark(any());
+
+        // The end of another turn, so that of the first one has come too
+        TxnID later = new TxnID(1, 2);
+        createOpenHeader(later);
+        tb.appendBufferToTxn(later, 0, payload("txn")).get();
+        when(ledger.getLastConfirmedEntry()).thenReturn(positionOf(later));
+        endAndPublishEvent(later, TxnState.COMMITTED);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(later)).isZero());
+        tb.storeFailedOutcomesAgain();
+        verify(failing, after(200).times(1)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        assertThat(writeOpsOf(txn)).isOne();
+        assertThat(tb.isTxnAborted(txn, positionOf(txn))).isTrue();
+
+        tb.closeAsync().get();
+        assertEverythingIsStoredAfterALoad(List.of(txn), List.of(later));
+    }
+
+    /** The delete that throws doesn't end the turn while another one is in progress. */
+    @Test
+    public void turnWaitsForItsDeletesWhenOneThrows() throws Exception {
+        MetadataStore spiedStore = spy(store);
+        TxnMetadataStore metadata = new TxnMetadataStore(spiedStore);
+        MetadataTransactionBuffer tb = newBuffer(metadata);
+        TxnID txn = appendedTxns(tb, 1).get(0);
+        tb.appendBufferToTxn(txn, 1, payload("second")).get();
+        tb.appendBufferToTxn(txn, 2, payload("third")).get();
+        CompletableFuture<Void> first = new CompletableFuture<>();
+        doReturn(first).doThrow(new IllegalStateException("closed")).doCallRealMethod()
+                .when(spiedStore).delete(any(), any(), any());
+        endAndPublishEvent(txn, TxnState.COMMITTED);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txn)).as("the third is deleted").isEqualTo(2));
+
+        CompletableFuture<Void> deleted = tb.clearSnapshotAndClose();
+        assertThat(deleted).isNotDone();
+        first.complete(null);
+        deleted.get(10, TimeUnit.SECONDS);
+    }
+
+    /** A plain publish's watermark gets its turn between two turns of outcomes. */
+    @Test
+    public void nextTurnComesAfterTheStateUpdatesThatWaitAlready() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 2);
+        HeldDeletes deletes = new HeldDeletes(held);
+        endAndPublishEvent(txns.get(0), TxnState.COMMITTED);
+        deletes.nextTurn(1);
+        endAndPublishEvent(txns.get(1), TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+        List<String> writes = Collections.synchronizedList(new ArrayList<>());
+        fail(held, Step.WATERMARK, inv -> {
+            writes.add("watermark");
+            return callRealMethod(inv);
+        });
+        fail(held, Step.ABORTED_RECORD, inv -> {
+            writes.add("aborted record");
+            return callRealMethod(inv);
+        });
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 3));
+        tb.syncMaxReadPositionForNormalPublish(PositionFactory.create(10, 3), false);
+
+        deletes.stopHolding();
+        deletes.release();
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+        assertThat(writes).containsExactly("watermark", "aborted record");
+    }
+
+    @Test
+    public void stackDoesNotGrowWithTheNumberOfTurns() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        int turns = 20;
+        List<TxnID> txns = appendedTxns(tb, 1 + turns * MetadataTransactionBuffer.MAX_OUTCOMES_STORED_TOGETHER);
+        HeldDeletes deletes = new HeldDeletes(held);
+        endAndPublishEvent(txns.get(0), TxnState.COMMITTED);
+        deletes.nextTurn(1);
+        for (TxnID txn : txns.subList(1, txns.size())) {
+            end(txn, TxnState.COMMITTED);
+        }
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent("event", TxnState.COMMITTED)).get();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+        List<Integer> depths = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            depths.add(Thread.currentThread().getStackTrace().length);
+            return CompletableFuture.completedFuture(0);
+        }).when(held).deleteOpsAtVersion(any());
+
+        deletes.release();
+
+        Awaitility.await().untilAsserted(() -> assertThat(depths).hasSize(txns.size() - 1));
+        assertThat(Collections.max(depths)).isLessThan(depths.get(0) + 50);
+    }
+
+    /** Its append ends while a turn is running: it's stored by the next one, with the position of its entry. */
+    @Test
+    public void abortWhoseAppendEndsDuringATurnIsStoredByTheNext() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        TxnID first = appendedTxns(tb, 1).get(0);
+        TxnID late = new TxnID(1, 2);
+        createOpenHeader(late);
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        appendAndAwaitSubmission(tb, late, new ArrayList<>(), submitted);
+        HeldDeletes deletes = new HeldDeletes(held);
+        endAndPublishEvent(late, TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnAborted(late, null)).isTrue());
+        endAndPublishEvent(first, TxnState.COMMITTED);
+        deletes.nextTurn(1);
+
+        confirm(submitted.get(0), 21);
+        assertThat(txnStore.getAbortedTxn(SEGMENT, TxnIds.toKey(late)).get()).isEmpty();
+        deletes.stopHolding();
+        deletes.release();
+
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, TxnIds.toKey(late)).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(10, 21));
+    }
+
+    private enum StopAfter { NOTHING, SOME_ABORTED_RECORDS, ABORTED_RECORDS, WATERMARK, SOME_DELETES, FAILED_DELETE }
+
+    @DataProvider
+    public Object[][] stopAfter() {
+        return Arrays.stream(StopAfter.values()).map(step -> new Object[]{step}).toArray(Object[][]::new);
+    }
+
+    /** The broker stops in the middle of a turn with commits and aborts, and the segment is loaded again. */
+    @Test(dataProvider = "stopAfter")
+    public void loadAfterACrashDuringATurnFindsAllOutcomes(StopAfter stopAfter) throws Exception {
+        TxnMetadataStore stopping = spy(txnStore);
+        Runnable event = captureSegmentEvents(stopping);
+        MetadataTransactionBuffer tb = newBuffer(stopping);
+        List<TxnID> txns = appendedTxns(tb, 6);
+        for (TxnID txn : txns) {
+            // Another record each, so that a txn can be half deleted
+            tb.appendBufferToTxn(txn, 1, payload("second")).get();
+        }
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 12));
+        HeldDeletes deletes = new HeldDeletes(stopping);
+        end(txns.get(0), TxnState.COMMITTED);
+        event.run();
+        deletes.nextTurn(1);
+        // The last one stays open
+        List<TxnID> aborted = List.of(txns.get(1), txns.get(3));
+        List<TxnID> committed = List.of(txns.get(0), txns.get(2), txns.get(4));
+        for (TxnID txn : txns.subList(1, 5)) {
+            end(txn, aborted.contains(txn) ? TxnState.ABORTED : TxnState.COMMITTED);
+        }
+        event.run();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isEqualTo(1));
+
+        AtomicInteger stopped = new AtomicInteger();
+        AtomicInteger abortedRecords = new AtomicInteger();
+        int abortedRecordsStored = switch (stopAfter) {
+            case NOTHING -> 0;
+            case SOME_ABORTED_RECORDS -> 1;
+            default -> 2;
+        };
+        fail(stopping, Step.ABORTED_RECORD, inv -> {
+            if (abortedRecords.incrementAndGet() <= abortedRecordsStored) {
+                return callRealMethod(inv);
+            }
+            stopped.incrementAndGet();
+            return new CompletableFuture<>();
+        });
+        if (stopAfter == StopAfter.ABORTED_RECORDS) {
+            fail(stopping, Step.WATERMARK, inv -> {
+                stopped.incrementAndGet();
+                return new CompletableFuture<>();
+            });
+        }
+        AtomicInteger deleted = new AtomicInteger();
+        fail(stopping, Step.DELETE, inv -> {
+            List<OpRecord> records = inv.getArgument(0);
+            int number = deleted.incrementAndGet();
+            if (stopAfter == StopAfter.FAILED_DELETE) {
+                return number != 1 ? callRealMethod(inv)
+                        : FutureUtil.failedFuture(new MetadataStoreException("not connected"));
+            }
+            stopped.incrementAndGet();
+            if (stopAfter == StopAfter.SOME_DELETES && number <= 2) {
+                txnStore.deleteOpsAtVersion(number == 1 ? records : records.subList(0, 1)).get();
+            }
+            return new CompletableFuture<>();
+        });
+        deletes.release();
+        int left = switch (stopAfter) {
+            case SOME_DELETES -> 7;
+            case FAILED_DELETE -> 4;
+            default -> 10;
+        };
+        int stoppedCalls = switch (stopAfter) {
+            case NOTHING -> 2;
+            case SOME_ABORTED_RECORDS, ABORTED_RECORDS -> 1;
+            case WATERMARK, SOME_DELETES -> 4;
+            case FAILED_DELETE -> 0;
+        };
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(stopped).hasValue(stoppedCalls);
+            assertThat(writeOpsOnSegment()).isEqualTo(left);
+        });
+        // Not a clean close: that wouldn't store anything either
+        tb.closeAsync().get();
+
+        TxnID open = txns.get(5);
+        MetadataTransactionBuffer next = newBuffer(txnStore);
+        assertThat(next.isTxnOngoing(open)).isTrue();
+        assertThat(next.getMaxReadPosition()).isLessThan(positionOf(open));
+        assertVisible(next, aborted, committed);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isEqualTo(2));
+        endAndPublishEvent(open, TxnState.COMMITTED);
+        Awaitility.await().untilAsserted(() -> assertThat(next.getMaxReadPosition())
+                .isEqualTo(ledger.getLastConfirmedEntry()));
+        assertVisible(next, aborted, committed);
+        next.closeAsync().get();
+        List<TxnID> committedNow = new ArrayList<>(committed);
+        committedNow.add(open);
+        assertEverythingIsStoredAfterALoad(aborted, committedNow);
+    }
+
+    /** The watermark is above the entries of an abort that isn't stored. Only its op record tells the next load. */
+    @Test
+    public void abortBelowTheWatermarkStaysHiddenAfterACrashBeforeItIsStored() throws Exception {
+        TxnMetadataStore failing = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(failing);
+        TxnID txn = appendedTxns(tb, 1).get(0);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("not connected"))).when(failing)
+                .putAbortedTxn(any(), any(), anyLong(), anyLong());
+        endAndPublishEvent(txn, TxnState.ABORTED);
+        verify(failing, timeout(10_000)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        Position plain = PositionFactory.create(10, 2);
+        when(ledger.getLastConfirmedEntry()).thenReturn(plain);
+        tb.syncMaxReadPositionForNormalPublish(plain, false);
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getSegmentWatermark(SEGMENT).get().orElseThrow()
+                .value()).isEqualTo(new SegmentWatermark(10, 2)));
+        tb.closeAsync().get();
+
+        MetadataTransactionBuffer next = newBuffer(txnStore);
+        assertThat(next.isTxnAborted(txn, positionOf(txn))).isTrue();
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+        when(ledger.getFirstPosition()).thenReturn(positionOf(txn));
+        next.pruneTrimmedAbortedTxns().get();
+        next.closeAsync().get();
+        assertEverythingIsStoredAfterALoad(List.of(txn), List.of());
+    }
+
+    @Test
+    public void closeDoesNotWaitForATurnAndLeavesTheOthersToTheNextOwner() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 3);
+        when(ledger.getLastConfirmedEntry()).thenReturn(positionOf(txns.get(2)));
+        CompletableFuture<Void> release = holdAbortedRecords(held);
+        endAndPublishEvent(txns.get(0), TxnState.ABORTED);
+        verify(held, timeout(10_000)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        endAndPublishEvent(txns.get(1), TxnState.ABORTED);
+        endAndPublishEvent(txns.get(2), TxnState.COMMITTED);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+
+        assertThat(tb.closeAsync()).isCompleted();
+        MetadataTransactionBuffer next = newBuffer(txnStore);
+        assertVisible(next, txns.subList(0, 2), txns.subList(2, 3));
+        assertThat(next.getMaxReadPosition()).isEqualTo(positionOf(txns.get(2)));
+        release.complete(null);
+        verify(held, after(200).times(1)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+        next.closeAsync().get();
+        assertEverythingIsStoredAfterALoad(txns.subList(0, 2), txns.subList(2, 3));
+    }
+
+    @Test
+    public void deleteWaitsOnlyForTheTurnInProgress() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 2);
+        HeldDeletes deletes = new HeldDeletes(held);
+        endAndPublishEvent(txns.get(0), TxnState.COMMITTED);
+        deletes.nextTurn(1);
+        endAndPublishEvent(txns.get(1), TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+
+        CompletableFuture<Void> deleted = tb.clearSnapshotAndClose();
+        assertThat(deleted).isNotDone();
+        deletes.release();
+        deleted.get(10, TimeUnit.SECONDS);
+
+        verify(held, after(200).never()).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        assertThat(writeOpsOf(txns.get(0))).isZero();
+        // The topic's delete failed
+        assertEverythingIsStoredAfterALoad(txns.subList(1, 2), txns.subList(0, 1));
+    }
+
+    /** Opens the txns (1, 1) to (1, n), each with one entry at the position of {@link #positionOf}. */
+    private List<TxnID> appendedTxns(MetadataTransactionBuffer tb, int count) throws Exception {
+        List<TxnID> txns = new ArrayList<>();
+        for (int i = 1; i <= count; i++) {
+            TxnID txn = new TxnID(1, i);
+            createOpenHeader(txn);
+            assertThat(tb.appendBufferToTxn(txn, 0, payload("txn")).get()).isEqualTo(positionOf(txn));
+            txns.add(txn);
+        }
+        return txns;
+    }
+
+    /** The header is read before the first append of a txn, and once more after its op record was written. */
+    private static void awaitReadsOfFirstAppends(TxnMetadataStore spied, List<TxnID> txns) {
+        for (TxnID txn : txns) {
+            verify(spied, timeout(10_000).times(2)).getHeader(TxnIds.toKey(txn));
+        }
+    }
+
+    private static Position positionOf(TxnID txn) {
+        return PositionFactory.create(10, txn.getLeastSigBits());
+    }
+
+    /** Holds the deletes of op records back, to see which outcomes are stored together. */
+    private final class HeldDeletes {
+        private record Delete(List<OpRecord> records, CompletableFuture<Integer> result) {
+        }
+
+        private final List<Delete> pending = new ArrayList<>();
+        private boolean holding = true;
+
+        HeldDeletes(TxnMetadataStore spied) {
+            doAnswer(inv -> {
+                List<OpRecord> records = inv.getArgument(0);
+                synchronized (pending) {
+                    if (holding) {
+                        Delete delete = new Delete(records, new CompletableFuture<>());
+                        pending.add(delete);
+                        return delete.result();
+                    }
+                }
+                return txnStore.deleteOpsAtVersion(records);
+            }).when(spied).deleteOpsAtVersion(any());
+        }
+
+        List<Integer> pending() {
+            synchronized (pending) {
+                return pending.stream().map(delete -> delete.records().size()).toList();
+            }
+        }
+
+        /** Waits for the deletes of a turn, and returns the number of records of each. */
+        List<Integer> nextTurn(int txns) {
+            Awaitility.await().pollInterval(Duration.ofMillis(5))
+                    .untilAsserted(() -> assertThat(pending()).hasSize(txns));
+            return pending();
+        }
+
+        void fail(String txnIdKey) {
+            synchronized (pending) {
+                Delete delete = pending.stream()
+                        .filter(d -> d.records().get(0).txnId().equals(txnIdKey)).findFirst().orElseThrow();
+                pending.remove(delete);
+                pending.add(new Delete(List.of(), delete.result()));
+                delete.result().completeExceptionally(new MetadataStoreException("not connected"));
+            }
+        }
+
+        /** Deletes the records of the turn. */
+        void release() {
+            List<Delete> turn;
+            synchronized (pending) {
+                turn = List.copyOf(pending);
+                pending.clear();
+            }
+            turn.forEach(delete -> txnStore.deleteOpsAtVersion(delete.records())
+                    .thenAccept(delete.result()::complete));
+        }
+
+        void stopHolding() {
+            synchronized (pending) {
+                holding = false;
+            }
+        }
+    }
+
+    private static void fail(TxnMetadataStore spied, Step step, Answer<?> answer) {
+        switch (step) {
+            case ABORTED_RECORD ->
+                    doAnswer(answer).when(spied).putAbortedTxn(any(), any(), anyLong(), anyLong());
+            case WATERMARK -> doAnswer(answer).when(spied).casSegmentWatermark(any(), any(), any());
+            case DELETE -> doAnswer(answer).when(spied).deleteOpsAtVersion(any());
+            default -> throw new IllegalArgumentException(step.toString());
+        }
+    }
+
+    private static void assertVisible(MetadataTransactionBuffer tb, List<TxnID> aborted, List<TxnID> committed) {
+        for (TxnID txn : aborted) {
+            assertThat(tb.isTxnAborted(txn, positionOf(txn))).as("%s hidden", txn).isTrue();
+        }
+        for (TxnID txn : committed) {
+            assertThat(tb.isTxnAborted(txn, positionOf(txn))).as("%s hidden", txn).isFalse();
+        }
+    }
+
+    /** All of the segment's txns have ended. The second load has only the aborted records to go by. */
+    private void assertEverythingIsStoredAfterALoad(List<TxnID> aborted, List<TxnID> committed) throws Exception {
+        for (int i = 0; i < 2; i++) {
+            MetadataTransactionBuffer tb = newBuffer(txnStore);
+            assertVisible(tb, aborted, committed);
+            assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
+            Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+            tb.closeAsync().get();
+        }
+        for (TxnID txn : aborted) {
+            assertThat(txnStore.getAbortedTxn(SEGMENT, TxnIds.toKey(txn)).get()).as("record of %s", txn).isPresent();
+        }
+    }
+
+    /** An abort is pruned with its data once it's stored: it was counted down as often as it was applied. */
+    private void assertAbortsNotKeptForStoring(MetadataTransactionBuffer tb, List<TxnID> aborted) throws Exception {
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(11, 0));
+        Awaitility.await().untilAsserted(() -> {
+            tb.pruneTrimmedAbortedTxns().get();
+            for (TxnID txn : aborted) {
+                assertThat(tb.isTxnAborted(txn, positionOf(txn))).as("%s kept", txn).isFalse();
+            }
+        });
+    }
+
+    private void mockBrokerExecutor(BiFunction<Runnable, Long, ScheduledFuture<?>> schedule) {
+        ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        doAnswer(inv -> schedule.apply(inv.getArgument(0),
+                inv.<TimeUnit>getArgument(2).toMillis(inv.getArgument(1))))
+                .when(executor).schedule(any(Runnable.class), anyLong(), any());
+        doAnswer(inv -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        }).when(executor).execute(any());
+        BrokerService brokerService = mock(BrokerService.class);
+        PulsarService pulsar = mock(PulsarService.class);
+        when(topic.getBrokerService()).thenReturn(brokerService);
+        when(brokerService.getPulsar()).thenReturn(pulsar);
+        when(pulsar.getExecutor()).thenReturn(executor);
+        when(pulsar.getConfiguration()).thenReturn(new ServiceConfiguration());
+    }
+
+    private static CompletableFuture<Void> holdAbortedRecords(TxnMetadataStore spied) {
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(inv -> release.thenCompose(__ -> callRealMethod(inv)))
+                .when(spied).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        return release;
+    }
+
+    private static CompletableFuture<?> callRealMethod(InvocationOnMock inv) {
+        try {
+            return (CompletableFuture<?>) inv.callRealMethod();
+        } catch (Throwable e) {
+            return FutureUtil.failedFuture(e);
+        }
+    }
+
+    /** Returns what delivers an event to the buffer that is created next with the store. */
+    private static Runnable captureSegmentEvents(TxnMetadataStore spied) throws Exception {
+        AtomicReference<Consumer<String>> listener = new AtomicReference<>();
+        doAnswer(inv -> {
+            listener.set(inv.getArgument(1));
+            return inv.callRealMethod();
+        }).when(spied).subscribeSegmentEvents(any(), any());
+        return () -> listener.get().accept("event");
+    }
+
+    private long writeOpsOfTxns(List<TxnID> txns) throws Exception {
+        long count = 0;
+        for (TxnID txn : txns) {
+            count += writeOpsOf(txn);
+        }
+        return count;
     }
 
     /** The previous owner's aborted record tells the outcome, and has to cover the message accepted meanwhile. */
@@ -2317,53 +3379,34 @@ public class MetadataTransactionBufferTest {
         return ops.size();
     }
 
+    /**
+     * Aborted txns whose aborted records the previous owner hasn't stored: only their op records are left. They must be
+     * known as aborted when the topic is told what is readable, which is before their outcomes are applied.
+     */
     @Test
-    public void recoveryDiscoveredAbortedTxns_filteredImmediatelyAfterRecovery() throws Exception {
-        // Regression for the recovery race: txns whose headers are ABORTED and whose only remaining
-        // trace is a leftover /txn/op record — no durable aborted record was ever written (the
-        // previous broker crashed before applyTerminalNow persisted it). isTxnAborted must return
-        // true for every such txn the instant recovery completes. ABORTED recovery entries aren't
-        // watermark-pinned, so any visibility window here would expose the aborted data.
-        //
-        // The race only opens with multiple terminal txns: the first applyTerminalNow runs
-        // synchronously (stateTail was complete) and adds itself, but a second is queued behind the
-        // first's in-flight persist chain. We force exactly that by hanging the first putAbortedTxn,
-        // so the second txn's queued apply cannot run before recovery completes — only the
-        // synchronous hydrate in applyHeaderForRecovery makes it filtered in time.
-
-        TxnID abortedA = new TxnID(7, 42);
-        TxnID abortedB = new TxnID(7, 43);
-        for (TxnID t : new TxnID[] {abortedA, abortedB}) {
-            createOpenHeader(t);
-            abortTxn(t);
-            // Leftover op record on this segment; no putAbortedTxn — durable aborted record is gone.
-            txnStore.appendOp(TxnIds.toKey(t),
-                    new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+    public void recoveryDiscoveredAbortedTxns_filteredWhenTheTopicCanRead() throws Exception {
+        List<TxnID> aborted = List.of(new TxnID(7, 42), new TxnID(7, 43));
+        for (TxnID txn : aborted) {
+            createOpenHeader(txn);
+            abortTxn(txn);
+            txnStore.appendOp(TxnIds.toKey(txn), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
         }
-
-        // Spy the store and hang the first persisted-aborted-record write so its apply chain stays
-        // in flight, blocking any txn queued behind it on stateTail.
-        TxnMetadataStore spied = org.mockito.Mockito.spy(txnStore);
-        CompletableFuture<Stat> firstPut = new CompletableFuture<>();
-        java.util.concurrent.atomic.AtomicBoolean first = new java.util.concurrent.atomic.AtomicBoolean(true);
+        // Until the test has the buffer
+        TxnMetadataStore held = spy(txnStore);
+        CompletableFuture<Void> scan = new CompletableFuture<>();
+        doAnswer(inv -> scan.thenCompose(__ -> callRealMethod(inv))).when(held).listWritesBySegment(any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, held);
+        List<Boolean> filtered = Collections.synchronizedList(new ArrayList<>());
         doAnswer(inv -> {
-            if (first.getAndSet(false)) {
-                return firstPut;
-            }
-            return inv.callRealMethod();
-        }).when(spied).putAbortedTxn(any(), any(), org.mockito.ArgumentMatchers.anyLong(),
-                org.mockito.ArgumentMatchers.anyLong());
+            aborted.forEach(txn -> filtered.add(tb.isTxnAborted(txn, PositionFactory.create(10, 0))));
+            return null;
+        }).when(topic).updateLastDispatchablePosition(any());
 
-        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spied);
-        tb.checkIfTBRecoverCompletely().get();
+        scan.complete(null);
+        tb.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS);
 
-        // Both must be filtered as of recovery completion — without the synchronous hydrate, the
-        // txn queued behind the hung persist would still read as visible here.
-        assertThat(tb.isTxnAborted(abortedA, PositionFactory.create(10, 0))).isTrue();
-        assertThat(tb.isTxnAborted(abortedB, PositionFactory.create(10, 0))).isTrue();
-
-        // Release the hung write so the apply chain can drain cleanly.
-        firstPut.complete(null);
+        assertThat(filtered).hasSizeGreaterThanOrEqualTo(2).containsOnly(true);
+        aborted.forEach(txn -> assertThat(tb.isTxnAborted(txn, PositionFactory.create(10, 0))).isTrue());
     }
 
     @Test

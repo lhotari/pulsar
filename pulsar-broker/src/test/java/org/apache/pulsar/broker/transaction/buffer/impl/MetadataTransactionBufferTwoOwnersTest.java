@@ -51,6 +51,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.transaction.metadata.AbortedTxnRecord;
 import org.apache.pulsar.broker.transaction.metadata.TxnEvent;
 import org.apache.pulsar.broker.transaction.metadata.TxnHeader;
 import org.apache.pulsar.broker.transaction.metadata.TxnIds;
@@ -199,6 +200,42 @@ public class MetadataTransactionBufferTwoOwnersTest extends MockedBookKeeperTest
 
         Awaitility.await().until(() -> !newOwner.isTxnOngoing(TXN));
         assertThat(newOwner.isTxnAborted(TXN, ofNewOwner)).isTrue();
+    }
+
+    /**
+     * The segment is taken over while the previous owner has applied an abort and not stored it. It stores it after the
+     * new owner has.
+     */
+    @Test
+    public void abortThatPreviousOwnerHasAppliedButNotStoredStaysHidden() throws Exception {
+        TxnMetadataStore previousStore = spy(txnStore);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(inv -> release.thenCompose(__ -> txnStore.putAbortedTxn(inv.getArgument(0), inv.getArgument(1),
+                inv.getArgument(2), inv.getArgument(3))))
+                .when(previousStore).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        ManagedLedgerImpl previousLedger = (ManagedLedgerImpl) factory.open("segment");
+        MetadataTransactionBuffer previous = recoveredBuffer(previousLedger, previousStore);
+        Position ofPrevious = append(previous);
+        end(TxnState.ABORTED);
+        verify(previousStore, timeout(10_000)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        assertThat(previous.isTxnAborted(TXN, ofPrevious)).isTrue();
+
+        ManagedLedgerImpl newLedger = openAsNextOwner();
+        MetadataTransactionBuffer newOwner = recoveredBuffer(newLedger, txnStore);
+        assertThat(newOwner.isTxnAborted(TXN, ofPrevious)).as("hidden after the load").isTrue();
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords()).isEmpty());
+        AbortedTxnRecord stored = txnStore.getAbortedTxn(SEGMENT, TXN_KEY).get().orElseThrow().value();
+
+        release.complete(null);
+        // By its load, and after the conflict with the watermark of the new owner. It stops there.
+        verify(previousStore, timeout(10_000).times(2)).getSegmentWatermark(SEGMENT);
+        // Waits for the end of the update
+        previous.clearSnapshotAndClose().get(10, TimeUnit.SECONDS);
+        verify(previousStore, never()).deleteOpsAtVersion(any());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, TXN_KEY).get().orElseThrow().value()).isEqualTo(stored);
+        assertThat(newOwner.isTxnAborted(TXN, ofPrevious)).as("hidden").isTrue();
+        assertThat(recoveredBuffer(newLedger, txnStore).isTxnAborted(TXN, ofPrevious)).as("hidden after a reload")
+                .isTrue();
     }
 
     @DataProvider
