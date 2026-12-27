@@ -90,6 +90,7 @@ public class PendingAckHandleImplThreadingTest {
                 .thenReturn(pinnedExecutor);
         TransactionPendingAckStoreProvider provider = mock(TransactionPendingAckStoreProvider.class);
         when(pulsar.getTransactionPendingAckStoreProvider()).thenReturn(provider);
+        when(pulsar.getConfig().isAcknowledgmentAtBatchIndexLevelEnabled()).thenReturn(true);
         when(provider.checkInitializedBefore(subscription)).thenReturn(CompletableFuture.completedFuture(true));
         store = mock(PendingAckStore.class);
         when(provider.newPendingAckStore(subscription)).thenReturn(CompletableFuture.completedFuture(store));
@@ -253,6 +254,34 @@ public class PendingAckHandleImplThreadingTest {
         pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
         assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 2));
         verify(subscription).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    @DataProvider
+    public Object[][] resetBeforeAnswer() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** Only a reset replaces the commits of the replay that the cursor hasn't answered yet. */
+    @Test(dataProvider = "resetBeforeAnswer")
+    public void testReplayedCommitIsKeptUntilCursorAnswers(boolean reset) throws Exception {
+        TxnID committed = new TxnID(1, 1);
+        CompletableFuture<Void> cursorAck = new CompletableFuture<>();
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any())).thenReturn(cursorAck);
+        pinnedExecutor.submit(() -> {
+            handle.handleIndividualAckRecover(committed, positions(5, 1));
+            handle.handleCommit(committed, AckType.Individual, Map.of());
+            handle.completeReplayOfIndividualAcks();
+        }).get(10, TimeUnit.SECONDS);
+        assertThat(handle.getStats(false).ongoingTxnSize).isOne();
+
+        if (reset) {
+            handle.rebuildIndividualAckPositionsAfterReset();
+            assertThat(handle.getStats(false).ongoingTxnSize).isZero();
+            assertThat(handle.getIndividualAckPositions()).isEmpty();
+        }
+        cursorAck.complete(null);
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        assertThat(handle.getStats(false).ongoingTxnSize).isZero();
     }
 
     /**

@@ -92,8 +92,7 @@ class InMemoryPendingAckLog implements PendingAckStore {
                 record.parseFrom(bytes);
                 callBack.handleMetadataEntry(record);
             }
-            handle.changeToReadyState();
-            handle.completeHandleFuture();
+            callBack.replayComplete();
         });
     }
 
