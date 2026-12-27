@@ -38,6 +38,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import org.apache.pulsar.client.api.v5.MessageBuilder;
 import org.apache.pulsar.client.api.v5.Producer;
@@ -58,6 +59,13 @@ public class GatewaySendersTransactionsTest {
     // What was sent, in the order of the calls
     private final List<Sent> sent = Collections.synchronizedList(new ArrayList<>());
     private final List<TestTransaction> created = Collections.synchronizedList(new ArrayList<>());
+
+    // Added to the clock of the groups
+    private final AtomicLong passedNanos = new AtomicLong();
+
+    private void passSeconds(int seconds) {
+        passedNanos.addAndGet(TimeUnit.SECONDS.toNanos(seconds));
+    }
 
     private record Sent(int gateway, long device, long producerSequence, TelemetryMessage.Decoded message,
                         Transaction transaction) {
@@ -331,18 +339,19 @@ public class GatewaySendersTransactionsTest {
     @Test(dataProvider = "steps", timeOut = 60_000)
     public void stopsAfterAStepFails(String step) throws Exception {
         IllegalStateException failure = new IllegalStateException("not done");
-        try (GatewaySenders senders = senders(4, 100, 0,
+        GatewaySenders senders = senders(4, 100, 0,
                 new IotScenario.SendTransactions("transaction", 10, false, 2, 60), failingAt(step, new Broker() {
                     @Override
                     public void create() {
                         throw failure;
                     }
-                }))) {
+                }));
+        try (senders) {
             assertThatThrownBy(() -> senders.send(10_000_000, true, null)).satisfies(e ->
                     assertThat(e == failure || e.getCause() == failure).isTrue());
         }
-        // Each transaction was ended at most once, which the transaction checks itself, and none twice after a failure
-        assertThat(senders()).isEmpty();
+        // close() has waited for the threads. Each transaction was ended at most once, which it checks itself
+        assertThat(senders.pending()).isZero();
     }
 
     @Test(dataProvider = "steps", timeOut = 60_000)
@@ -350,9 +359,10 @@ public class GatewaySendersTransactionsTest {
         CountDownLatch never = new CountDownLatch(1);
         AtomicInteger interrupted = new AtomicInteger();
         try (GatewaySenders senders = senders(1, 100, 0,
-                new IotScenario.SendTransactions("transaction", 10, false, 2, 1), failingAt(step, new Broker() {
+                new IotScenario.SendTransactions("transaction", 10, false, 2, 60), failingAt(step, new Broker() {
                     @Override
                     public void create() throws Exception {
+                        passSeconds(61);
                         try {
                             never.await();
                         } catch (InterruptedException e) {
@@ -362,7 +372,7 @@ public class GatewaySendersTransactionsTest {
                     }
                 }))) {
             assertThatThrownBy(() -> senders.send(10_000_000, true, null))
-                    .hasMessageContaining("didn't end within gateways.producer.transactions.timeoutSeconds, 1 s");
+                    .hasMessageContaining("didn't end within gateways.producer.transactions.timeoutSeconds, 60 s");
         }
         // close() has waited for the thread
         assertThat(interrupted.get()).isEqualTo(1);
@@ -434,20 +444,60 @@ public class GatewaySendersTransactionsTest {
 
     @Test(timeOut = 60_000)
     public void doesNotCountATransactionThatEndsTooLate() throws Exception {
-        // The commit ends after the limit whether or not it is interrupted
         Broker broker = new Broker() {
             @Override
             public void end(TestTransaction transaction, boolean commit) {
-                long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_020);
-                while (System.nanoTime() < end) {
-                    Thread.onSpinWait();
+                passSeconds(61);
+            }
+        };
+        GatewaySenders senders = senders(1, 100, 0,
+                new IotScenario.SendTransactions("transaction", 10, false, 0, 60), broker);
+        try (senders) {
+            assertThatThrownBy(() -> senders.send(10, true, null)).hasStackTraceContaining("didn't end within");
+        }
+        assertThat(created.get(0).state()).isEqualTo(Transaction.State.COMMITTED);
+        assertThat(senders.completed()).isZero();
+        assertThat(senders.pending()).isZero();
+    }
+
+    @Test(timeOut = 60_000)
+    public void startsNothingMoreAfterTheTimeLimit() throws Exception {
+        Broker broker = new Broker() {
+            @Override
+            public void store(Sent message) {
+                if (sent.size() == 3) {
+                    passSeconds(61);
                 }
             }
         };
         try (GatewaySenders senders = senders(1, 100, 0,
-                new IotScenario.SendTransactions("transaction", 10, false, 0, 1), broker)) {
+                new IotScenario.SendTransactions("transaction", 10, false, 0, 60), broker)) {
             assertThatThrownBy(() -> senders.send(10, true, null)).hasStackTraceContaining("didn't end within");
-            assertThat(senders.completed()).isZero();
+        }
+        assertThat(sent).hasSize(3);
+        assertThat(created.get(0).state()).isEqualTo(Transaction.State.OPEN);
+    }
+
+    @Test(timeOut = 60_000)
+    public void theTimeLimitIsThatOfEachTransactionAndEachMarker() throws Exception {
+        Broker broker = new Broker() {
+            @Override
+            public void store(Sent message) {
+                if (message.transaction() == null) {
+                    passSeconds(40);
+                }
+            }
+
+            @Override
+            public void end(TestTransaction transaction, boolean commit) {
+                passSeconds(40);
+            }
+        };
+        try (GatewaySenders senders = senders(1, 100, 0,
+                new IotScenario.SendTransactions("transaction", 10, false, 0, 60), broker)) {
+            senders.send(30, true, null);
+            senders.endSegments();
+            assertThat(senders.completed()).isEqualTo(30);
         }
     }
 
@@ -487,6 +537,7 @@ public class GatewaySendersTransactionsTest {
                 new IotScenario.SendTransactions("transaction", 10, false, 0, 60), new Broker() { })) {
             senders.send(200, true, null);
             long next = sent.stream().filter(message -> message.gateway() == 0).count();
+            assertThat(next).isPositive();
             sent.clear();
             long completed = senders.completed();
             Map<Integer, Long> ends = new HashMap<>();
@@ -503,12 +554,6 @@ public class GatewaySendersTransactionsTest {
             assertThat(ends).hasSize(SEGMENTS).allSatisfy((segment, count) -> assertThat(count).isEqualTo(1));
             assertThat(senders.completed()).isEqualTo(completed);
         }
-    }
-
-    // The sending threads that are left
-    private static List<String> senders() {
-        return Thread.getAllStackTraces().keySet().stream().map(Thread::getName)
-                .filter(name -> name.startsWith(GatewaySenders.THREAD_NAME_PREFIX)).toList();
     }
 
     private static JsonNode stats(GatewaySenders senders) throws Exception {
@@ -553,6 +598,6 @@ public class GatewaySendersTransactionsTest {
             @Override
             public void close() {
             }
-        }, sendLatency);
+        }, sendLatency, () -> System.nanoTime() + passedNanos.get());
     }
 }

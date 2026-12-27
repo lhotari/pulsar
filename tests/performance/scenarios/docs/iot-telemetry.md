@@ -634,19 +634,21 @@ transaction takes 100 ms.
 - **A duplicate fails the run although Pulsar may deliver a message again,** for example after a lost connection. The
   application's summary says how many of a device's latest messages were redelivered.
 - The applications don't notice a message that they receive before its transaction is committed.
-- A transaction that fails or takes longer than `timeoutSeconds` fails the run. A commit isn't repeated: without an answer,
-  its outcome is unknown. Closing the clients isn't limited by it.
+- A transaction that fails or takes longer than `timeoutSeconds` fails the run. The limit is the same for a group in mode
+  `plain` and for each marker. The workload doesn't repeat a commit: without an answer, its outcome is unknown. Closing
+  the clients isn't limited by it.
 - `gateways-summary.json` has the section `transactions`. `committed`, `aborted`, `sentMessages` and `segments`, the sum of
   the different segments of each transaction, include the warmup. The latencies are the measured transactions' without the
   aborted ones: `createMillis`, `commitMillis`, `groupMillis` from the creation to the end of the commit, and
-  `scheduledMillis` from when the transaction was due, which only a rate gives. The gateways' latency is that of each
+  `scheduledMillis` from when the transaction was due, which only a rate gives and which includes an aborted one before
+  it. The gateways' latency is that of each
   message's send.
-- `metadata-operations.csv` has samples of all the brokers' puts and deletes in the metadata store. The brokers write
+- With `topicStats.source: metrics`, `metadata-operations.csv` has samples of all the brokers' puts and deletes in the metadata store. The brokers write
   records for the messages of a transaction and delete them after its end, so the deletes over many transactions show
   about how many there are for each. They can't show that none is left.
-- The clients connect to the transaction coordinators in both modes, so the broker needs `transactionCoordinatorEnabled:
-  "true"`, and `transactionCoordinatorScalableTopicsEnabled` must not be `"false"`. The launcher doesn't notice when
-  another form of these settings, such as one with `PULSAR_PREFIX_`, switches them off.
+- The gateways' clients connect to the transaction coordinators in both modes, so the broker needs
+  `transactionCoordinatorEnabled: "true"`, and `PULSAR_PREFIX_transactionCoordinatorScalableTopicsEnabled` must not be
+  `"false"`. The launcher doesn't notice when `PULSAR_PREFIX_transactionCoordinatorEnabled` switches them off.
 - It needs one topic with a fixed number of segments, `stream` consumers and at most as many pods for each application as
   segments. `devices.count` must be at least twice the number of devices of all threads' transactions. It doesn't support
   `applications.acknowledgmentBatch` and `behaviors.podRestarts`.

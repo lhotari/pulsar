@@ -90,6 +90,8 @@ final class GatewaySenders implements AutoCloseable {
     private final SendTransactionStats transactionStats;
     // The groups of the earlier phases, so that every nth is aborted across the phases
     private long earlierGroups;
+    // Times the groups, and so their limit
+    private final LongSupplier groupClock;
     private final Sender[] senders;
 
     /**
@@ -98,6 +100,13 @@ final class GatewaySenders implements AutoCloseable {
      */
     GatewaySenders(IotScenario scenario, GatewayProducer[] producers, ProducerFactory producerFactory,
                    HdrLatencyRecorder sendLatency) {
+        this(scenario, producers, producerFactory, sendLatency, System::nanoTime);
+    }
+
+    /** With another clock than {@link System#nanoTime} for the groups' times and limit, for tests. */
+    GatewaySenders(IotScenario scenario, GatewayProducer[] producers, ProducerFactory producerFactory,
+                   HdrLatencyRecorder sendLatency, LongSupplier groupClock) {
+        this.groupClock = groupClock;
         this.scenario = scenario;
         this.producers = producers;
         this.producerFactory = producerFactory;
@@ -166,14 +175,26 @@ final class GatewaySenders implements AutoCloseable {
     // The client's blocking calls have no time limit of their own, but an interrupt ends them
     private void requireAttemptsInTime() {
         for (Sender sender : senders) {
-            if (sender.attempting) {
+            // Before the attempt, so that one that is still going on then has taken at least until this time
+            long nanos = groupClock.getAsLong();
+            Long startedNanos = sender.attemptStartedNanos;
+            if (startedNanos != null) {
                 try {
-                    sender.requireInTime(System.nanoTime());
+                    requireInTime(startedNanos, nanos);
                 } catch (IllegalStateException e) {
                     stop();
                     throw e;
                 }
             }
+        }
+    }
+
+    private void requireInTime(long startedNanos, long nanos) {
+        if (nanos - startedNanos > TimeUnit.SECONDS.toNanos(transactions.timeoutSeconds())) {
+            throw new IllegalStateException("A group of " + transactions.messages() + " message(s) in mode "
+                    + transactions.mode() + ", or a segment's marker, didn't end within"
+                    + " gateways.producer.transactions.timeoutSeconds, " + transactions.timeoutSeconds()
+                    + " s. If a transaction was being committed, its outcome is unknown");
         }
     }
 
@@ -331,9 +352,9 @@ final class GatewaySenders implements AutoCloseable {
         private final SplittableRandom random;
         // The time that the client sends to the broker, which the applications compare the receipt with
         private final LongSupplier scheduledDeliverAt;
-        // For the time limit of transactions, which another thread checks
-        private volatile boolean attempting;
-        private volatile long attemptStartedNanos;
+        // For the time limit of a group or marker, which another thread checks too; null when none is being sent. It's
+        // reset before the time of the end is taken, so that the other thread can't find one late that ended in time
+        private volatile Long attemptStartedNanos;
 
         private Sender(int index) {
             this.index = index;
@@ -440,29 +461,14 @@ final class GatewaySenders implements AutoCloseable {
             phase.awaitTurn(phase.messages);
         }
 
-        private long startAttempt() {
-            long startedNanos = System.nanoTime();
-            attemptStartedNanos = startedNanos;
-            attempting = true;
-            return startedNanos;
-        }
-
-        private void requireInTime(long nanos) {
-            if (nanos - attemptStartedNanos > TimeUnit.SECONDS.toNanos(transactions.timeoutSeconds())) {
-                throw new IllegalStateException("A group of " + transactions.messages() + " message(s) in mode "
-                        + transactions.mode() + ", or a segment's marker, didn't end within"
-                        + " gateways.producer.transactions.timeoutSeconds, " + transactions.timeoutSeconds()
-                        + " s. If a transaction was being committed, its outcome is unknown");
-            }
-        }
-
         /** Sends a group's messages once, and returns when that ended. */
         private long attempt(GatewayProducer producer, int ownGateway, int[] devices, boolean measurement,
                              boolean abort) throws Exception {
-            long startedNanos = startAttempt();
+            long startedNanos = groupClock.getAsLong();
+            attemptStartedNanos = startedNanos;
             try {
                 Transaction transaction = transactions.transactional() ? producer.newTransaction() : null;
-                long createdNanos = System.nanoTime();
+                long createdNanos = groupClock.getAsLong();
                 BitSet segments = new BitSet();
                 for (int i = 0; i < transactions.messages(); i++) {
                     int device = devices[i % devices.length];
@@ -473,7 +479,8 @@ final class GatewaySenders implements AutoCloseable {
                             : TelemetryMessage.encode(device, sequence, measurement, scenario.payloadBytes());
                     // Never one that was used before, also in an aborted transaction: the broker would drop the message
                     long producerSequence = producerSequences[ownGateway]++;
-                    long sendStartedNanos = System.nanoTime();
+                    long sendStartedNanos = groupClock.getAsLong();
+                    requireInTime(startedNanos, sendStartedNanos);
                     // Always free: each thread has one, and the threads are at most maxOutstanding and the devices
                     outstanding.acquire();
                     try {
@@ -482,12 +489,12 @@ final class GatewaySenders implements AutoCloseable {
                         outstanding.release();
                     }
                     if (!abort) {
-                        sendLatency.recordNanos(System.nanoTime() - sendStartedNanos, measurement);
+                        sendLatency.recordNanos(groupClock.getAsLong() - sendStartedNanos, measurement);
                     }
                     segments.set(SegmentRangeRouter.partition(TelemetryMessage.stringKey(device), segmentCount()));
                 }
-                long sentNanos = System.nanoTime();
-                requireInTime(sentNanos);
+                long sentNanos = groupClock.getAsLong();
+                requireInTime(startedNanos, sentNanos);
                 if (transaction != null) {
                     if (abort) {
                         transaction.abort();
@@ -495,9 +502,9 @@ final class GatewaySenders implements AutoCloseable {
                         transaction.commit();
                     }
                 }
-                long endedNanos = System.nanoTime();
-                attempting = false;
-                requireInTime(endedNanos);
+                attemptStartedNanos = null;
+                long endedNanos = groupClock.getAsLong();
+                requireInTime(startedNanos, endedNanos);
                 transactionStats.ended(abort, segments.cardinality());
                 if (abort) {
                     return endedNanos;
@@ -513,7 +520,7 @@ final class GatewaySenders implements AutoCloseable {
                 (measurement ? measurementCompleted : warmupCompleted).addAndGet(transactions.messages());
                 return endedNanos;
             } finally {
-                attempting = false;
+                attemptStartedNanos = null;
             }
         }
 
@@ -525,21 +532,23 @@ final class GatewaySenders implements AutoCloseable {
             GatewayProducer producer = producer(index, 0);
             BitSet ended = new BitSet();
             // For each segment, the first device whose key the topic routes to it
-            for (int device = 0; ended.cardinality() < segmentCount(); device++) {
+            for (int device = 0, left = segmentCount(); left > 0; device++) {
+                requireRunning();
                 int segment = SegmentRangeRouter.partition(TelemetryMessage.stringKey(device), segmentCount());
                 if (ended.get(segment)) {
                     continue;
                 }
-                requireRunning();
-                startAttempt();
+                long startedNanos = groupClock.getAsLong();
+                attemptStartedNanos = startedNanos;
                 try {
                     producer.sendAndWait(device, producerSequences[0]++,
                             TelemetryMessage.encodeEndOfSegment(device, segment, scenario.payloadBytes()), null);
-                    requireInTime(System.nanoTime());
                 } finally {
-                    attempting = false;
+                    attemptStartedNanos = null;
                 }
+                requireInTime(startedNanos, groupClock.getAsLong());
                 ended.set(segment);
+                left--;
             }
         }
 

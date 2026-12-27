@@ -134,7 +134,6 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
             if (senders.failure() != null) {
                 throw new IllegalStateException("Telemetry send failed", senders.failure());
             }
-            phase = "finished";
             long measurementEndEpochMs = System.currentTimeMillis();
             long finishedNanos = System.nanoTime();
             long elapsedNanos = finishedNanos - startedNanos;
@@ -142,6 +141,7 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
             if (senders.transactionStats() != null) {
                 senders.endSegments();
             }
+            phase = "finished";
             sendLatency.close();
             writeState(senders.deviceSequences());
             if (scenario.handsOverFinalSequences()) {
