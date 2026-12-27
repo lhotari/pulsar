@@ -311,7 +311,8 @@ public class TransactionMetadataStoreService {
         TransactionMetadataStore store = stores.get(tcId);
 
         if (store == null) {
-            return 0;
+            // Not 0, which would say that transaction 0 has ended
+            return -1;
         }
         return store.getLowWaterMark();
     }

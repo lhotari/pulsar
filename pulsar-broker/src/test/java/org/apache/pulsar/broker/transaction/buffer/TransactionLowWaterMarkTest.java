@@ -18,21 +18,33 @@
  */
 package org.apache.pulsar.broker.transaction.buffer;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import io.netty.util.HashedWheelTimer;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.commons.collections4.map.LinkedMap;
+import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.TransactionMetadataStoreService;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -43,6 +55,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.transaction.Transaction;
@@ -50,13 +63,17 @@ import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientExce
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
+import org.apache.pulsar.common.api.proto.TxnAction;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.apache.pulsar.transaction.coordinator.TransactionMetadataStore;
+import org.apache.pulsar.transaction.coordinator.TransactionMetadataStoreProvider;
 import org.apache.pulsar.transaction.coordinator.TransactionMetadataStoreState;
+import org.apache.pulsar.transaction.coordinator.exceptions.CoordinatorException.CoordinatorNotFoundException;
 import org.apache.pulsar.transaction.coordinator.impl.MLTransactionMetadataStore;
+import org.apache.pulsar.transaction.coordinator.proto.TxnStatus;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -472,4 +489,76 @@ public class TransactionLowWaterMarkTest extends TransactionTestBase {
 
     }
 
+    /** The coordinator is unloaded between its last check of the transaction and the requests to end it. */
+    @Test(timeOut = 60000)
+    public void testCoordinatorUnloadedDuringEndKeepsFirstTransaction() throws Exception {
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(TOPIC).enableBatching(false).create();
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(TOPIC).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).subscribe();
+        producer.send("acked by the first");
+        producer.send("acked by the second");
+        Transaction first = newTransaction();
+        assertEquals(first.getTxnID().getLeastSigBits(), 0);
+        Transaction second = newTransaction();
+        while (second.getTxnID().getMostSigBits() != first.getTxnID().getMostSigBits()) {
+            second = newTransaction();
+        }
+        for (Transaction txn : List.of(first, second)) {
+            consumer.acknowledgeAsync(consumer.receive().getMessageId(), txn).get();
+        }
+        producer.newMessage(first).value("first").send();
+        producer.newMessage(second).value("second").send();
+
+        TxnID secondId = second.getTxnID();
+        endWithUnloadedCoordinator(secondId);
+        // The coordinator is loaded again, and finishes the commit
+        getPulsarServiceList().get(0).getTransactionMetadataStoreService()
+                .endTransaction(secondId, TxnAction.COMMIT_VALUE, false).get();
+        first.commit().get();
+
+        List<String> received = new ArrayList<>();
+        for (Message<String> message = consumer.receive(5, TimeUnit.SECONDS); message != null;
+                message = consumer.receive(2, TimeUnit.SECONDS)) {
+            received.add(message.getValue());
+        }
+        assertThat(received).containsExactlyInAnyOrder("first", "second");
+    }
+
+    private Transaction newTransaction() throws Exception {
+        return pulsarClient.newTransaction().withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
+    }
+
+    private void endWithUnloadedCoordinator(TxnID txnID) throws Exception {
+        PulsarService pulsar = getPulsarServiceList().get(0);
+        TransactionCoordinatorID tcId = TransactionCoordinatorID.get(txnID.getMostSigBits());
+        TransactionMetadataStore loadedStore = pulsar.getTransactionMetadataStoreService().getStores().get(tcId);
+        TransactionMetadataStore store = mock(TransactionMetadataStore.class);
+        TransactionMetadataStoreProvider storeProvider = mock(TransactionMetadataStoreProvider.class);
+        when(storeProvider.openStore(any(), any(), any(), any(), any(), anyLong(), any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(store));
+        HashedWheelTimer timer = new HashedWheelTimer();
+        TransactionMetadataStoreService service = new TransactionMetadataStoreService(storeProvider, pulsar,
+                pulsar.getTransactionBufferClient(), timer);
+        when(store.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.updateTxnStatus(any(), any(), any(), anyBoolean())).thenAnswer(call -> loadedStore.updateTxnStatus(
+                call.getArgument(0), call.getArgument(1), call.getArgument(2), call.getArgument(3)));
+        when(store.getTxnMeta(txnID)).thenAnswer(call -> loadedStore.getTxnMeta(txnID).thenApply(txnMeta -> {
+            if (txnMeta.status() == TxnStatus.COMMITTING) {
+                service.removeTransactionMetadataStore(tcId);
+            }
+            return txnMeta;
+        }));
+        try {
+            service.handleTcClientConnect(tcId).get(10, TimeUnit.SECONDS);
+            assertThat(service.endTransaction(txnID, TxnAction.COMMIT_VALUE, false))
+                    .failsWithin(10, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(CoordinatorNotFoundException.class);
+        } finally {
+            service.close();
+            timer.stop();
+        }
+    }
 }
