@@ -948,6 +948,28 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
                 .requireFreshOwnershipBeforeReadmission(TopicName.get(topic));
     }
 
+    /** The transaction buffer of a segment finds that another broker has opened the ledger since this one did. */
+    @Test
+    public void testVersionConflictInSegmentTransactionBufferRecoveryRequiresFreshOwnership() throws Exception {
+        final String topic = "segment://prop/ns-abc/successTopic/0000-ffff-0";
+        ManagedLedgerException.BadVersionException conflict =
+                new ManagedLedgerException.BadVersionException("another broker opened the managed ledger");
+        pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(true);
+        TransactionBuffer transactionBuffer = mock(TransactionBuffer.class);
+        doReturn(CompletableFuture.failedFuture(conflict)).when(transactionBuffer).checkIfTBRecoverCompletely();
+        doReturn(CompletableFuture.completedFuture(null)).when(transactionBuffer).closeAsync();
+        TransactionBufferProvider transactionBufferProvider = mock(TransactionBufferProvider.class);
+        doReturn(transactionBuffer).when(transactionBufferProvider).newTransactionBuffer(any());
+        doReturn(transactionBufferProvider).when(pulsarTestContext.getPulsarService()).getTransactionBufferProvider();
+
+        // A segment is only created explicitly
+        assertThatThrownBy(() -> brokerService.getTopic(TopicName.get(topic), true, null).get(30, TimeUnit.SECONDS))
+                .hasRootCause(conflict);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService())
+                .requireFreshOwnershipBeforeReadmission(TopicName.get(topic));
+        verify(transactionBuffer).closeAsync();
+    }
+
     @Test
     public void testUnrelatedManagedLedgerFailureOnLoadKeepsCachedOwnership() throws Exception {
         final String topic = "persistent://prop/ns-abc/bookiesUnavailableTopic";

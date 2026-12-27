@@ -44,6 +44,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
@@ -1862,6 +1863,23 @@ public class MetadataTransactionBufferTest {
         assertThat(tb.getCommittedTxnCount()).isZero();
     }
 
+    @Test
+    public void ledgerIsOnlyWrittenByARecoveryThatFoundOpRecords() throws Exception {
+        newBuffer(txnStore);
+        verify(ledger, never()).asyncSetProperties(any(), any(), any());
+
+        TxnID txn = new TxnID(1, 1);
+        createOpenHeader(txn);
+        txnStore.appendOp(TxnIds.toKey(txn), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        when(ledger.isTerminated()).thenReturn(true);
+        assertThat(newBuffer(txnStore).isTxnOngoing(txn)).isTrue();
+        verify(ledger, never()).asyncSetProperties(any(), any(), any());
+
+        when(ledger.isTerminated()).thenReturn(false);
+        assertThat(newBuffer(txnStore).isTxnOngoing(txn)).isTrue();
+        verify(ledger).asyncSetProperties(eq(Map.of()), any(), any());
+    }
+
     @DataProvider
     public Object[][] outcomesByCheckOrEvent() {
         return new Object[][]{{TxnState.ABORTED, true}, {TxnState.ABORTED, false},
@@ -2966,6 +2984,11 @@ public class MetadataTransactionBufferTest {
             Position p = inv.getArgument(0);
             return PositionFactory.create(p.getLedgerId(), p.getEntryId() - 1);
         });
+        doAnswer(inv -> {
+            inv.<AsyncCallbacks.UpdatePropertiesCallback>getArgument(1)
+                    .updatePropertiesComplete(inv.getArgument(0), inv.getArgument(2));
+            return null;
+        }).when(ml).asyncSetProperties(any(), any(), any());
         return ml;
     }
 

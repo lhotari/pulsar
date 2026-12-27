@@ -19,10 +19,14 @@
 package org.apache.pulsar.broker.transaction.buffer.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -34,11 +38,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
@@ -63,6 +70,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -193,6 +201,111 @@ public class MetadataTransactionBufferTwoOwnersTest extends MockedBookKeeperTest
         assertThat(newOwner.isTxnAborted(TXN, ofNewOwner)).isTrue();
     }
 
+    @DataProvider
+    public Object[][] endedBeforeTheScan() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    /**
+     * The segment is taken over between the open of the previous owner's ledger and the scan of its recovery, which
+     * then finds the operation record of the new owner. If the transaction has ended by then, that recovery would
+     * apply the abort too, before the new owner does.
+     */
+    @Test(dataProvider = "endedBeforeTheScan")
+    public void recoveryFailsWhenTheSegmentWasTakenOverBeforeItsScan(boolean ended) throws Exception {
+        ManagedLedgerImpl previousLedger = (ManagedLedgerImpl) factory.open("segment");
+        CompletableFuture<Void> scan = new CompletableFuture<>();
+        TxnMetadataStore previousStore = scanningAfter(scan);
+        MetadataTransactionBuffer previous = newBuffer(previousLedger, previousStore);
+        // The new owner learns of the end only by its event, not by the look at the header after its first append
+        TxnMetadataStore newOwnersStore = spy(txnStore);
+        doReturn(CompletableFuture.completedFuture(txnStore.getHeader(TXN_KEY).get()))
+                .when(newOwnersStore).getHeader(TXN_KEY);
+        MetadataTransactionBuffer newOwner = recoveredBuffer(openAsNextOwner(), newOwnersStore);
+        Position ofNewOwner = append(newOwner);
+        List<String> opRecordsOfNewOwner = opRecords();
+        assertThat(opRecordsOfNewOwner).hasSize(1);
+
+        if (ended) {
+            endWithoutEvent(TxnState.ABORTED);
+        }
+        scan.complete(null);
+        // The broker looks for this cause before it loads the segment again
+        assertThatThrownBy(() -> previous.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(ManagedLedgerException.BadVersionException.class);
+        assertThat(previousLedger.getState()).isEqualTo(ManagedLedgerImpl.State.Fenced);
+        verify(previousStore, never()).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, TXN_KEY).get()).as("aborted record").isEmpty();
+        assertThat(opRecords()).isEqualTo(opRecordsOfNewOwner);
+
+        if (!ended) {
+            endWithoutEvent(TxnState.ABORTED);
+        }
+        doAnswer(inv -> inv.callRealMethod()).when(newOwnersStore).getHeader(TXN_KEY);
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TXN_KEY, TxnState.ABORTED)).get();
+        Awaitility.await().untilAsserted(() -> assertThat(newOwner.isTxnAborted(TXN, ofNewOwner)).isTrue());
+    }
+
+    /** The ledger's own updates change the version of its metadata too. */
+    @Test
+    public void ownUpdatesOfTheLedgerDuringTheRecoveryDoNotFailIt() throws Exception {
+        ManagedLedgerImpl previousLedger = (ManagedLedgerImpl) factory.open("segment");
+        append(recoveredBuffer(previousLedger, txnStore));
+        ManagedLedgerImpl ledger = openAsNextOwner();
+        CompletableFuture<Void> scan = new CompletableFuture<>();
+        MetadataTransactionBuffer buffer = newBuffer(ledger, scanningAfter(scan));
+
+        ledger.setProperty("before", "1");
+        ledger.addEntry("plain".getBytes());
+        long ledgerBefore = ledger.getLedgersInfo().lastKey();
+        ledger.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        ledger.getConfig().setMaxEntriesPerLedger(1);
+        ledger.addEntry("plain".getBytes());
+        List<CompletableFuture<Void>> updates = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            CompletableFuture<Void> updated = new CompletableFuture<>();
+            ledger.asyncSetProperties(Map.of("during", "" + i), new AsyncCallbacks.UpdatePropertiesCallback() {
+                @Override
+                public void updatePropertiesComplete(Map<String, String> properties, Object ctx) {
+                    updated.complete(null);
+                }
+
+                @Override
+                public void updatePropertiesFailed(ManagedLedgerException exception, Object ctx) {
+                    updated.completeExceptionally(exception);
+                }
+            }, null);
+            updates.add(updated);
+            if (i == 10) {
+                scan.complete(null);
+            }
+        }
+
+        buffer.checkIfTBRecoverCompletely().get(30, TimeUnit.SECONDS);
+        assertThat(buffer.isTxnOngoing(TXN)).isTrue();
+        FutureUtil.waitForAll(updates).get(30, TimeUnit.SECONDS);
+        Awaitility.await().until(() -> ledger.getLedgersInfo().lastKey() > ledgerBefore);
+        assertThat(ledger.getProperties()).containsEntry("before", "1").containsKey("during");
+    }
+
+    private TxnMetadataStore scanningAfter(CompletableFuture<Void> scan) {
+        TxnMetadataStore held = spy(txnStore);
+        doAnswer(inv -> scan.thenCompose(__ -> txnStore.listWritesBySegment(inv.getArgument(0), inv.getArgument(1))))
+                .when(held).listWritesBySegment(any(), any());
+        return held;
+    }
+
+    private void end(TxnState outcome) throws Exception {
+        endWithoutEvent(outcome);
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TXN_KEY, outcome)).get();
+    }
+
+    private void endWithoutEvent(TxnState outcome) throws Exception {
+        var header = txnStore.getHeader(TXN_KEY).get().orElseThrow();
+        txnStore.updateHeader(TXN_KEY, new TxnHeader(outcome, header.value().getTimeout(),
+                header.value().getCreatedAt(), Instant.now(), null), header.version()).get();
+    }
+
     /** The new owner can't read the transaction's state when the abort is announced, and leaves it open. */
     private void abortAppliedOnlyBy(MetadataTransactionBuffer previous, MetadataTransactionBuffer newOwner,
                                     TxnMetadataStore newOwnersStore, List<String> opRecordsOfPrevious)
@@ -200,10 +313,7 @@ public class MetadataTransactionBufferTwoOwnersTest extends MockedBookKeeperTest
         clearInvocations(newOwnersStore);
         doReturn(FutureUtil.failedFuture(new MetadataStoreException("not connected")))
                 .when(newOwnersStore).getHeader(TXN_KEY);
-        var header = txnStore.getHeader(TXN_KEY).get().orElseThrow();
-        txnStore.updateHeader(TXN_KEY, new TxnHeader(TxnState.ABORTED, header.value().getTimeout(),
-                header.value().getCreatedAt(), Instant.now(), null), header.version()).get();
-        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TXN_KEY, TxnState.ABORTED)).get();
+        end(TxnState.ABORTED);
 
         verify(newOwnersStore, timeout(10_000)).getHeader(TXN_KEY);
         // The operation records are deleted last
@@ -230,12 +340,16 @@ public class MetadataTransactionBufferTwoOwnersTest extends MockedBookKeeperTest
 
     private static MetadataTransactionBuffer recoveredBuffer(ManagedLedgerImpl ledger, TxnMetadataStore txnStore)
             throws Exception {
+        MetadataTransactionBuffer buffer = newBuffer(ledger, txnStore);
+        buffer.checkIfTBRecoverCompletely().get();
+        return buffer;
+    }
+
+    private static MetadataTransactionBuffer newBuffer(ManagedLedgerImpl ledger, TxnMetadataStore txnStore) {
         PersistentTopic topic = mock(PersistentTopic.class);
         when(topic.getName()).thenReturn(SEGMENT);
         when(topic.getManagedLedger()).thenReturn(ledger);
-        MetadataTransactionBuffer buffer = new MetadataTransactionBuffer(topic, txnStore);
-        buffer.checkIfTBRecoverCompletely().get();
-        return buffer;
+        return new MetadataTransactionBuffer(topic, txnStore);
     }
 
     private static Position append(MetadataTransactionBuffer buffer) throws Exception {
