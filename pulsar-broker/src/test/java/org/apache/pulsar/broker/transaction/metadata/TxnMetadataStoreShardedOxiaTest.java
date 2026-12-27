@@ -24,13 +24,16 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 import org.apache.pulsar.metadata.OxiaTestServer;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.ScanConsumer;
 import org.testng.annotations.AfterClass;
@@ -84,6 +87,67 @@ public class TxnMetadataStoreShardedOxiaTest {
             oxiaServer.close();
             oxiaServer = null;
         }
+    }
+
+    @Test
+    public void abortedTxnIsReadBackAndKeepsTheHigherPosition() throws Exception {
+        String segment = "segment://public/default/position/0000-ffff-0";
+        for (String txnId : TXN_IDS) {
+            assertThat(txn.getAbortedTxn(segment, txnId).get()).isEmpty();
+            txn.putAbortedTxn(segment, txnId, 5L, 1L).get();
+            txn.putAbortedTxn(segment, txnId, 4L, 9L).get();
+            assertThat(txn.getAbortedTxn(segment, txnId).get().orElseThrow().value())
+                    .isEqualTo(new AbortedTxnRecord(5L, 1L));
+            txn.putAbortedTxn(segment, txnId, 6L, 0L).get();
+            assertThat(txn.getAbortedTxn(segment, txnId).get().orElseThrow().value())
+                    .isEqualTo(new AbortedTxnRecord(6L, 0L));
+            txn.deleteAbortedTxn(segment, txnId).get();
+            assertThat(txn.getAbortedTxn(segment, txnId).get()).isEmpty();
+        }
+    }
+
+    @Test
+    public void raisedAbortedTxnIsFoundOnlyAtItsNewPosition() throws Exception {
+        String segment = "segment://public/default/raised/0000-ffff-0";
+        txn.putAbortedTxn(segment, "tx", 5L, 1L).get();
+        assertThat(abortedTxnsAt(segment, 5L, 1L)).containsExactly("tx");
+
+        txn.putAbortedTxn(segment, "tx", 6L, 0L).get();
+
+        assertThat(abortedTxnsAt(segment, 5L, 1L)).isEmpty();
+        assertThat(abortedTxnsAt(segment, 6L, 0L)).containsExactly("tx");
+    }
+
+    @Test
+    public void deleteWithAnOldVersionKeepsARaisedOrRecreatedAbortedTxn() throws Exception {
+        String segment = "segment://public/default/versions/0000-ffff-0";
+        txn.putAbortedTxn(segment, "tx", 5L, 1L).get();
+        long first = txn.getAbortedTxn(segment, "tx").get().orElseThrow().version();
+        txn.putAbortedTxn(segment, "tx", 6L, 0L).get();
+        long raised = txn.getAbortedTxn(segment, "tx").get().orElseThrow().version();
+        assertDeleteFailsWithBadVersion(segment, first);
+
+        txn.deleteAbortedTxn(segment, "tx", Optional.of(raised)).get();
+        assertThat(txn.getAbortedTxn(segment, "tx").get()).isEmpty();
+        assertThat(abortedTxnsAt(segment, 6L, 0L)).isEmpty();
+
+        // Unlike in some other stores, the versions of a record that is created again don't start over
+        txn.putAbortedTxn(segment, "tx", 7L, 0L).get();
+        assertDeleteFailsWithBadVersion(segment, first);
+        assertDeleteFailsWithBadVersion(segment, raised);
+        assertThat(txn.getAbortedTxn(segment, "tx").get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(7L, 0L));
+    }
+
+    private void assertDeleteFailsWithBadVersion(String segment, long version) {
+        assertThat(txn.deleteAbortedTxn(segment, "tx", Optional.of(version))).failsWithin(Duration.ofSeconds(10))
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(MetadataStoreException.BadVersionException.class);
+    }
+
+    private List<String> abortedTxnsAt(String segment, long ledgerId, long entryId) throws Exception {
+        String position = TxnPaths.abortedByPositionIndexKey(segment, ledgerId, entryId);
+        return txnIds(scan(c -> txn.scanAbortedTxns(segment, position, position, c)), TxnPaths::txnIdFromAbortedPath);
     }
 
     @Test

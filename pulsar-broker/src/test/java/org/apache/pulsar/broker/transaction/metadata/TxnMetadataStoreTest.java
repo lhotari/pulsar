@@ -361,6 +361,21 @@ public class TxnMetadataStoreTest {
     }
 
     @Test
+    public void putAbortedTxnKeepsTheHigherPosition() throws Exception {
+        @Cleanup MetadataStore store = newMemoryStore();
+        TxnMetadataStore txn = new TxnMetadataStore(store);
+        String segment = "segment://public/default/position/0000-ffff-0";
+        long[][] positions = {{10, 5}, {10, 3}, {9, 8}, {10, 7}, {11, 0}, {10, 9}};
+        long[][] expected = {{10, 5}, {10, 5}, {10, 5}, {10, 7}, {11, 0}, {11, 0}};
+        for (int i = 0; i < positions.length; i++) {
+            txn.putAbortedTxn(segment, "t1", positions[i][0], positions[i][1]).get();
+
+            assertThat(txn.getAbortedTxn(segment, "t1").get().orElseThrow().value())
+                    .isEqualTo(new AbortedTxnRecord(expected[i][0], expected[i][1]));
+        }
+    }
+
+    @Test
     public void deleteAllSegmentState_removesAbortedRecordsAndWatermark() throws Exception {
         @Cleanup MetadataStore store = newMemoryStore();
         TxnMetadataStore txn = new TxnMetadataStore(store);

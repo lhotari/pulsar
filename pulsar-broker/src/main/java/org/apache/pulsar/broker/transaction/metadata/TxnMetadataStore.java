@@ -74,6 +74,9 @@ public class TxnMetadataStore {
      */
     public record OpRecord(String path, String txnId, long version) {}
 
+    /** The expected version of a put that must create the record. */
+    private static final long NOT_EXISTING = -1L;
+
     public TxnMetadataStore(MetadataStore store) {
         this.store = store;
     }
@@ -468,16 +471,37 @@ public class TxnMetadataStore {
     /**
      * Persist a per-aborted-txn record for {@code (segment, txnId)}. Also writes the
      * {@link TxnPaths#IDX_TXN_ABORTED_BY_POSITION} secondary-index entry keyed by the max
-     * position so the TB can range-delete on ML trim.
+     * position so the TB can range-delete on ML trim. A record that already has a higher position is kept: two owners
+     * of a segment can store the same abort, and the previous one doesn't know the entries of the new one.
      */
-    public CompletableFuture<Stat> putAbortedTxn(String segment, String txnId, long maxLedgerId,
-                                                 long maxEntryId) {
+    public CompletableFuture<Void> putAbortedTxn(String segment, String txnId, long maxLedgerId, long maxEntryId) {
+        return putAbortedTxn(segment, txnId, maxLedgerId, maxEntryId, NOT_EXISTING);
+    }
+
+    private CompletableFuture<Void> putAbortedTxn(String segment, String txnId, long maxLedgerId, long maxEntryId,
+                                                  long expectedVersion) {
         AbortedTxnRecord record = new AbortedTxnRecord(maxLedgerId, maxEntryId);
         Option.SecondaryIndex idx = new Option.SecondaryIndex(TxnPaths.IDX_TXN_ABORTED_BY_POSITION,
                 TxnPaths.abortedByPositionIndexKey(segment, maxLedgerId, maxEntryId));
         Set<Option> opts = Set.of(new Option.PartitionKey(TxnPaths.segmentKey(segment)), idx);
         return store.put(TxnPaths.segmentAbortedTxnPath(segment, txnId), toJson(record),
-                Optional.empty(), opts);
+                Optional.of(expectedVersion), opts).<Void>thenApply(__ -> null).exceptionallyCompose(ex -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (!(cause instanceof MetadataStoreException.BadVersionException)) {
+                        return FutureUtil.failedFuture(cause);
+                    }
+                    return getAbortedTxn(segment, txnId).thenCompose(existing -> {
+                        if (existing.isEmpty()) {
+                            return putAbortedTxn(segment, txnId, maxLedgerId, maxEntryId, NOT_EXISTING);
+                        }
+                        AbortedTxnRecord stored = existing.get().value();
+                        if (stored.maxLedgerId() > maxLedgerId
+                                || stored.maxLedgerId() == maxLedgerId && stored.maxEntryId() >= maxEntryId) {
+                            return CompletableFuture.completedFuture(null);
+                        }
+                        return putAbortedTxn(segment, txnId, maxLedgerId, maxEntryId, existing.get().version());
+                    });
+                });
     }
 
     /** @return the aborted-txn record of {@code (segment, txnId)} with its version, or empty if not present. */
@@ -514,9 +538,16 @@ public class TxnMetadataStore {
      * Delete a single aborted-txn record (and its index entry).
      */
     public CompletableFuture<Void> deleteAbortedTxn(String segment, String txnId) {
+        return deleteAbortedTxn(segment, txnId, Optional.empty());
+    }
+
+    /**
+     * Delete a single aborted-txn record (and its index entry). With an expected version, a record that was changed
+     * since fails the delete with {@link MetadataStoreException.BadVersionException}.
+     */
+    public CompletableFuture<Void> deleteAbortedTxn(String segment, String txnId, Optional<Long> expectedVersion) {
         Set<Option> opts = Set.of(new Option.PartitionKey(TxnPaths.segmentKey(segment)));
-        return store.deleteIfExists(TxnPaths.segmentAbortedTxnPath(segment, txnId),
-                Optional.empty(), opts);
+        return store.deleteIfExists(TxnPaths.segmentAbortedTxnPath(segment, txnId), expectedVersion, opts);
     }
 
     /**

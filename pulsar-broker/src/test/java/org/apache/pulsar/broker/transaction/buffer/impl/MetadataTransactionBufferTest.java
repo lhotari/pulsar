@@ -24,6 +24,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
@@ -45,6 +47,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -712,6 +715,232 @@ public class MetadataTransactionBufferTest {
         return held;
     }
 
+    /**
+     * Both owners of a segment apply an abort, the previous one last. It doesn't know the new owner's entry: with its
+     * position, the record would be pruned before that entry is trimmed.
+     */
+    @Test
+    public void previousOwnerDoesNotLowerThePositionOfAnAbortedRecord() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        TxnMetadataStore previousStore = spy(txnStore);
+        MetadataTransactionBuffer previous = new MetadataTransactionBuffer(topic, previousStore);
+        previous.checkIfTBRecoverCompletely().get();
+        assertThat(previous.appendBufferToTxn(txnId, 0, payload("a")).get().getLedgerId()).isEqualTo(10);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(inv -> release.thenCompose(__ -> txnStore.getHeader(key))).when(previousStore).getHeader(key);
+        ManagedLedger newLedger = mockManagedLedger();
+        doAnswer(inv -> {
+            AsyncCallbacks.AddEntryCallback cb = inv.getArgument(1);
+            cb.addComplete(PositionFactory.create(11, 0), inv.getArgument(0), inv.getArgument(2));
+            return null;
+        }).when(newLedger).asyncAddEntry(any(ByteBuf.class), any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(mockTopic(SEGMENT, newLedger), txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        tb.appendBufferToTxn(txnId, 1, payload("b")).get();
+        abortTxn(txnId);
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, TxnState.ABORTED)).get();
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(11, 0));
+
+        release.complete(null);
+        // Its last step, after the record: the new owner has stored the watermark, so its own write fails, and it
+        // reads the watermark again
+        verify(previousStore, timeout(10_000).times(2)).getSegmentWatermark(SEGMENT);
+
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(11, 0));
+    }
+
+    /** The record of a previous owner is what tells the outcome once the header is gone. */
+    @Test
+    public void abortedRecordOfTxnThatIsOpenHereIsNotPruned() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        Position position = tb.appendBufferToTxn(txnId, 0, payload("a")).get();
+        txnStore.putAbortedTxn(SEGMENT, key, 5, 0).get();
+        txnStore.deleteWriteOpsForSegmentAndTxn(SEGMENT, key).get();
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
+
+        tb.pruneTrimmedAbortedTxns().get();
+        txnStore.deleteHeader(key, txnStore.getHeader(key).get().orElseThrow().version()).get();
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TxnIds.toKey(new TxnID(1, 2)), TxnState.COMMITTED)).get();
+
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+        assertThat(tb.isTxnAborted(txnId, position)).isTrue();
+    }
+
+    /** The abort is stored once the entry on its way is done, with a higher position than the previous owner's. */
+    @Test
+    public void abortedRecordIsNotPrunedWhileTheAbortWaitsForAnEntry() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        appendAndAwaitSubmission(tb, txnId, new ArrayList<>(), submitted);
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getAbortedTxnCount()).isOne());
+        txnStore.putAbortedTxn(SEGMENT, key, 5, 0).get();
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
+
+        tb.pruneTrimmedAbortedTxns().get();
+
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 21))).isTrue();
+        confirm(submitted.get(0), 21);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txnId)).isZero());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(10, 21));
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(11, 0));
+        tb.pruneTrimmedAbortedTxns().get();
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isEmpty();
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 21))).isFalse();
+    }
+
+    /**
+     * The abort is applied, a message is refused, and then another lookup finds the abort too. It must not store the
+     * abort with a lower position, and must not delete the operation records: after a crash, nothing else would tell
+     * the next owner that the append in progress was aborted.
+     */
+    @Test
+    public void laterLookupDoesNotStoreTheAbortWhileItWaitsForAnEntry() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(5, 0));
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        appendAndAwaitSubmission(tb, txnId, new ArrayList<>(), submitted);
+        verify(spyStore, timeout(10_000).times(2)).getHeader(key);
+        // Two reconciles read the header while the txn is open here
+        List<CompletableFuture<Void>> reads = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            CompletableFuture<Void> release = new CompletableFuture<>();
+            reads.add(release);
+            return release.thenCompose(__ -> txnStore.getHeader(key));
+        }).when(spyStore).getHeader(key);
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(reads).hasSize(1));
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, TxnState.ABORTED)).get();
+        Awaitility.await().untilAsserted(() -> assertThat(reads).hasSize(2));
+        doAnswer(inv -> txnStore.getHeader(key)).when(spyStore).getHeader(key);
+        // The first apply waits for the entry. The second one comes after it, and after a refused append.
+        reads.get(0).complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnAborted(txnId, null)).isTrue());
+        assertThat(tb.appendBufferToTxn(txnId, 1, payload("b"))).failsWithin(Duration.ofSeconds(10));
+        reads.get(1).complete(null);
+        // Applied after it
+        TxnID later = new TxnID(1, 2);
+        createOpenHeader(later);
+        appendAndAwaitSubmission(tb, later, new ArrayList<>(), submitted);
+        endAndPublishEvent(later, TxnState.COMMITTED);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(TxnIds.toKey(later))).isEmpty());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isEmpty();
+        assertThat(opRecords(key)).isNotEmpty();
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
+
+        tb.pruneTrimmedAbortedTxns().get();
+
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 21))).isTrue();
+        confirm(submitted.get(0), 21);
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow()
+                .value()).isEqualTo(new AbortedTxnRecord(10, 21)));
+        // Released after the last apply
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(11, 0));
+        Awaitility.await().untilAsserted(() -> {
+            tb.pruneTrimmedAbortedTxns().get();
+            assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isEmpty();
+        });
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 21))).isFalse();
+    }
+
+    @Test
+    public void abortedRecordRaisedDuringTheSweepIsNotPruned() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        txnStore.putAbortedTxn(SEGMENT, key, 5, 0).get();
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
+        doAnswer(inv -> txnStore.scanAbortedTxns(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2),
+                inv.getArgument(3)).thenCompose(__ -> txnStore.putAbortedTxn(SEGMENT, key, 11, 0))
+                .thenApply(__ -> null))
+                .when(spyStore).scanAbortedTxns(any(), any(), any(), any());
+
+        tb.pruneTrimmedAbortedTxns().get();
+
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(11, 0));
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(11, 0))).isTrue();
+    }
+
+    /** The txn has ended, but its op records and the previous owner's lower position were left behind. */
+    @Test
+    public void abortedRecordIsNotPrunedWhileTheRecoveredAbortIsNotStored() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        txnStore.appendOp(key, new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        abortTxn(txnId);
+        txnStore.putAbortedTxn(SEGMENT, key, 5, 0).get();
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 1));
+        TxnMetadataStore spyStore = spy(txnStore);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(inv -> release.thenCompose(__ -> txnStore.putAbortedTxn(SEGMENT, key, inv.getArgument(2),
+                inv.getArgument(3)))).when(spyStore).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+        verify(spyStore, timeout(10_000)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+
+        tb.pruneTrimmedAbortedTxns().get();
+
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isPresent();
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 1))).isTrue();
+        release.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(10, 1));
+    }
+
+    /** The result of the delete gets to the buffer only after the txn was aborted here, and its record stored. */
+    @Test
+    public void abortStoredBeforeTheResultOfThePruningStaysAborted() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        txnStore.putAbortedTxn(SEGMENT, key, 5, 0).get();
+        when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
+        TxnMetadataStore spyStore = spy(txnStore);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(inv -> txnStore.deleteAbortedTxn(SEGMENT, key, inv.getArgument(2)).thenCompose(__ -> release))
+                .when(spyStore).deleteAbortedTxn(any(), any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+        CompletableFuture<Void> pruning = tb.pruneTrimmedAbortedTxns();
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isEmpty());
+        Position position = tb.appendBufferToTxn(txnId, 0, payload("a")).get();
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+        assertThat(pruning).isNotDone();
+
+        release.complete(null);
+        pruning.get();
+
+        assertThat(tb.isTxnAborted(txnId, position)).isTrue();
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(position.getLedgerId(), position.getEntryId()));
+    }
+
     @DataProvider
     public Object[][] endsBeforeFirstOpRecord() {
         // The outcome, and whether the coordinator has deleted the header as well
@@ -1306,6 +1535,93 @@ public class MetadataTransactionBufferTest {
     private Position storedWatermark() throws Exception {
         SegmentWatermark stored = txnStore.getSegmentWatermark(SEGMENT).get().orElseThrow().value();
         return PositionFactory.create(stored.ledgerId(), stored.entryId());
+    }
+
+    /** The first two messages read the header at once, and one of the reads ends after the abort was applied. */
+    @Test
+    public void lateHeaderReadDoesNotStoreTheAbortWhileItWaitsForAnEntry() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        TxnMetadataStore spyStore = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(spyStore);
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        List<CompletableFuture<Void>> reads = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            CompletableFuture<Void> release = new CompletableFuture<>();
+            reads.add(release);
+            return txnStore.getHeader(key).thenCombine(release, (header, __) -> header);
+        }).when(spyStore).getHeader(key);
+        CompletableFuture<Position> first = tb.appendBufferToTxn(txnId, 0, payload("a"));
+        CompletableFuture<Position> second = tb.appendBufferToTxn(txnId, 1, payload("b"));
+        Awaitility.await().untilAsserted(() -> assertThat(reads).hasSize(2));
+        doAnswer(inv -> txnStore.getHeader(key)).when(spyStore).getHeader(key);
+        reads.get(0).complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(submitted).hasSize(1));
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnAborted(txnId, null)).isTrue());
+
+        reads.get(1).complete(null);
+
+        assertThat(second).failsWithin(Duration.ofSeconds(10)).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        assertThat(submitted).hasSize(1);
+        assertThat(tb.trackedTxnCount()).isZero();
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isEmpty();
+        assertThat(opRecords(key)).isNotEmpty();
+        confirm(submitted.get(0), 21);
+        assertThat(first.get()).isEqualTo(PositionFactory.create(10, 21));
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow()
+                .value()).isEqualTo(new AbortedTxnRecord(10, 21)));
+    }
+
+    @Test(dataProvider = "outcomes")
+    public void refusedMessageOfAnEndedTxnLeavesNoEntry(TxnState outcome) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        MetadataTransactionBuffer tb = newBuffer(txnStore);
+        endAndPublishEvent(txnId, outcome);
+
+        assertThatThrownBy(() -> tb.appendBufferToTxn(txnId, 0, payload("a")).get())
+                .hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+
+        assertThat(tb.trackedTxnCount()).isZero();
+    }
+
+    /** Another transaction ends while the first operation record is on its way for so long that the header is gone. */
+    @Test
+    public void txnWithoutStoredOpRecordIsNotTakenForCommittedWhenItsHeaderIsGone() throws Exception {
+        CompletableFuture<Void> releaseOp = new CompletableFuture<>();
+        TxnMetadataStore holdingStore = spy(txnStore);
+        doAnswer(inv -> releaseOp.thenCompose(__ -> txnStore.appendOp(inv.getArgument(0), inv.getArgument(1))))
+                .when(holdingStore).appendOp(any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, holdingStore);
+        tb.checkIfTBRecoverCompletely().get();
+        TxnID late = new TxnID(1, 1);
+        createOpenHeader(late);
+        CompletableFuture<Position> append = tb.appendBufferToTxn(late, 0, payload("a"));
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isOne());
+        abortTxn(late);
+        String key = TxnIds.toKey(late);
+        txnStore.deleteHeader(key, txnStore.getHeader(key).get().orElseThrow().version()).get();
+        clearInvocations(holdingStore);
+
+        // The end of another transaction on the segment
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent("1-2", TxnState.COMMITTED)).get();
+        verify(holdingStore, after(500).never()).getHeader(key);
+        assertThat(tb.getCommittedTxnCount()).isZero();
+
+        releaseOp.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getAbortedTxnCount()).isOne());
+        assertThat(append).isCompleted();
+        assertThat(tb.isTxnAborted(late, append.get())).isTrue();
+        assertThat(tb.getCommittedTxnCount()).isZero();
+    }
+
+    private MetadataTransactionBuffer newBuffer(TxnMetadataStore metadata) throws Exception {
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, metadata);
+        tb.checkIfTBRecoverCompletely().get();
+        return tb;
     }
 
     /** The ledger's appends of transactions from now on complete only when the test completes them. */
