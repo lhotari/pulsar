@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutorService;
@@ -51,6 +52,7 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorResetInProgressException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.AckSetState;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.commons.collections4.map.LinkedMap;
@@ -127,6 +129,13 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
      * Only one cumulative ack position was acked by one transaction at the same time.
      */
     private Pair<TxnID, Position> cumulativeAckOfTransaction;
+
+    /**
+     * Used during the replay of the entries from before a cursor reset: the mark-delete position that the commits had
+     * reached. The replay doesn't move the cursor there, and needs the position for cumulative acks that were rejected
+     * because of it. Older versions wrote records of them, and nothing in the log releases these acks.
+     */
+    Position markDeletedBeforeCursorReset = PositionFactory.EARLIEST;
 
     private final String topicName;
 
@@ -1004,6 +1013,21 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
+    /** Releases the acks like {@link #handleCommit}. The reset has replaced the result of the commit in the cursor. */
+    protected synchronized void handleCommitBeforeCursorReset(TxnID txnID, AckType ackType) {
+        if (ackType != AckType.Cumulative) {
+            handleAbort(txnID, ackType);
+            return;
+        }
+        if (hasCumulativeAck(txnID)) {
+            Position acked = cumulativeAckOfTransaction.getValue();
+            // The ack of a part of a batch moves the mark-delete position to the entry before it
+            markDeletedBeforeCursorReset = getAckSetArrayOrNull(acked) == null ? acked
+                    : PositionFactory.create(acked.getLedgerId(), acked.getEntryId() - 1);
+        }
+        this.cumulativeAckOfTransaction = null;
+    }
+
     protected synchronized void handleCommit(TxnID txnID, AckType ackType, Map<String, Long> properties) {
         if (ackType == AckType.Cumulative) {
             if (hasCumulativeAck(txnID)) {
@@ -1137,8 +1161,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     protected void handleCumulativeAckRecover(TxnID txnID, Position position) {
         if ((position.compareTo(persistentSubscription.getCursor()
-                .getMarkDeletedPosition()) > 0) && (cumulativeAckOfTransaction == null
-                || (cumulativeAckOfTransaction.getKey().equals(txnID)
+                .getMarkDeletedPosition()) > 0) && position.compareTo(markDeletedBeforeCursorReset) > 0
+                && (cumulativeAckOfTransaction == null || (cumulativeAckOfTransaction.getKey().equals(txnID)
                 && compareToWithAckSet(position, cumulativeAckOfTransaction.getValue()) > 0))) {
             handleCumulativeAck(txnID, position);
         }
@@ -1261,6 +1285,54 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                     .attr("restoredPositions", rebuilt.size() - retained)
                     .log("Rebuilt individual pending acks");
         });
+    }
+
+    @Override
+    public CompletableFuture<Void> saveCursorReset(Duration timeout) {
+        if (TopicName.get(topicName).isSegment()) {
+            // The replay of a segment applies no commits to the cursor
+            return CompletableFuture.completedFuture(null);
+        }
+        // The log is opened again and again if that fails, so without a timeout the reset might never end
+        CompletableFuture<Void> saved =
+                new CompletableFuture<Void>().orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        // If the handle failed, it is unknown what the log contains, and only the next load of the topic tries again.
+        // Without a store, the subscription has no transactional acks yet, and there is no log.
+        FutureUtil.completeAfter(saved, pendingAckHandleCompletableFuture.exceptionally(e -> {
+            throw new CompletionException(new BrokerServiceException(checkIfClose()
+                    ? "The subscription was closed while the log was loading. The reset can be tried again after "
+                            + "the topic has been unloaded"
+                    : "The log failed to load. The topic has to be unloaded before the reset can be tried again",
+                    FutureUtil.unwrapCompletionException(e)));
+        }).thenComposeAsync(__ -> pendingAckStoreFuture == null
+                ? CompletableFuture.completedFuture(null)
+                : pendingAckStoreFuture.thenCompose(store -> saved.isDone()
+                        // The reset has failed with a timeout, so the commits still count
+                        ? CompletableFuture.completedFuture(null)
+                        : store.saveCursorReset()), internalPinnedExecutor)
+                .exceptionallyCompose(this::succeedIfLogIsDeleted));
+        return saved;
+    }
+
+    /**
+     * A subscription whose deletion has failed stays in service, but its handle is closed, and its log can be deleted
+     * already. The next load then has no old commits to apply. In doubt, the log counts as existing.
+     */
+    private CompletableFuture<Void> succeedIfLogIsDeleted(Throwable saveFailure) {
+        if (!checkIfClose()) {
+            return CompletableFuture.failedFuture(saveFailure);
+        }
+        return FutureUtil.supplySafely(() -> pendingAckStoreProvider.checkInitializedBefore(persistentSubscription))
+                .handleAsync((exists, e) -> {
+                    if (e == null && !exists) {
+                        log.info("The transaction pending ack log is deleted, so the cursor reset isn't saved there");
+                        return null;
+                    }
+                    Throwable cause = FutureUtil.unwrapCompletionException(saveFailure);
+                    throw new CompletionException(cause instanceof BrokerServiceException ? cause
+                            : new BrokerServiceException("The log is closed. The reset can be tried again after the "
+                                    + "topic has been unloaded", cause));
+                }, internalPinnedExecutor);
     }
 
     @Override

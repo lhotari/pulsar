@@ -34,8 +34,9 @@ public interface PendingAckReplyCallBack {
      * Handle metadata entry.
      *
      * @param pendingAckMetadataEntry {@link PendingAckMetadataEntry} the metadata entry of pending ack
+     * @param beforeCursorReset       whether the cursor of the subscription was reset after the entry was written
      */
-    void handleMetadataEntry(PendingAckMetadataEntry pendingAckMetadataEntry);
+    void handleMetadataEntry(PendingAckMetadataEntry pendingAckMetadataEntry, boolean beforeCursorReset);
 
     /**
      * Pending ack replay failed callback for pending ack store.

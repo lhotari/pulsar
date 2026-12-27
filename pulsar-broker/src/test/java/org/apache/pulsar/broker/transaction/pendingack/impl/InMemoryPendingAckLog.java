@@ -44,6 +44,7 @@ class InMemoryPendingAckLog implements PendingAckStore {
     final List<byte[]> records = new CopyOnWriteArrayList<>();
     private final List<CompletableFuture<Void>> held = new CopyOnWriteArrayList<>();
     volatile boolean hold;
+    private volatile int recordsBeforeCursorReset;
 
     private CompletableFuture<Void> append(TxnID txnID, PendingAckOp op, AckType ackType,
                                            List<MutablePair<Position, Integer>> positions) {
@@ -87,10 +88,10 @@ class InMemoryPendingAckLog implements PendingAckStore {
     public void replayAsync(PendingAckHandleImpl handle, ExecutorService executor) {
         executor.execute(() -> {
             MLPendingAckReplyCallBack callBack = new MLPendingAckReplyCallBack(handle);
-            for (byte[] bytes : records) {
+            for (int i = 0; i < records.size(); i++) {
                 PendingAckMetadataEntry record = new PendingAckMetadataEntry();
-                record.parseFrom(bytes);
-                callBack.handleMetadataEntry(record);
+                record.parseFrom(records.get(i));
+                callBack.handleMetadataEntry(record, i < recordsBeforeCursorReset);
             }
             callBack.replayComplete();
         });
@@ -115,6 +116,12 @@ class InMemoryPendingAckLog implements PendingAckStore {
     @Override
     public CompletableFuture<Void> appendAbortMark(TxnID txnID, AckType ackType) {
         return append(txnID, PendingAckOp.ABORT, ackType, List.of());
+    }
+
+    @Override
+    public CompletableFuture<Void> saveCursorReset() {
+        recordsBeforeCursorReset = records.size();
+        return CompletableFuture.completedFuture(null);
     }
 
     @Override

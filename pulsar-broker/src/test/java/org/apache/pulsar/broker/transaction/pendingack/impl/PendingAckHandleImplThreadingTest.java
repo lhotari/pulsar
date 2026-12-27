@@ -37,6 +37,7 @@ import static org.mockito.Mockito.when;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -435,6 +436,33 @@ public class PendingAckHandleImplThreadingTest {
             assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(
                     PositionFactory.create(5, 1), PositionFactory.create(5, 2), PositionFactory.create(5, 3));
         }
+    }
+
+    @DataProvider
+    public Object[][] topics() {
+        return new Object[][]{{"persistent://public/default/pending-ack-reset", true},
+                {"segment://public/default/pending-ack-reset/0000-ffff-0", false}};
+    }
+
+    /** If the log can't be opened, a reset must not go on as if it was saved. Segments have no such log. */
+    @Test(dataProvider = "topics")
+    public void testSaveCursorResetWhenHandleFailed(String topic, boolean fails) throws Exception {
+        when(subscription.getTopicName()).thenReturn(topic);
+        var provider = subscription.getTopic().getBrokerService().getPulsar().getTransactionPendingAckStoreProvider();
+        CompletableFuture<Boolean> initialized = new CompletableFuture<>();
+        when(provider.checkInitializedBefore(subscription)).thenReturn(initialized);
+        PendingAckHandleImpl failedHandle = new PendingAckHandleImpl(subscription);
+        CompletableFuture<Void> saved = failedHandle.saveCursorReset(Duration.ofMinutes(1));
+        assertThat(saved.isDone()).isEqualTo(!fails);
+
+        initialized.completeExceptionally(new IllegalStateException("Failed to open the log"));
+        if (fails) {
+            assertThat(saved).failsWithin(10, TimeUnit.SECONDS);
+        } else {
+            assertThat(saved).isCompleted();
+        }
+        verify(store, never()).saveCursorReset();
+        failedHandle.closeAsync().get(10, TimeUnit.SECONDS);
     }
 
     private static List<MutablePair<Position, Integer>> positions(long ledgerId, long entryId) {

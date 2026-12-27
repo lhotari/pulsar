@@ -24,6 +24,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -80,6 +81,7 @@ import org.apache.pulsar.broker.service.plugin.FilterContext;
 import org.apache.pulsar.broker.stats.OpenTelemetryMessageFinderStats.FindReason;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
+import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleDisabled;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
 import org.apache.pulsar.client.api.Range;
@@ -1108,8 +1110,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                 .attr("timestamp", timestamp)
                                 .log("Unable to find position for timestamp."
                                         + "Unable to reset cursor to first position");
-                        IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                        inProgressResetCursorFuture = null;
+                        unfenceAfterReset();
                         future.completeExceptionally(
                                 new SubscriptionInvalidCursorPosition(
                                         "Unable to find position for specified timestamp"));
@@ -1131,8 +1132,7 @@ public class PersistentSubscription extends AbstractSubscription {
             public void findEntryFailed(ManagedLedgerException exception,
                                         Optional<Position> failedReadPosition, Object ctx) {
                 // todo - what can go wrong here that needs to be retried?
-                IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                inProgressResetCursorFuture = null;
+                unfenceAfterReset();
                 if (exception instanceof ConcurrentFindCursorPositionException) {
                     future.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
                 } else {
@@ -1191,8 +1191,13 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
                     return null;
                 })
-                // Order cursor mutation after replay so historical COMMITs cannot undo a successful seek.
-                .thenCompose(__ -> pendingAckHandle.pendingAckHandleFuture())
+                .thenCompose(__ -> saveResetForPendingAcks().exceptionally(e -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(e);
+                    throw new CompletionException(new BrokerServiceException("The reset has changed nothing on "
+                            + "subscription " + subName + ", because it couldn't be saved in the transaction pending "
+                            + "ack log " + MLPendingAckStore.getTransactionPendingAckStoreSuffix(topicName, subName)
+                            + ": " + cause, cause));
+                }))
                 .thenCompose(__ -> clearDelayedStateForReset())
                 .thenCompose(__ -> {
                     CompletableFuture<Boolean> forceReset = new CompletableFuture<>();
@@ -1238,9 +1243,16 @@ public class PersistentSubscription extends AbstractSubscription {
                                 failCursorReset(future, e);
                                 return;
                             }
-                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                            inProgressResetCursorFuture = null;
-                            future.complete(null);
+                            saveResetForPendingAcks().whenComplete((__, e) -> {
+                                if (e != null) {
+                                    // The cursor is reset, and the commits from before the reset are saved already
+                                    log.warn()
+                                            .exception(e)
+                                            .log("Failed to save the reset for the replay of pending acks");
+                                }
+                                unfenceAfterReset();
+                                future.complete(null);
+                            });
                         }
 
                         @Override
@@ -1249,8 +1261,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                     .attr("finalPosition", finalPosition)
                                     .exception(exception)
                                     .log("Failed to reset subscription to position");
-                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                            inProgressResetCursorFuture = null;
+                            unfenceAfterReset();
                             // todo - retry on InvalidCursorPositionException
                             // or should we just ask user to retry one more time?
                             if (exception instanceof InvalidCursorPositionException) {
@@ -1270,10 +1281,23 @@ public class PersistentSubscription extends AbstractSubscription {
         return future;
     }
 
+    private CompletableFuture<Void> saveResetForPendingAcks() {
+        return FutureUtil.supplySafely(() -> pendingAckHandle.saveCursorReset(
+                Duration.ofSeconds(config.getMetadataStoreOperationTimeoutSeconds())));
+    }
+
+    private void unfenceAfterReset() {
+        // A close that has started meanwhile keeps the fence, and removes it itself if it fails. No lock here: this can
+        // run under the lock of the dispatcher, which has to be taken after the one of the subscription.
+        if (fenceFuture == null) {
+            IS_FENCED_UPDATER.set(this, FALSE);
+        }
+        inProgressResetCursorFuture = null;
+    }
+
     private void failCursorReset(CompletableFuture<Void> future, Throwable error) {
         log.error().exception(error).log("Error while resetting cursor");
-        IS_FENCED_UPDATER.set(this, FALSE);
-        inProgressResetCursorFuture = null;
+        unfenceAfterReset();
         Throwable cause = FutureUtil.unwrapCompletionException(error);
         future.completeExceptionally(cause instanceof BrokerServiceException exception
                 ? exception : new BrokerServiceException(cause));

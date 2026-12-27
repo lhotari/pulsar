@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.transaction.pendingack.impl;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -80,6 +81,11 @@ public class PendingAckHandleDisabled implements PendingAckHandle {
     @Override
     public void rebuildIndividualAckPositionsAfterReset() {
         //no-op
+    }
+
+    @Override
+    public CompletableFuture<Void> saveCursorReset(Duration timeout) {
+        return CompletableFuture.completedFuture(null);
     }
 
     @Override
