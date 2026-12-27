@@ -236,7 +236,7 @@ public class ScalableStreamConsumerPositionVectorTest {
     }
 
     /** Whether the thread is entering a synchronized block of a stream consumer that the owner is in. */
-    private static boolean isWaitingForDeliveryLock(Thread thread, Thread owner) {
+    static boolean isWaitingForDeliveryLock(Thread thread, Thread owner) {
         ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.getId(), 1);
         if (info == null || info.getThreadState() != Thread.State.BLOCKED
                 || info.getLockOwnerId() != owner.getId() || info.getStackTrace().length == 0) {

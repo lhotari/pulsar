@@ -96,8 +96,8 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
      * visible up to that message. Updated, snapshotted and followed by the enqueue while holding
      * {@link #deliveryLock}.
      */
-    private final ConcurrentHashMap<String, Map<Long, org.apache.pulsar.client.api.MessageId>>
-            latestDeliveredPerTopicSegment = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Map<Long, SegmentPosition>> latestDeliveredPerTopicSegment =
+            new ConcurrentHashMap<>();
 
     /**
      * Makes publishing a topic's positions, snapshotting the cross-topic vector and enqueueing the message on
@@ -109,6 +109,9 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
     /** Test seam: runs under the delivery lock, once a message's position is published and before it is enqueued. */
     @VisibleForTesting
     volatile Consumer<MessageV5<T>> beforeEnqueueHook;
+
+    /** Shared by the topics' consumers, so that positions of a topic's earlier consumer are told from foreign ones. */
+    private final SegmentAttachment.Owner owner = new SegmentAttachment.Owner();
 
     private volatile boolean closed = false;
     private final AsyncStreamConsumerV5Multi asyncView;
@@ -209,7 +212,7 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         StreamMessageSink<T> sink = new StreamMessageSink<>() {
             @Override
             public boolean enqueueToBuffer(Message<T> msg) {
-                return onPerTopicMessage(topicName, (MessageV5<T>) msg);
+                return onPerTopicMessage(topicName, state, (MessageV5<T>) msg);
             }
 
             @Override
@@ -221,16 +224,17 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         return session.start()
                 .thenCompose(initialAssignment -> ScalableStreamConsumer.createAsyncImpl(
                         client, v5Schema, perTopicConf(topicName), session,
-                        topicName, initialAssignment, sink))
-                .thenAccept(sc -> {
-                    // closeTopic cancels the state when the topic leaves the matching set
-                    // while this attempt is in flight: close what it opened.
-                    if (closed || !state.consumer.complete(sc)) {
-                        sc.closeAsync();
-                        return;
-                    }
-                    log.info().attr("topic", topicName).log("Per-topic stream consumer attached");
-                })
+                        topicName, initialAssignment, sink, owner, sc -> {
+                            // Published before it delivers, so that the ack of its first message finds it.
+                            // closeTopic cancels the state when the topic leaves the matching set
+                            // while this attempt is in flight: close what it opened.
+                            if (closed || !state.consumer.complete(sc)) {
+                                sc.closeAsync();
+                                return;
+                            }
+                            log.info().attr("topic", topicName).log("Per-topic stream consumer attached");
+                        }))
+                .<Void>thenApply(__ -> null)
                 .exceptionally(ex -> {
                     Throwable cause = ex instanceof CompletionException ce && ce.getCause() != null
                             ? ce.getCause() : ex;
@@ -299,8 +303,9 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
      */
     private CompletableFuture<Void> closeTopic(String topicName) {
         retryDelays.remove(topicName);
-        PerTopic<T> state = perTopic.remove(topicName);
-        if (state == null) {
+        PerTopic<T> state = perTopic.get(topicName);
+        // Stop tracking this topic's delivery positions. No ack flush — see javadoc.
+        if (state == null || !detach(topicName, state)) {
             return CompletableFuture.completedFuture(null);
         }
         // If it isn't attached yet, stop attaching it: an attempt in flight closes the consumer
@@ -311,14 +316,28 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         if (retry != null) {
             retry.cancel();
         }
-        // Stop tracking this topic's delivery positions. No ack flush — see javadoc.
-        latestDeliveredPerTopicSegment.remove(topicName);
         if (attaching) {
             return CompletableFuture.completedFuture(null);
         }
         return state.consumer.thenCompose(ScalableStreamConsumer::closeAsync)
                 .thenRun(() -> log.info().attr("topic", topicName)
                         .log("Per-topic stream consumer detached"));
+    }
+
+    /**
+     * Forget a topic and its delivery positions. A delivery of its consumer that is in progress is discarded from then
+     * on: it would bring the positions back.
+     *
+     * @return whether the topic was there, with this state
+     */
+    private boolean detach(String topicName, PerTopic<T> state) {
+        synchronized (deliveryLock) {
+            if (!perTopic.remove(topicName, state)) {
+                return false;
+            }
+            latestDeliveredPerTopicSegment.remove(topicName);
+            return true;
+        }
     }
 
     // --- StreamConsumer ---
@@ -355,7 +374,7 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
 
     @Override
     public void acknowledgeCumulative(MessageId messageId) {
-        fanOutCumulativeAck(messageId, false, (sc, vector) -> sc.ackUpToVector(vector));
+        fanOutCumulativeAck(messageId, false, (sc, vector) -> sc.ackUpToVector(vector, null));
     }
 
     @Override
@@ -375,11 +394,11 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
      */
     private void fanOutCumulativeAck(MessageId messageId, boolean transactional,
                                      java.util.function.BiConsumer<ScalableStreamConsumer<T>,
-                                             Map<Long, org.apache.pulsar.client.api.MessageId>> action) {
+                                             Map<Long, SegmentPosition>> action) {
         if (!(messageId instanceof MessageIdV5 id)) {
             throw new IllegalArgumentException("Expected MessageIdV5, got: " + messageId.getClass());
         }
-        Map<String, Map<Long, org.apache.pulsar.client.api.MessageId>> vector = id.multiTopicVector();
+        Map<String, Map<Long, SegmentPosition>> vector = id.topicPositions();
         if (vector == null) {
             throw new IllegalStateException("MessageIdV5 missing multi-topic vector — was the"
                     + " message delivered through a multi-topic stream consumer?");
@@ -388,7 +407,7 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
             PerTopic<T> state = perTopic.get(entry.getKey());
             ScalableStreamConsumer<T> consumer = state != null ? state.attachedConsumer() : null;
             if (consumer == null) {
-                if (transactional && state != null) {
+                if (transactional && state != null && !isFromEarlierAttachment(entry.getValue())) {
                     // The topic is still in the matching set but its consumer has not
                     // attached yet. Silently dropping this slice would let the
                     // transaction commit a partial ack, so fail the call instead and
@@ -400,8 +419,8 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
                             + " partial ack");
                 }
                 // Topic left the matching set since this message was enqueued
-                // (state == null): we've detached it and no longer ack removed
-                // topics, so skip its slice, as the plain ack does. Throwing here
+                // (state == null, or it has joined again and is being attached): we've detached
+                // it and no longer ack removed topics, so skip its slice, as the plain ack does. Throwing here
                 // would make every message received before the topic left
                 // un-ackable in a transaction; if the topic is re-attached its
                 // unacked messages come back, which is the at-least-once
@@ -410,6 +429,16 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
             }
             action.accept(consumer, entry.getValue());
         }
+    }
+
+    /**
+     * Whether a slice for a topic that isn't attached was delivered by an earlier attachment to it, as opposed to
+     * coming from a restored message id or another consumer instance. The current attachment hasn't delivered
+     * anything, as it is published before it does.
+     */
+    private boolean isFromEarlierAttachment(Map<Long, SegmentPosition> slice) {
+        return slice.values().stream().allMatch(position ->
+                position.attachment() != null && position.attachment().owner == owner);
     }
 
     @Override
@@ -492,26 +521,27 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
      *
      * @return whether the message was enqueued
      */
-    private boolean onPerTopicMessage(String parentTopic, MessageV5<T> msg) {
+    private boolean onPerTopicMessage(String parentTopic, PerTopic<T> state, MessageV5<T> msg) {
         if (closed) {
             return false;
         }
         MessageIdV5 origId = (MessageIdV5) msg.id();
 
         synchronized (deliveryLock) {
+            if (perTopic.get(parentTopic) != state) {
+                // The topic has left the matching set. The message stays unacked, and is redelivered if it returns.
+                return false;
+            }
             // Adopt the message's own (immutable) position vector as this topic's latest-delivered
             // slice. It already covers every live segment of the topic up to this message; segments
-            // that sealed or rebalanced away are gone from segmentConsumers, so acking them is a
+            // that sealed or rebalanced away are no longer attached, so acking them is a
             // no-op — dropping them here is observationally identical to the old accumulate-forever.
-            latestDeliveredPerTopicSegment.put(parentTopic, origId.positionVector());
+            latestDeliveredPerTopicSegment.put(parentTopic, origId.segmentPositions());
 
             // Shallow snapshot: O(topics), values are the shared immutable slices above.
-            Map<String, Map<Long, org.apache.pulsar.client.api.MessageId>> snapshot =
-                    new HashMap<>(latestDeliveredPerTopicSegment);
+            Map<String, Map<Long, SegmentPosition>> snapshot = new HashMap<>(latestDeliveredPerTopicSegment);
 
-            MessageIdV5 newId = new MessageIdV5(
-                    origId.v4MessageId(), origId.segmentId(),
-                    origId.positionVector(), parentTopic, snapshot);
+            MessageIdV5 newId = origId.withParentTopic(parentTopic, snapshot);
             MessageV5<T> message = new MessageV5<>(msg.v4Message(), newId, parentTopic);
             var hook = beforeEnqueueHook;
             if (hook != null) {

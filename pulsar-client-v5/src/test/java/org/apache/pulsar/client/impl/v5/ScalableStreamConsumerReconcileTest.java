@@ -37,12 +37,14 @@ import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -281,14 +283,13 @@ public class ScalableStreamConsumerReconcileTest {
 
     /**
      * A segment consumer that a concurrent reconcile creates after {@code closeAsync()} has taken
-     * its snapshot of {@code segmentConsumers} must still be closed, or it keeps its connection
-     * and its broker-side subscription until the client itself is closed.
+     * its snapshot must still be closed, or it keeps its connection and its broker-side subscription
+     * until the client itself is closed.
      */
     @Test
     public void closesSegmentConsumerCreatedAfterCloseAsyncTookItsSnapshot() throws Exception {
-        // Segment 1's subscribe is held inside the mapping function of
-        // segmentConsumers.computeIfAbsent: reconcile() has passed its closed check, but the new
-        // segment is not in the map yet.
+        // Segment 1's subscribe is held: reconcile() has passed its closed checks, but there is no
+        // segment consumer yet.
         CountDownLatch segment1SubscribeStarted = new CountDownLatch(1);
         CountDownLatch releaseSegment1Subscribe = new CountDownLatch(1);
         CountDownLatch segment0Closed = new CountDownLatch(1);
@@ -315,10 +316,9 @@ public class ScalableStreamConsumerReconcileTest {
         try {
             reconciler.start();
             assertTrue(segment1SubscribeStarted.await(30, TimeUnit.SECONDS), "segment 1's subscribe must start");
-            // closeAsync() runs completely, snapshot and map clear included, while the reconcile
-            // thread sits between its closed check and the put into segmentConsumers.
+            // closeAsync() takes its snapshot while the reconcile thread sits in the subscribe.
             Future<CompletableFuture<Void>> closing = closer.submit(consumer::closeAsync);
-            // The snapshot closes segment 0, the only map entry at that point.
+            // The snapshot closes segment 0, the only one with a consumer at that point.
             boolean snapshotTaken = segment0Closed.await(10, TimeUnit.SECONDS);
             releaseSegment1Subscribe.countDown();
             reconciler.join(30_000);
@@ -331,6 +331,37 @@ public class ScalableStreamConsumerReconcileTest {
             releaseSegment1Subscribe.countDown();
             closer.shutdownNow();
             consumer.close();
+        }
+    }
+
+    /**
+     * A segment that is attached while the consumer closes is either closed with it or not attached at all, and the
+     * close doesn't wait for a subscribe that never happens.
+     */
+    @Test(timeOut = 120_000)
+    public void closeEndsWhileASegmentIsBeingAttached() throws Exception {
+        AtomicInteger open = new AtomicInteger();
+        subscribeSegments((segmentId, attempt) -> {
+            open.incrementAndGet();
+            return CompletableFuture.completedFuture(consumer(new CompletableFuture<>(), open::decrementAndGet));
+        });
+        ExecutorService reconciler = Executors.newSingleThreadExecutor();
+        try {
+            for (int i = 0; i < 2_000; i++) {
+                ScalableStreamConsumer<byte[]> consumer = create(List.of(segment(0)));
+                CyclicBarrier barrier = new CyclicBarrier(2);
+                Future<?> attach = reconciler.submit(() -> {
+                    barrier.await();
+                    listener.onAssignmentChange(List.of(segment(0), segment(1)), List.of(segment(0)));
+                    return null;
+                });
+                barrier.await();
+                consumer.closeAsync().get(10, TimeUnit.SECONDS);
+                attach.get(10, TimeUnit.SECONDS);
+                assertEquals(open.get(), 0, "a segment consumer was left open");
+            }
+        } finally {
+            reconciler.shutdownNow();
         }
     }
 
