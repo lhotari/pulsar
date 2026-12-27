@@ -57,6 +57,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -69,18 +70,21 @@ import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.transaction.coordinator.v5.TransactionCoordinatorV5;
 import org.apache.pulsar.broker.transaction.metadata.AbortedTxnRecord;
 import org.apache.pulsar.broker.transaction.metadata.SegmentWatermark;
 import org.apache.pulsar.broker.transaction.metadata.TxnEvent;
 import org.apache.pulsar.broker.transaction.metadata.TxnHeader;
 import org.apache.pulsar.broker.transaction.metadata.TxnIds;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
+import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore.OpRecord;
 import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
 import org.apache.pulsar.broker.transaction.metadata.TxnPaths;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.broker.transaction.metadata.Versioned;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.common.api.proto.TxnAction;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStore;
@@ -89,6 +93,9 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.ScanConsumer;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
+import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -506,7 +513,7 @@ public class MetadataTransactionBufferTest {
         if (outcome == TxnState.ABORTED) {
             txnStore.putAbortedTxn(SEGMENT, key, 10, 0).get();
         }
-        txnStore.deleteWriteOpsForSegmentAndTxn(SEGMENT, key).get();
+        deleteOpRecords(key);
         if (headerDeleted) {
             txnStore.deleteHeader(key, txnStore.getHeader(key).get().orElseThrow().version()).get();
         }
@@ -560,7 +567,7 @@ public class MetadataTransactionBufferTest {
 
         assertThat(tb.isTxnAborted(txnId, position)).isTrue();
         verify(previousStore, never()).putAbortedTxn(any(), any(), anyLong(), anyLong());
-        verify(previousStore, never()).deleteWriteOpsForSegmentAndTxn(any(), any());
+        verify(previousStore, never()).deleteOpsAtVersion(any());
     }
 
     @DataProvider
@@ -634,7 +641,7 @@ public class MetadataTransactionBufferTest {
         if (outcome == TxnState.ABORTED) {
             txnStore.putAbortedTxn(SEGMENT, key, 10, 0).get();
         }
-        txnStore.deleteWriteOpsForSegmentAndTxn(SEGMENT, key).get();
+        deleteOpRecords(key);
     }
 
     /** The previous owner stores a newer watermark after the recovery read it. */
@@ -766,7 +773,7 @@ public class MetadataTransactionBufferTest {
         tb.checkIfTBRecoverCompletely().get();
         Position position = tb.appendBufferToTxn(txnId, 0, payload("a")).get();
         txnStore.putAbortedTxn(SEGMENT, key, 5, 0).get();
-        txnStore.deleteWriteOpsForSegmentAndTxn(SEGMENT, key).get();
+        deleteOpRecords(key);
         when(ledger.getFirstPosition()).thenReturn(PositionFactory.create(10, 0));
 
         tb.pruneTrimmedAbortedTxns().get();
@@ -1046,6 +1053,241 @@ public class MetadataTransactionBufferTest {
         assertThatThrownBy(late::get).hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
         assertThat(written.get()).as("the late op record").isNotNull();
         Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+    }
+
+    /** Two appends wait for the abort, one with its op record written before it, and one with it written after it. */
+    @Test
+    public void opRecordsOfRefusedAppendsAreDeletedOnce() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        TxnMetadataStore held = holdingFirstOpRecordWrite(release);
+        List<OpRecord> deleted = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            deleted.addAll(inv.getArgument(0));
+            return inv.callRealMethod();
+        }).when(held).deleteOpsAtVersion(any());
+        MetadataTransactionBuffer tb = newBuffer(held);
+        CompletableFuture<Position> first = tb.appendBufferToTxn(txnId, 0, payload("a"));
+        CompletableFuture<Position> second = tb.appendBufferToTxn(txnId, 1, payload("b"));
+        assertThat(opRecords(key)).hasSize(2);
+
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).hasSize(1));
+        release.complete(null);
+
+        assertThatThrownBy(first::get).hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        assertThatThrownBy(second::get).hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+        assertThat(deleted).hasSize(2).doesNotHaveDuplicates();
+    }
+
+    @DataProvider
+    public Object[][] writtenBeforeOrAfterTheNextLoad() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    /**
+     * The write of an op record completes after the buffer was closed. If the next owner has found the record, it needs
+     * it to be told the outcome. Otherwise the record stays, and the header with it, until the segment is loaded again.
+     *
+     * <p>The closed buffer must not delete it, although its append is refused. An abort may then not be announced to
+     * the next owner, and the header be deleted. The next owner's check of the open txn finds nothing and takes it for
+     * committed. If it has accepted another append of the txn meanwhile, that entry of an aborted txn gets readable.
+     */
+    @Test(dataProvider = "writtenBeforeOrAfterTheNextLoad")
+    public void closedBufferLeavesItsLateOpRecord(boolean foundByNextOwner) throws Exception {
+        @Cleanup("close")
+        TransactionCoordinatorV5 coordinator = startCoordinatorWithoutRetention();
+        TxnID txnId = coordinator.newTransaction(TransactionCoordinatorID.get(0), 60_000, null).get();
+        String key = TxnIds.toKey(txnId);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        TxnMetadataStore held = spy(txnStore);
+        doAnswer(inv -> foundByNextOwner
+                ? txnStore.appendOp(key, inv.getArgument(1)).thenCombine(release, (stat, __) -> stat)
+                : release.thenCompose(__ -> txnStore.appendOp(key, inv.getArgument(1))))
+                .when(held).appendOp(any(), any());
+        MetadataTransactionBuffer closed = newBuffer(held);
+        CompletableFuture<Position> late = closed.appendBufferToTxn(txnId, 0, payload("a"));
+        closed.closeAsync().get();
+        MetadataTransactionBuffer next = newBuffer(txnStore);
+        assertThat(next.isTxnOngoing(txnId)).isEqualTo(foundByNextOwner);
+
+        release.complete(null);
+        assertThatThrownBy(late::get)
+                .hasCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+        verify(held, never()).deleteOpsAtVersion(any());
+        assertThat(opRecords(key)).hasSize(1);
+        coordinator.endTransaction(txnId, TxnAction.ABORT_VALUE).get();
+
+        if (!foundByNextOwner) {
+            // Longer than two cleanups of the coordinator
+            Awaitility.await().during(Duration.ofMillis(2500)).untilAsserted(() -> {
+                assertThat(opRecords(key)).hasSize(1);
+                assertThat(txnStore.getHeader(key).get()).isPresent();
+            });
+            assertThat(next.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
+            next.closeAsync().get();
+            next = newBuffer(txnStore);
+        }
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(opRecords(key)).isEmpty();
+            assertThat(txnStore.getHeader(key).get()).isEmpty();
+        });
+        assertThat(next.isTxnOngoing(txnId)).isFalse();
+        assertThat(next.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
+        verify(ledger, never()).asyncAddEntry(any(ByteBuf.class), any(), any());
+    }
+
+    /** Its cleanup runs every second and deletes the header of an ended txn as soon as there is no op record of it. */
+    private TransactionCoordinatorV5 startCoordinatorWithoutRetention() {
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setTransactionCoordinatorScalableTopicsParallelism(1);
+        config.setTransactionCoordinatorScalableTopicsGcRetentionSeconds(0);
+        config.setTransactionCoordinatorScalableTopicsGcIntervalSeconds(1);
+        MetadataStoreExtended extendedStore = (MetadataStoreExtended) store;
+        PulsarService pulsar = mock(PulsarService.class);
+        when(pulsar.getConfiguration()).thenReturn(config);
+        when(pulsar.getLocalMetadataStore()).thenReturn(extendedStore);
+        when(pulsar.getCoordinationService()).thenReturn(new CoordinationServiceImpl(extendedStore));
+        when(pulsar.getBrokerId()).thenReturn("broker:8080");
+        when(pulsar.getBrokerServiceUrl()).thenReturn("pulsar://broker:6650");
+        when(pulsar.getSafeWebServiceAddress()).thenReturn("http://broker:8080");
+        TransactionCoordinatorV5 coordinator = new TransactionCoordinatorV5(pulsar);
+        coordinator.start();
+        Awaitility.await().until(() -> coordinator.isLeaderFor(0));
+        return coordinator;
+    }
+
+    @Test
+    public void opRecordsStayUntilTheAbortIsStored() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        TxnMetadataStore failing = spy(txnStore);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("not connected")))
+                .when(failing).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        MetadataTransactionBuffer tb = newBuffer(failing);
+        Position position = tb.appendBufferToTxn(txnId, 0, payload("a")).get();
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+        verify(failing, timeout(10_000)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        // Outcomes are stored one after the other
+        TxnID other = new TxnID(1, 2);
+        createOpenHeader(other);
+        tb.appendBufferToTxn(other, 0, payload("b")).get();
+        endAndPublishEvent(other, TxnState.COMMITTED);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(other)).isZero());
+        assertThat(opRecords(key)).hasSize(1);
+        tb.closeAsync().get();
+
+        MetadataTransactionBuffer reloaded = newBuffer(txnStore);
+
+        assertThat(reloaded.isTxnAborted(txnId, position)).isTrue();
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isPresent();
+    }
+
+    /** One that is missing is reported as a sign of another owner. */
+    @Test(dataProvider = "outcomes")
+    public void singleOwnerFindsAllOpRecordsThatItDeletes(TxnState outcome) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        MetadataTransactionBuffer previous = newBuffer(txnStore);
+        previous.appendBufferToTxn(txnId, 0, payload("a")).get();
+        previous.closeAsync().get();
+        TxnMetadataStore spyStore = spy(txnStore);
+        CompletableFuture<Integer> notFound = new CompletableFuture<>();
+        doAnswer(inv -> {
+            assertThat((List<?>) inv.getArgument(0)).hasSize(3);
+            CompletableFuture<Integer> deleted = txnStore.deleteOpsAtVersion(inv.getArgument(0));
+            deleted.thenAccept(notFound::complete);
+            return deleted;
+        }).when(spyStore).deleteOpsAtVersion(any());
+        MetadataTransactionBuffer tb = newBuffer(spyStore);
+        tb.appendBufferToTxn(txnId, 1, payload("b")).get();
+        tb.appendBufferToTxn(txnId, 2, payload("c")).get();
+
+        endAndPublishEvent(txnId, outcome);
+
+        assertThat(notFound.get(10, TimeUnit.SECONDS)).isZero();
+    }
+
+    /** The write is reported as failed, so the buffer doesn't know the record. The next load of the segment does. */
+    @Test
+    public void opRecordStoredByAFailedWriteIsDeletedAfterTheNextLoad() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        TxnMetadataStore failing = spy(txnStore);
+        doAnswer(inv -> ((CompletableFuture<?>) inv.callRealMethod()).thenCompose(__ ->
+                FutureUtil.failedFuture(new MetadataStoreException("timeout")))).when(failing).appendOp(any(), any());
+        MetadataTransactionBuffer failed = newBuffer(failing);
+        assertThatThrownBy(() -> failed.appendBufferToTxn(txnId, 0, payload("a")).get());
+        failed.closeAsync().get();
+        assertThat(opRecords(key)).hasSize(1);
+
+        MetadataTransactionBuffer tb = newBuffer(txnStore);
+        tb.appendBufferToTxn(txnId, 0, payload("a")).get();
+        assertThat(opRecords(key)).hasSize(2);
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+    }
+
+    /**
+     * An append waits for the one of another txn when its own txn is aborted. A header read from before the abort then
+     * gives the txn a second entry, which doesn't know the append's op record: that one is deleted already.
+     */
+    @Test
+    public void appendFromBeforeTheEndIsRefusedWhenTheTxnHasAnotherEntry() throws Exception {
+        TxnID blocking = new TxnID(1, 1);
+        TxnID txnId = new TxnID(1, 2);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(blocking);
+        createOpenHeader(txnId);
+        CompletableFuture<Void> releaseQueue = new CompletableFuture<>();
+        TxnMetadataStore held = holdingFirstOpRecordWrite(releaseQueue);
+        var openHeader = txnStore.getHeader(key).get();
+        CompletableFuture<Void> releaseOldRead = new CompletableFuture<>();
+        CompletableFuture<Void> releaseLaterReads = new CompletableFuture<>();
+        AtomicBoolean holdLaterReads = new AtomicBoolean();
+        AtomicInteger reads = new AtomicInteger();
+        MetadataTransactionBuffer tb = newBuffer(held);
+        CompletableFuture<Position> blocked = tb.appendBufferToTxn(blocking, 0, payload("x"));
+        // Until the second append has started its own read: it would find the entry in memory otherwise
+        CompletableFuture<Void> releaseFirstRead = new CompletableFuture<>();
+        doAnswer(inv -> {
+            int read = reads.incrementAndGet();
+            if (read == 1) {
+                return releaseFirstRead.thenApply(__ -> openHeader);
+            }
+            if (read == 2) {
+                return releaseOldRead.thenApply(__ -> openHeader);
+            }
+            return holdLaterReads.get() ? releaseLaterReads.thenCompose(__ -> txnStore.getHeader(key))
+                    : txnStore.getHeader(key);
+        }).when(held).getHeader(key);
+        CompletableFuture<Position> beforeTheEnd = tb.appendBufferToTxn(txnId, 0, payload("a"));
+        CompletableFuture<Position> withOldRead = tb.appendBufferToTxn(txnId, 1, payload("b"));
+        releaseFirstRead.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).hasSize(1));
+        endAndPublishEvent(txnId, TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+
+        holdLaterReads.set(true);
+        releaseOldRead.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).hasSize(1));
+        releaseQueue.complete(null);
+
+        blocked.get();
+        assertThatThrownBy(beforeTheEnd::get).hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        Position late = withOldRead.get();
+        releaseLaterReads.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+        assertThat(tb.isTxnAborted(txnId, late)).isTrue();
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value())
+                .isEqualTo(new AbortedTxnRecord(late.getLedgerId(), late.getEntryId()));
     }
 
     @Test
@@ -2509,6 +2751,11 @@ public class MetadataTransactionBufferTest {
         List<GetResult> records = new ArrayList<>();
         txnStore.listOpsByTxn(txnIdKey, ScanConsumer.collectInto(records)).get();
         return records;
+    }
+
+    private void deleteOpRecords(String txnIdKey) throws Exception {
+        txnStore.deleteOps(opRecords(txnIdKey).stream()
+                .map(r -> new OpRecord(r.getStat().getPath(), txnIdKey, r.getStat().getVersion())).toList()).get();
     }
 
     private void createOpenHeader(TxnID txnId) throws Exception {

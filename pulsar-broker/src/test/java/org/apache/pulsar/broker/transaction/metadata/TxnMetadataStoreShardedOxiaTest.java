@@ -36,6 +36,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.ScanConsumer;
+import org.apache.pulsar.metadata.api.Stat;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
@@ -104,6 +105,25 @@ public class TxnMetadataStoreShardedOxiaTest {
             txn.deleteAbortedTxn(segment, txnId).get();
             assertThat(txn.getAbortedTxn(segment, txnId).get()).isEmpty();
         }
+    }
+
+    /** Oxia gives the next op of a txn the path of its last one once that one is deleted. */
+    @Test
+    public void deleteOfAnOldOpRecordKeepsTheNextOneAtItsPath() throws Exception {
+        TxnOp op = new TxnOp(TxnOpKind.WRITE, "segment://public/default/reused/0000-ffff-0", null, 0L, 0L, null);
+        Stat first = txn.appendOp("reused", op).get();
+        TxnMetadataStore.OpRecord old =
+                new TxnMetadataStore.OpRecord(first.getPath(), "reused", first.getVersion());
+        assertThat(txn.deleteOpsAtVersion(List.of(old)).get()).isZero();
+        assertThat(txn.deleteOpsAtVersion(List.of(old)).get()).isOne();
+        Stat next = txn.appendOp("reused", op).get();
+        assertThat(next.getPath()).isEqualTo(first.getPath());
+
+        assertThat(txn.deleteOpsAtVersion(List.of(old)).get()).isOne();
+
+        List<GetResult> records = new ArrayList<>();
+        txn.listOpsByTxn("reused", ScanConsumer.collectInto(records)).get();
+        assertThat(records).extracting(record -> record.getStat().getVersion()).containsExactly(next.getVersion());
     }
 
     @Test
