@@ -25,16 +25,20 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 import com.google.common.util.concurrent.MoreExecutors;
+import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.Random;
 import java.util.Set;
@@ -42,11 +46,15 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongPredicate;
+import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
@@ -77,14 +85,41 @@ public class ScalableTopicProducerSequenceIdModelTest {
     private static final int STEPS = 60;
 
     /**
-     * One application thread that sends increasing IDs, and sends all that failed again in the order of their
-     * IDs before anything new, while sends are answered, refused, lost, timed out and cancelled, segments
+     * An application that sends increasing IDs, and sends all that failed again in the order of their IDs before
+     * anything new. It calls send one at a time, on one thread or on several that take turns, and looks at the
+     * results before each call. A failure is published as soon as it is decided, which the producer doesn't
+     * guarantee. Meanwhile sends are answered, refused, lost, timed out and cancelled, segments
      * split and merge, layouts arrive late, and segment producers take their time to be created, or fail to.
+     * Sends can also time out, be cancelled and be sent again while a message is being built, which can fail.
      */
     @Test(timeOut = 60_000)
     public void aSuccessfulSendIsStoredInAnyHistory() throws Exception {
+        verifyHistories(false, false);
+    }
+
+    /**
+     * The same application, but it also calls send on one thread while a call on another one hasn't returned. A
+     * message can fail during its call. Nobody has seen that when a higher ID is called then, which so isn't held
+     * back. Only such a higher ID may make a segment drop the lower one when it is sent again.
+     */
+    @Test(timeOut = 60_000)
+    public void aLowerIdIsOnlyLostToOneThatWasCalledDuringItsFailedCall() throws Exception {
+        verifyHistories(true, false);
+    }
+
+    /**
+     * One call at a time again, but a failure reaches the application some time after the producer has decided it.
+     * Looking at the results before each call isn't enough then: only a higher ID that was called in between may make
+     * a segment drop the lower one when it is sent again.
+     */
+    @Test(timeOut = 60_000)
+    public void aLowerIdIsOnlyLostToOneThatWasCalledBeforeItsFailureWasPublished() throws Exception {
+        verifyHistories(false, true);
+    }
+
+    private static void verifyHistories(boolean callsOverlap, boolean lateFailures) {
         for (int seed = 0; seed < HISTORIES; seed++) {
-            History history = new History(seed);
+            History history = new History(seed, callsOverlap, lateFailures);
             try {
                 history.run();
             } catch (Throwable failure) {
@@ -114,7 +149,7 @@ public class ScalableTopicProducerSequenceIdModelTest {
     private static void verifyThreads(int round, ExecutorService dispatchExecutor, ExecutorService threads)
             throws Exception {
         Cluster cluster = new Cluster(new Random(round));
-        Client client = new Client(cluster, dispatchExecutor);
+        Client client = new Client(cluster, dispatchExecutor, MoreExecutors.newDirectExecutorService());
         Map<Long, CompletableFuture<?>> sends = new TreeMap<>();
         AtomicBoolean done = new AtomicBoolean();
         List<CompletableFuture<Void>> senders = new ArrayList<>();
@@ -125,7 +160,7 @@ public class ScalableTopicProducerSequenceIdModelTest {
                     String key = random.nextInt(4) == 0 ? null : "key-" + random.nextInt(50);
                     synchronized (sends) {
                         long id = sends.size();
-                        sends.put(id, client.send(key, id));
+                        sends.put(id, client.send(key, id, id));
                     }
                     if (random.nextInt(10) == 0) {
                         Thread.yield();
@@ -160,6 +195,7 @@ public class ScalableTopicProducerSequenceIdModelTest {
         }
         broker.get(30, TimeUnit.SECONDS);
 
+        assertThat(cluster.mixedUp).isNull();
         assertThat(cluster.stored()).as("round %s", round).containsExactlyElementsOf(sends.keySet());
         for (var segment : cluster.segments.values()) {
             assertThat(segment.received).as("round %s, segment %s", round, segment.id).isSorted();
@@ -191,11 +227,32 @@ public class ScalableTopicProducerSequenceIdModelTest {
         /** The sends that failed at some time: the application sends them again, although a segment can have them. */
         private final Set<Long> sentAgain = new TreeSet<>();
         private long nextId = 1;
+        private boolean building;
+        /** Whether the application calls send while another call of it hasn't returned. */
+        private final boolean callsOverlap;
+        /** The sequence IDs of the calls of send that haven't returned. */
+        private final Deque<Long> calls = new ArrayDeque<>();
+        /** Runs the publication of failures, or null if they are published at once. */
+        private final StepExecutor publications;
+        /** For each ID, the sends of higher IDs that were called when it had failed but nobody could see that. */
+        private final Map<Long, Set<Long>> overtakenBy = new HashMap<>();
+        private final Set<Long> lost = new TreeSet<>();
+        /** The number of the last send of each ID. */
+        private final Map<Long, Long> numbers = new HashMap<>();
+        /** The numbers of the sends that the application cancelled before they had a result. */
+        private final Set<Long> cancelled = new TreeSet<>();
+        private long sends;
+        /** What was wrong while a message was built, where the producer would catch it. */
+        private Throwable violation;
 
-        History(int seed) {
+        History(int seed, boolean callsOverlap, boolean lateFailures) {
+            this.callsOverlap = callsOverlap;
+            publications = lateFailures ? new StepExecutor() : null;
             random = new Random(seed);
             cluster = new Cluster(random);
-            client = new Client(cluster, executor);
+            client = new Client(cluster, executor,
+                    publications == null ? MoreExecutors.newDirectExecutorService() : publications);
+            cluster.whileBuilding = this::whileBuilding;
         }
 
         void run() throws Exception {
@@ -203,7 +260,9 @@ public class ScalableTopicProducerSequenceIdModelTest {
                 switch (random.nextInt(20)) {
                     case 0, 1, 2, 3, 4, 5, 6 -> sendNext();
                     case 7, 8, 9, 10, 11 -> {
+                        cluster.onIoThread = true;
                         log.add("answer " + cluster.answerNext(random.nextInt(8) == 0));
+                        cluster.onIoThread = false;
                     }
                     case 12, 13 -> {
                         cluster.changeLayout(random);
@@ -213,15 +272,22 @@ public class ScalableTopicProducerSequenceIdModelTest {
                         client.deliverLayout();
                         log.add("layout delivered");
                     }
-                    case 16, 17 -> log.add("producer created: " + cluster.finishCreation(random.nextInt(6) == 0));
+                    case 16, 17 -> {
+                        cluster.onIoThread = true;
+                        log.add("producer created: " + cluster.finishCreation(random.nextInt(6) == 0));
+                        cluster.onIoThread = false;
+                    }
                     case 18 -> {
                         log.add("time out " + client.fireTimeout(random));
                     }
                     default -> cancelOne();
                 }
                 executor.runAll();
+                publishSometimes();
                 observe();
+                assertThat(violation).isNull();
             }
+            cluster.whileBuilding = null;
             // Everything recovers, and the application sends what has failed again.
             for (int round = 0; !pending.isEmpty() || !failed.isEmpty(); round++) {
                 assertThat(round).as("rounds until all is sent, pending %s, failed %s", pending.keySet(), failed)
@@ -232,11 +298,16 @@ public class ScalableTopicProducerSequenceIdModelTest {
                 executor.runAll();
                 cluster.answerNext(false);
                 executor.runAll();
+                publishAll();
                 observe();
                 if (!failed.isEmpty()) {
                     sendNext();
                     observe();
                 }
+            }
+            succeeded.removeAll(lost);
+            if (!callsOverlap && publications == null) {
+                assertThat(overtakenBy).isEmpty();
             }
             assertThat(cluster.stored()).as("stored").containsAll(succeeded);
             while (cluster.finishCreation(false) != null || cluster.answerNext(false)) {
@@ -245,32 +316,107 @@ public class ScalableTopicProducerSequenceIdModelTest {
             assertThat(cluster.stored()).as("stored, of those that the application sent once")
                     .filteredOn(id -> !sentAgain.contains(id)).doesNotHaveDuplicates();
             assertThat(client.producer.waitingSendCount()).isZero();
+            assertThat(client.producer.unsentCount()).isZero();
             assertThat(client.producer.inFlightSendCount()).isZero();
             assertThat(client.memory.currentUsage()).isZero();
             client.producer.closeAsync();
         }
 
-        /** Sends the lowest ID that failed again, or else a new one. */
+        private void publishSometimes() {
+            if (publications != null && random.nextInt(3) == 0) {
+                publishAll();
+            }
+        }
+
+        private void publishAll() {
+            if (publications != null) {
+                publications.runAll();
+            }
+        }
+
+        /** What happens while a message is being built: on other threads if a call of send is building it. */
+        private void whileBuilding() {
+            if (building || random.nextInt(4) != 0) {
+                return;
+            }
+            building = true;
+            log.add("building");
+            try {
+                for (int i = random.nextInt(5); i >= 0; i--) {
+                    switch (random.nextInt(4)) {
+                        case 0, 1 -> {
+                            if (callsOverlap || calls.isEmpty()) {
+                                sendNext();
+                            }
+                        }
+                        case 2 -> log.add("time out " + client.fireTimeout(random));
+                        default -> cancelOne();
+                    }
+                    publishSometimes();
+                    observe();
+                }
+            } catch (Throwable failure) {
+                violation = failure;
+            } finally {
+                building = false;
+            }
+            boolean fails = random.nextInt(3) == 0;
+            log.add(fails ? "building failed" : "built");
+            if (fails) {
+                throw new IllegalStateException("can't be built");
+            }
+        }
+
+        /** Looks at the results, and sends the lowest ID that failed again, or else a new one. */
         private void sendNext() {
+            observe();
             Long id = failed.pollFirst();
             if (id == null) {
                 id = nextId++;
                 keys.put(id, random.nextInt(3) == 0 ? null : "key-" + random.nextInt(20));
             }
             log.add("send " + id + " key " + keys.get(id));
-            pending.put(id, client.send(keys.get(id), id));
+            long number = ++sends;
+            Set<Long> withoutResult = new TreeSet<>(pending.keySet());
+            withoutResult.addAll(calls);
+            for (long lower : withoutResult) {
+                if (lower < id && client.isFinished(numbers.get(lower))) {
+                    overtakenBy.computeIfAbsent(lower, __ -> new TreeSet<>()).add(number);
+                    log.add("  overtakes " + lower);
+                }
+            }
+            numbers.put(id, number);
+            calls.push(id);
+            CompletableFuture<?> result = client.send(keys.get(id), id, number);
+            calls.pop();
+            pending.put(id, result);
             executor.runAll();
+        }
+
+        /** Who sees that a send has failed must be able to see all failures that were decided before it. */
+        private void verifyFailuresInOrder() {
+            long lastSeen = pending.entrySet().stream()
+                    .filter(send -> send.getValue().isCompletedExceptionally() && !send.getValue().isCancelled())
+                    .mapToLong(send -> client.finishedAt(numbers.get(send.getKey()))).max().orElse(0);
+            assertThat(pending.entrySet()).filteredOn(send -> !send.getValue().isDone())
+                    .extracting(send -> client.finishedAt(numbers.get(send.getKey())))
+                    .as("when the sends without a visible result ended")
+                    .allMatch(finishedAt -> finishedAt == 0 || finishedAt > lastSeen);
         }
 
         private void cancelOne() {
             if (!pending.isEmpty()) {
                 long id = new ArrayList<>(pending.keySet()).get(random.nextInt(pending.size()));
                 log.add("cancel " + id);
-                pending.get(id).cancel(false);
+                if (pending.get(id).cancel(false)) {
+                    cancelled.add(numbers.get(id));
+                }
             }
         }
 
         private void observe() {
+            assertThat(cluster.mixedUp).isNull();
+            verifyFailuresInOrder();
             pending.entrySet().removeIf(send -> {
                 if (!send.getValue().isDone()) {
                     return false;
@@ -281,15 +427,39 @@ public class ScalableTopicProducerSequenceIdModelTest {
                 if (!success) {
                     sentAgain.add(send.getKey());
                 }
-                if (success) {
-                    assertThat(cluster.stored()).as("stored").contains(send.getKey());
+                if (success && !cluster.stored().contains(send.getKey())) {
+                    lost.add(send.getKey());
+                    log.add("  lost " + send.getKey());
+                    verifyPermitted(send.getKey());
                 }
                 return true;
             });
         }
+
+        /**
+         * A lost message must have been dropped because of a send that overtook it. Or an earlier attempt was, and
+         * the application cancelled it: then it didn't see that this attempt succeeded, and sent the message again.
+         */
+        private void verifyPermitted(long id) {
+            Set<Long> overtakers = overtakenBy.getOrDefault(id, Set.of());
+            List<Drop> drops = cluster.drops(id);
+            Drop last = drops.get(drops.size() - 1);
+            assertThat(drops).as("drops of %s, overtaken by %s, cancelled %s", id, overtakers, cancelled)
+                    .anyMatch(drop -> (drop == last || cancelled.contains(drop.number()))
+                            && !Collections.disjoint(drop.stored(), overtakers));
+        }
     }
 
-    private record Frame(long sequenceId, CompletableFuture<MessageId> result) {
+    /**
+     * A message that a segment dropped as a duplicate.
+     *
+     * @param number the number of its send
+     * @param stored the numbers of the sends that the segment had stored then
+     */
+    private record Drop(long number, Set<Long> stored) {
+    }
+
+    private record Frame(long sequenceId, long number, CompletableFuture<MessageId> result) {
     }
 
     /** A segment, with what its producer has sent and the broker hasn't answered yet. */
@@ -300,6 +470,8 @@ public class ScalableTopicProducerSequenceIdModelTest {
         boolean sealed;
         long highest = -1;
         final List<Long> stored = new ArrayList<>();
+        /** The numbers of the sends whose messages it has stored. */
+        final Set<Long> storedSends = new TreeSet<>();
         /** The sequence IDs in the order in which the producer was given them. */
         final List<Long> received = new ArrayList<>();
         final Queue<Frame> frames = new ArrayDeque<>();
@@ -316,9 +488,21 @@ public class ScalableTopicProducerSequenceIdModelTest {
         final Map<Long, Segment> segments = Collections.synchronizedMap(new TreeMap<>());
         private final Map<Long, CompletableFuture<Producer<String>>> creations = new TreeMap<>();
         private final Random random;
+        /** For each ID the messages that were dropped, in order. */
+        private final Map<Long, List<Drop>> drops = new HashMap<>();
         /** Whether creating a segment producer waits for {@link #finishCreation}. */
         private boolean slowCreation;
+        /** Whether the client's IO thread is running, which completes some results in place. */
+        private volatile boolean onIoThread;
+        /** Runs before a segment producer returns the builder of a message. */
+        private Runnable whileBuilding;
         private int epoch;
+        /** The sequence ID of each send, by its number. */
+        private final Map<Long, Long> sent = new ConcurrentHashMap<>();
+        /** Whether the send with this number has a result. */
+        private LongPredicate finished;
+        /** The first message that a segment was given with the wrong ID, or after its send had a result, or null. */
+        private volatile String mixedUp;
 
         Cluster(Random random) {
             this.random = random;
@@ -333,6 +517,10 @@ public class ScalableTopicProducerSequenceIdModelTest {
         /** The sequence IDs of all stored messages in order, one for each copy. */
         synchronized List<Long> stored() {
             return segments.values().stream().flatMap(s -> s.stored.stream()).sorted().toList();
+        }
+
+        synchronized List<Drop> drops(long sequenceId) {
+            return List.copyOf(drops.getOrDefault(sequenceId, List.of()));
         }
 
         /** Splits a segment, or merges two neighbors. */
@@ -388,6 +576,10 @@ public class ScalableTopicProducerSequenceIdModelTest {
                     if (!stored) {
                         segment.highest = first.sequenceId();
                         segment.stored.add(first.sequenceId());
+                        segment.storedSends.add(first.number());
+                    } else {
+                        drops.computeIfAbsent(first.sequenceId(), __ -> new ArrayList<>())
+                                .add(new Drop(first.number(), Set.copyOf(segment.storedSends)));
                     }
                     if (answerLost && !segment.sealed) {
                         segment.sealed = true;
@@ -438,12 +630,18 @@ public class ScalableTopicProducerSequenceIdModelTest {
         }
 
         private synchronized CompletableFuture<MessageId> receive(long segmentId, AtomicBoolean closed,
-                                                                  long sequenceId) {
+                                                                  long sequenceId, long number) {
+            if (!Objects.equals(sent.get(number), sequenceId) && mixedUp == null) {
+                mixedUp = "send " + number + " with sequence ID " + sequenceId + " instead of " + sent.get(number);
+            }
+            if (finished.test(number) && mixedUp == null) {
+                mixedUp = "send " + number + " with sequence ID " + sequenceId + " after it had a result";
+            }
             Segment segment = segments.get(segmentId);
             if (closed.get()) {
                 return CompletableFuture.failedFuture(new AlreadyClosedException("closed"));
             }
-            Frame frame = new Frame(sequenceId, new CompletableFuture<>());
+            Frame frame = new Frame(sequenceId, number, new CompletableFuture<>());
             segment.received.add(sequenceId);
             segment.frames.add(frame);
             return frame.result();
@@ -454,7 +652,12 @@ public class ScalableTopicProducerSequenceIdModelTest {
             AtomicBoolean closed = new AtomicBoolean();
             return mock(Producer.class, withSettings().stubOnly().defaultAnswer(call ->
                     switch (call.getMethod().getName()) {
-                        case "newMessage" -> message(segmentId, closed);
+                        case "newMessage" -> {
+                            if (whileBuilding != null) {
+                                whileBuilding.run();
+                            }
+                            yield message(segmentId, closed);
+                        }
                         case "closeAsync" -> {
                             List<Frame> unanswered;
                             synchronized (this) {
@@ -473,13 +676,23 @@ public class ScalableTopicProducerSequenceIdModelTest {
 
         private Object message(long segmentId, AtomicBoolean closed) {
             long[] sequenceId = new long[1];
+            long[] number = new long[1];
             return mock(TypedMessageBuilderImpl.class, withSettings().stubOnly().defaultAnswer(call ->
                     switch (call.getMethod().getName()) {
                         case "sequenceId" -> {
                             sequenceId[0] = call.getArgument(0);
                             yield call.getMock();
                         }
-                        case "sendAsync" -> receive(segmentId, closed, sequenceId[0]);
+                        case "value" -> {
+                            number[0] = Long.parseLong(call.getArgument(0));
+                            yield call.getMock();
+                        }
+                        case "encodedValue" -> {
+                            byte[] value = call.<EncodeData>getArgument(0).data();
+                            number[0] = Long.parseLong(new String(value, StandardCharsets.UTF_8));
+                            yield call.getMock();
+                        }
+                        case "sendAsync" -> receive(segmentId, closed, sequenceId[0], number[0]);
                         default -> call.getMock();
                     }));
         }
@@ -490,24 +703,33 @@ public class ScalableTopicProducerSequenceIdModelTest {
         final ScalableTopicProducer<String> producer;
         final MemoryLimitController memory = new MemoryLimitController(64 * 1024 * 1024);
         private final Cluster cluster;
+        /** How many sends have ended. */
+        private final AtomicLong ends = new AtomicLong();
         private final List<ModelTimeout> timeouts = Collections.synchronizedList(new ArrayList<>());
+        /** The timeout of each send, by its number. */
+        private final Map<Long, ModelTimeout> timeoutsByNumber = new ConcurrentHashMap<>();
+        /** The number of the send in the innermost call. Several threads call it one at a time. */
+        private volatile long calling;
         private DagWatchClient.LayoutChangeListener listener;
         private ClientSegmentLayout layout;
 
-        Client(Cluster cluster, ExecutorService dispatchExecutor) {
+        Client(Cluster cluster, ExecutorService dispatchExecutor, ExecutorService completionExecutor) {
             this.cluster = cluster;
+            cluster.finished = this::isFinished;
             cluster.slowCreation = dispatchExecutor instanceof StepExecutor;
             PulsarClientImpl v4 = mock(PulsarClientImpl.class, withSettings().stubOnly());
             Timer timer = mock(Timer.class, withSettings().stubOnly().defaultAnswer(call -> {
-                ModelTimeout timeout = new ModelTimeout(call.getArgument(0));
+                ModelTimeout timeout = new ModelTimeout(call.getArgument(0), ends);
                 timeouts.add(timeout);
+                timeoutsByNumber.put(calling, timeout);
                 return timeout;
             }));
             EventLoopGroup eventLoops = mock(EventLoopGroup.class, withSettings().stubOnly());
-            when(eventLoops.iterator()).thenAnswer(__ -> Collections.emptyIterator());
+            EventLoop ioThread = mock(EventLoop.class, withSettings().stubOnly());
+            when(ioThread.inEventLoop()).thenAnswer(__ -> cluster.onIoThread);
+            when(eventLoops.iterator()).thenAnswer(__ -> List.of(ioThread).iterator());
             ExecutorProvider external = mock(ExecutorProvider.class, withSettings().stubOnly());
-            ExecutorService direct = MoreExecutors.newDirectExecutorService();
-            when(external.getExecutor()).thenReturn(direct);
+            when(external.getExecutor()).thenReturn(completionExecutor);
             when(v4.timer()).thenReturn(timer);
             when(v4.getMemoryLimitController()).thenReturn(memory);
             when(v4.getInternalExecutorService()).thenReturn(dispatchExecutor);
@@ -530,8 +752,26 @@ public class ScalableTopicProducerSequenceIdModelTest {
                     watch, layout);
         }
 
-        CompletableFuture<?> send(String key, long sequenceId) {
-            return producer.sendInternalAsync(key, "v", null, null, sequenceId, null, null, null, null);
+        CompletableFuture<?> send(String key, long sequenceId, long number) {
+            long outer = calling;
+            calling = number;
+            cluster.sent.put(number, sequenceId);
+            try {
+                return producer.sendInternalAsync(key, String.valueOf(number), null, null, sequenceId,
+                        null, null, null, null);
+            } finally {
+                calling = outer;
+            }
+        }
+
+        /** Whether a send has a result: its timeout has expired or was cancelled. */
+        boolean isFinished(long number) {
+            return timeoutsByNumber.get(number).done;
+        }
+
+        /** The position of its end among the ends of all sends, or 0 if it has no result. */
+        long finishedAt(long number) {
+            return timeoutsByNumber.get(number).doneAt;
         }
 
         void deliverLayout() {
@@ -548,7 +788,7 @@ public class ScalableTopicProducerSequenceIdModelTest {
             }
             // Mostly the oldest one, as they all have the same delay.
             var timeout = timeouts.get(random.nextInt(3) == 0 ? random.nextInt(timeouts.size()) : 0);
-            timeout.done = true;
+            timeout.end();
             timeout.task.run(timeout);
             return true;
         }
@@ -556,10 +796,20 @@ public class ScalableTopicProducerSequenceIdModelTest {
 
     private static final class ModelTimeout implements Timeout {
         private final TimerTask task;
+        private final AtomicLong ends;
         private volatile boolean done;
+        private volatile long doneAt;
 
-        ModelTimeout(TimerTask task) {
+        ModelTimeout(TimerTask task, AtomicLong ends) {
             this.task = task;
+            this.ends = ends;
+        }
+
+        void end() {
+            if (!done) {
+                doneAt = ends.incrementAndGet();
+                done = true;
+            }
         }
 
         @Override
@@ -585,7 +835,7 @@ public class ScalableTopicProducerSequenceIdModelTest {
         @Override
         public boolean cancel() {
             boolean cancelled = !done;
-            done = true;
+            end();
             return cancelled;
         }
     }

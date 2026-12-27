@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
@@ -32,6 +33,7 @@ import static org.mockito.Mockito.when;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.Timeout;
@@ -39,6 +41,7 @@ import io.netty.util.Timer;
 import io.netty.util.TimerTask;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -51,6 +54,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -82,6 +86,7 @@ import org.apache.pulsar.client.api.v5.PulsarClientException.MemoryBufferIsFullE
 import org.apache.pulsar.client.api.v5.PulsarClientException.TimeoutException;
 import org.apache.pulsar.client.api.v5.PulsarClientException.TransactionConflictException;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.api.v5.schema.SchemaInfo;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.DagWatchSession;
 import org.apache.pulsar.client.impl.MemoryLimitController;
@@ -150,10 +155,14 @@ public class ScalableTopicProducerOrderingTest {
     private ExecutorProvider external;
     /** What the segment producers' {@code closeAsync} returns. */
     private volatile CompletableFuture<Void> segmentCloseResult;
+    /** Runs once, while the value is encoded. */
+    private final Map<String, Runnable> whileEncoding = new ConcurrentHashMap<>();
     /** Runs once, while the next message is built for a segment producer. */
     private Runnable whileBuilding;
     /** Runs once, when the last message was taken from the queue but its registration isn't checked yet. */
     private Runnable afterTaken;
+    /** The number of messages that wait behind the one for {@link #afterTaken}. */
+    private int waitingAfterTaken;
     /** The values of the messages in a transaction that a closed segment producer was given. */
     private final List<String> refused = Collections.synchronizedList(new ArrayList<>());
     private boolean batching;
@@ -175,8 +184,10 @@ public class ScalableTopicProducerOrderingTest {
         attached.clear();
         producerName = null;
         closes.clear();
+        whileEncoding.clear();
         whileBuilding = null;
         afterTaken = null;
+        waitingAfterTaken = 0;
         refused.clear();
         batching = false;
         accessMode = ProducerAccessMode.Shared;
@@ -227,6 +238,7 @@ public class ScalableTopicProducerOrderingTest {
             producer.closeAsync();
             dispatchExecutor.paused = false;
             dispatchExecutor.runAll();
+            assertThat(producer.unsentCount()).isZero();
         }
         completionExecutor.shutdown();
     }
@@ -935,6 +947,54 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(values(5)).containsExactly("7");
     }
 
+    /** Which messages go to segment 1 (A), whose producer is there first, and which to segment 2 (B). */
+    @DataProvider
+    public static Object[][] sentWhileOthersWait() {
+        return new Object[][] {{"A"}, {"ABB"}, {"BAB"}, {"BBA"}, {"ABABA"}};
+    }
+
+    @Test(dataProvider = "sentWhileOthersWait")
+    public void onlyTheSequenceIdsThatStillWaitFailTogether(String keys) throws Exception {
+        Map<Long, CompletableFuture<Producer<String>>> creations =
+                Map.of(1L, new CompletableFuture<>(), 2L, new CompletableFuture<>());
+        doAnswer(invocation -> {
+            ProducerConfigurationData conf = invocation.getArgument(0);
+            return creations.get(segmentIds.get(conf.getTopicName()));
+        }).when(v4).createSegmentProducerAsync(any(), any());
+        create(L1, 1000);
+        List<String> failures = new ArrayList<>();
+        List<String> waiting = new ArrayList<>();
+        for (int id = 0; id < keys.length(); id++) {
+            boolean waits = keys.charAt(id) == 'B';
+            recordFailure(send(waits ? KEY_B : KEY_A, id), String.valueOf(id), failures);
+            if (waits) {
+                waiting.add(String.valueOf(id));
+            }
+        }
+        assertThat(producer.unsentCount()).isEqualTo(keys.length());
+
+        creations.get(1L).complete(segmentProducer(1));
+        dispatchExecutor.runAll();
+        assertThat(producer.unsentCount()).isEqualTo(waiting.size());
+        if (!waiting.isEmpty()) {
+            sendTimeouts.get(Integer.parseInt(waiting.get(0))).fire();
+        }
+        assertThat(failures).isEqualTo(waiting);
+        assertThat(producer.unsentCount()).isZero();
+
+        send(KEY_B, 10);
+        send(KEY_B, 11);
+        assertThat(producer.unsentCount()).isEqualTo(2);
+        creations.get(2L).complete(segmentProducer(2));
+        dispatchExecutor.runAll();
+        assertThat(producer.unsentCount()).isZero();
+        assertThat(values(2)).containsExactly("10", "11");
+        completeAll();
+        assertThat(failures).isEqualTo(waiting);
+        assertThat(producer.inFlightSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
     @Test
     public void sequenceIdsQueuedForASegmentProducerFailWithAnEarlierOneThatTimesOut() throws Exception {
         create(L1, 1000);
@@ -1299,25 +1359,281 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    @DataProvider(name = "buildFails")
+    public static Object[][] buildFails() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /**
+     * 8 waits behind 7, which is being built, and times out. 7 fails at the same moment, not only when it is built:
+     * the application must know that before it sends 8 again.
+     */
+    @Test(dataProvider = "buildFails")
+    public void aSequenceIdThatIsBeingBuiltFailsTogetherWithAHigherOne(boolean buildFails) {
+        create(L1, 1000);
+        dispatchExecutor.paused = true;
+        var s7 = send(KEY_B, 7);
+        whileBuilding = () -> {
+            var s8 = send(KEY_B, 8);
+            fire(sendTimeouts.get(1));
+            assertTimedOut(s8);
+            assertTimedOut(s7);
+            send(KEY_B, 7);
+            send(KEY_B, 8);
+            if (buildFails) {
+                throw new IllegalStateException("injected");
+            }
+        };
+        dispatchExecutor.paused = false;
+        dispatchExecutor.runAll();
+        // Only those that were sent again
+        assertThat(values(2)).containsExactly("7", "8");
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** 7 has a segment but isn't in its queue yet when 8 times out. */
     @Test
-    public void aSequenceIdCoveredByAnEarlierFailureDoesNotFailTheOneSentAgain() {
+    public void aSequenceIdOnItsWayToTheQueueFailsTogetherWithAHigherOne() {
+        create(L1, 1000);
+        var creation = new CompletableFuture<Producer<String>>();
+        doReturn(creation).when(v4).createSegmentProducerAsync(any(), any());
+        producer.queuedDispatchHook = __ -> {
+            producer.queuedDispatchHook = null;
+            var s8 = send(KEY_B, 8);
+            fire(sendTimeouts.get(1));
+            assertTimedOut(s8);
+            assertThat(producer.unsentCount()).isZero();
+        };
+        var s7 = send(KEY_B, 7);
+        assertTimedOut(s7);
+        assertThat(producer.queuedDispatchCount()).isZero();
+
+        send(KEY_B, 7);
+        send(KEY_B, 8);
+        creation.complete(segmentProducer(2));
+        dispatchExecutor.runAll();
+        assertThat(values(2)).containsExactly("7", "8");
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /**
+     * Two threads send with sequence IDs, and both are in a call when an earlier send times out. Both sends fail, but
+     * not the ones that the threads send again while the other one is still in its call.
+     */
+    @Test(dataProvider = "booleans")
+    public void aTimeoutDoesNotKeepThreadsFailingEachOther(boolean whileBuilding) {
+        create(L1, 1000);
+        send(KEY_A, 1);
+        send(KEY_B, 2);
+        completeAll();
+        var s3 = send(KEY_A, 3);
+        try (var threads = Executors.newFixedThreadPool(2)) {
+            var s4 = sendPaused(threads, KEY_A, 4, whileBuilding);
+            var s5 = sendPaused(threads, KEY_B, 5, whileBuilding);
+            fire(sendTimeouts.get(2));
+            assertTimedOut(s3);
+            assertTimedOut(s4.resume());
+            var again4 = sendPaused(threads, KEY_A, 4, whileBuilding);
+            assertTimedOut(s5.resume());
+            var again5 = sendPaused(threads, KEY_B, 5, whileBuilding);
+            var result4 = again4.resume();
+            var result5 = again5.resume();
+            completeAll();
+            assertThat(result4).isCompleted();
+            assertThat(result5).isCompleted();
+        }
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /**
+     * As before, but the threads are building messages of calls that have returned, for two segments. An application
+     * that sends them again at once finds the queues still being drained by these threads.
+     */
+    @Test
+    public void aTimeoutDoesNotKeepMessagesOfTwoSegmentsFailingEachOther() {
+        create(L1, 1000);
+        send(KEY_A, 1);
+        send(KEY_B, 2);
+        completeAll();
+        var s3 = send(KEY_A, 3);
+        try (var threads = Executors.newFixedThreadPool(2)) {
+            var s4 = sendPaused(threads, KEY_A, 4, true);
+            var s5 = sendPaused(threads, KEY_B, 5, true);
+            var s6 = new PausedSend(KEY_A, 6, true, Runnable::run);
+            var s7 = new PausedSend(KEY_B, 7, true, Runnable::run);
+            var again6 = new CompletableFuture<PausedSend>();
+            var again7 = new CompletableFuture<PausedSend>();
+            s6.result().whenComplete((__, ___) -> again6.complete(new PausedSend(KEY_A, 6, true, Runnable::run)));
+            s7.result().whenComplete((__, ___) -> again7.complete(new PausedSend(KEY_B, 7, true, Runnable::run)));
+            s4.go.complete(null);
+            s6.awaitEntered();
+            s5.go.complete(null);
+            s7.awaitEntered();
+
+            fire(sendTimeouts.get(2));
+            assertTimedOut(s3);
+            s6.go.complete(null);
+            again6.orTimeout(10, TimeUnit.SECONDS).join().awaitEntered();
+            s7.go.complete(null);
+            again7.orTimeout(10, TimeUnit.SECONDS).join().awaitEntered();
+            again6.join().go.complete(null);
+            again7.join().go.complete(null);
+            // The threads return when their queues are empty.
+            s4.result();
+            s5.result();
+            assertTimedOut(s6.result());
+            assertTimedOut(s7.result());
+            completeAll();
+            assertThat(again6.join().result()).isCompleted();
+            assertThat(again7.join().result()).isCompleted();
+        }
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** 3 times out at the moment when 4 is built: either 4 fails with it, or the segment gets 4, never both. */
+    @Test
+    public void aSequenceIdThatFailsWhenItIsBuiltIsNotHandedOver() throws Exception {
+        create(L1, 1000);
+        send(KEY_A, 1);
+        send(KEY_B, 2);
+        completeAll();
+        try (var threads = Executors.newFixedThreadPool(1)) {
+            for (int id = 3; id < 1000; id += 2) {
+                send(KEY_A, id);
+                var timeout = sendTimeouts.get(sendTimeouts.size() - 1);
+                var next = sendPaused(threads, KEY_B, id + 1, true);
+                next.go.complete(null);
+                fire(timeout);
+                var result = next.result();
+                boolean handedOver = values(2).contains(String.valueOf(id + 1));
+                assertThat(result.isCompletedExceptionally()).as("%s failed", id + 1).isEqualTo(!handedOver);
+                completeAll();
+                sent.clear();
+            }
+        }
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    private PausedSend sendPaused(Executor thread, String key, long sequenceId, boolean whileBuilding) {
+        var paused = new PausedSend(key, sequenceId, whileBuilding, thread);
+        paused.awaitEntered();
+        return paused;
+    }
+
+    /** A send that waits where its value is encoded, or its message is built for the segment producer. */
+    private final class PausedSend {
+        final CompletableFuture<Void> entered = new CompletableFuture<>();
+        final CompletableFuture<Void> go = new CompletableFuture<>();
+        final CompletableFuture<CompletableFuture<org.apache.pulsar.client.api.v5.MessageId>> call;
+
+        PausedSend(String key, long sequenceId, boolean whileBuilding, Executor thread) {
+            // Read when the message is built
+            Map<String, String> properties = !whileBuilding ? null : new AbstractMap<>() {
+                @Override
+                public Set<Entry<String, String>> entrySet() {
+                    pause();
+                    return Map.of("name", "value").entrySet();
+                }
+            };
+            if (!whileBuilding) {
+                whileEncoding.put(String.valueOf(sequenceId), this::pause);
+            }
+            call = CompletableFuture.supplyAsync(() -> producer.sendInternalAsync(key, String.valueOf(sequenceId),
+                    properties, null, sequenceId, null, null, null, null), thread);
+        }
+
+        private void pause() {
+            if (entered.complete(null)) {
+                go.orTimeout(10, TimeUnit.SECONDS).join();
+            }
+        }
+
+        void awaitEntered() {
+            assertThat(entered).succeedsWithin(10, TimeUnit.SECONDS);
+        }
+
+        /** Go on, and wait until the call returns. */
+        CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> resume() {
+            go.complete(null);
+            return result();
+        }
+
+        CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> result() {
+            return call.orTimeout(10, TimeUnit.SECONDS).join();
+        }
+    }
+
+    /** 8, behind 7 in the same batch, fails with it at once, so that it can't fail the 7 that is sent again. */
+    @Test
+    public void theRestOfAReleasedBatchFailsWithASequenceIdButNotTheOneSentAgain() {
         create(L1, 1000);
         var s7 = send(KEY_B, 7);
         applyLayout(MERGED, L1);
         var s8 = send(KEY_A, 8);
-        // The application sends 7 again as soon as it fails. 8 is released, but not dispatched yet.
         List<CompletableFuture<?>> retried = new ArrayList<>();
         s7.whenComplete((__, ___) -> retried.add(send(KEY_B, 7)));
         producer.queuedDispatchHook = __ -> {
             producer.queuedDispatchHook = null;
             fire(sendTimeouts.get(0));
+            assertTimedOut(s8);
         };
         complete(2, new TopicTerminatedException("sealed"));
         assertTimedOut(s7);
-        assertTimedOut(s8);
         assertThat(values(5)).containsExactly("7");
+
+        send(KEY_A, 8);
+        assertThat(values(5)).containsExactly("7", "8");
         completeAll();
         assertThat(retried).singleElement().satisfies(retry -> assertThat(retry).isCompleted());
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /**
+     * 7 has failed, and its result is on its way to the application, when 8 fails on an IO thread. When the
+     * application is called back for 8, it sees that 7 has failed: otherwise it could send 8 again before 7.
+     *
+     * @param together whether 7 is being built and fails because of 8, or has timed out before
+     */
+    @Test(dataProvider = "booleans")
+    public void aFailureOnAnIoThreadIsReportedAfterThatOfALowerSequenceId(boolean together) {
+        TestExecutor completions = new TestExecutor();
+        completions.testThread = Thread.currentThread();
+        completions.paused = true;
+        when(external.getExecutor()).thenReturn(completions);
+        AtomicBoolean ioThread = new AtomicBoolean();
+        EventLoop eventLoop = mock(EventLoop.class);
+        when(eventLoop.inEventLoop()).thenAnswer(__ -> ioThread.get());
+        when(v4.eventLoopGroup().iterator()).thenAnswer(__ -> List.of(eventLoop).iterator());
+        create(L1, 1000);
+        send(KEY_A, 1);
+        completeAll();
+        dispatchExecutor.paused = together;
+        var s7 = send(KEY_B, 7);
+        List<Boolean> failed = new ArrayList<>();
+        Runnable failureOf8 = () -> {
+            var s8 = send(KEY_A, 8);
+            s8.whenComplete((__, ___) -> failed.add(s7.isCompletedExceptionally()));
+            if (!together) {
+                fire(sendTimeouts.get(1));
+            }
+            ioThread.set(true);
+            complete(1, new ProducerFencedException("fenced"));
+            ioThread.set(false);
+        };
+        if (together) {
+            whileBuilding = failureOf8;
+            dispatchExecutor.paused = false;
+            dispatchExecutor.runAll();
+            assertThat(values(2)).isEmpty();
+        } else {
+            failureOf8.run();
+        }
+        completions.paused = false;
+        completions.runAll();
+        assertThat(failed).containsExactly(true);
+        completeAll();
         assertThat(memory.currentUsage()).isZero();
     }
 
@@ -1671,25 +1987,30 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
-    /** As {@link #aSequenceIdCoveredByAnEarlierFailureDoesNotFailTheOneSentAgain}, with a failed registration. */
+    /** 7 has failed before the application learns that 8 has, although its registration hasn't been checked yet. */
     @Test
-    public void aFailedRegistrationDoesNotFailTheSequenceIdSentAgain() {
+    public void aSequenceIdWhoseRegistrationFailsFailsTogetherWithAHigherOne() {
         create(L0, 1000);
         var test = new TestTransaction();
         var registration = pendingRegistration(test, 0);
-        var s7 = send(KEY_A, 7);
-        var s8 = send(KEY_A, 8, test);
+        var s7 = send(KEY_A, 7, test);
+        var s8 = send(KEY_A, 8);
         awaitRegistrationRequest(test, 1);
-        // 8 was taken from the queue when 7 times out, and the application sends 7 again at once.
-        List<CompletableFuture<?>> retried = new ArrayList<>();
-        s7.whenComplete((__, ___) -> retried.add(send(KEY_A, 7)));
-        afterTaken = () -> fire(sendTimeouts.get(0));
+        // 7 was taken from the queue when 8 times out, and the application sends all that failed again at once.
+        List<Boolean> failed = new ArrayList<>();
+        s8.whenComplete((__, ___) -> {
+            failed.add(s7.isCompletedExceptionally());
+            send(KEY_A, 7);
+            send(KEY_A, 8);
+        });
+        waitingAfterTaken = 1;
+        afterTaken = () -> fire(sendTimeouts.get(1));
         registration.completeExceptionally(new IllegalStateException("no coordinator"));
-        awaitValues(0, "7", "7");
+        awaitValues(0, "7", "8");
+        assertThat(failed).containsExactly(true);
         assertTimedOut(s7);
         assertTimedOut(s8);
         completeAll();
-        assertThat(retried).singleElement().satisfies(retry -> assertThat(retry).isCompleted());
         assertThat(memory.currentUsage()).isZero();
     }
 
@@ -2491,7 +2812,32 @@ public class ScalableTopicProducerOrderingTest {
             conf.setProducerName(producerName);
         }
         dispatchExecutor.testThread = Thread.currentThread();
-        producer = new ScalableTopicProducer<>(client, Schema.string(), conf, watch, initial);
+        producer = new ScalableTopicProducer<>(client, schema(), conf, watch, initial);
+    }
+
+    /** The string schema, with {@link #whileEncoding}. */
+    private Schema<String> schema() {
+        Schema<String> string = Schema.string();
+        return new Schema<>() {
+            @Override
+            public byte[] encode(String message) {
+                Runnable action = whileEncoding.remove(message);
+                if (action != null) {
+                    action.run();
+                }
+                return string.encode(message);
+            }
+
+            @Override
+            public String decode(byte[] bytes) {
+                return string.decode(bytes);
+            }
+
+            @Override
+            public SchemaInfo schemaInfo() {
+                return string.schemaInfo();
+            }
+        };
     }
 
     private CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send(String key, String value) {
@@ -2593,7 +2939,7 @@ public class ScalableTopicProducerOrderingTest {
         Producer<String> producer = mock(Producer.class);
         when(producer.getTopic()).thenAnswer(__ -> {
             Runnable action = afterTaken;
-            if (action != null && this.producer.queuedDispatchCount() == 0) {
+            if (action != null && this.producer.queuedDispatchCount() == waitingAfterTaken) {
                 afterTaken = null;
                 action.run();
             }

@@ -98,9 +98,12 @@ public interface MessageMetadata<T, BuilderT extends MessageMetadata<T, BuilderT
      * <p>When a send fails, pending sends of other messages can fail with it, but a message with a higher ID
      * can also have been stored, or still be stored. A failed message that is then sent again with its ID can
      * be dropped, although its send succeeds, even if all failed messages are sent again in the order of
-     * their IDs. An application that must not lose a message has to wait for the result of each send before
-     * the next one, or send the failed messages again with a producer that has a new name, and accept that
-     * messages can be stored twice.
+     * their IDs. An application that must not lose a message has to wait for the success of each send before
+     * it sends a higher ID, or send the failed messages again with a producer that has a new name, and accept
+     * that messages can be stored twice. A blocking send can throw before the futures of earlier asynchronous
+     * sends show that they have failed too, so wait for their results before sending anything again. Do not
+     * wait for a send in a callback of the client, as the result can need the same thread. Cancelling the future
+     * of a send does not withdraw the message, it only hides the result.
      *
      * <p>Either set the ID of every message of a producer or of none. The IDs that are assigned
      * automatically do not take the ones set here into account.
