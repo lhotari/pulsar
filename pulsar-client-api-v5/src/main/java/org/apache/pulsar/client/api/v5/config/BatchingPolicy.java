@@ -41,14 +41,16 @@ public final class BatchingPolicy {
     private static final MemorySize DEFAULT_MAX_SIZE = MemorySize.ofKilobytes(128);
 
     private static final BatchingPolicy DISABLED =
-            new BatchingPolicy(false, DEFAULT_MAX_PUBLISH_DELAY, DEFAULT_MAX_MESSAGES, DEFAULT_MAX_SIZE);
+            new BatchingPolicy(false, DEFAULT_MAX_PUBLISH_DELAY, DEFAULT_MAX_MESSAGES, DEFAULT_MAX_SIZE, false);
 
     private final boolean enabled;
     private final Duration maxPublishDelay;
     private final int maxMessages;
     private final MemorySize maxSize;
+    private final boolean alignFlushes;
 
-    private BatchingPolicy(boolean enabled, Duration maxPublishDelay, int maxMessages, MemorySize maxSize) {
+    private BatchingPolicy(boolean enabled, Duration maxPublishDelay, int maxMessages, MemorySize maxSize,
+                           boolean alignFlushes) {
         if (maxPublishDelay == null) {
             maxPublishDelay = DEFAULT_MAX_PUBLISH_DELAY;
         }
@@ -63,6 +65,7 @@ public final class BatchingPolicy {
         this.maxPublishDelay = maxPublishDelay;
         this.maxMessages = maxMessages;
         this.maxSize = maxSize;
+        this.alignFlushes = alignFlushes;
     }
 
     /**
@@ -94,6 +97,13 @@ public final class BatchingPolicy {
     }
 
     /**
+     * @return whether the batches of several producers are flushed at the same moments
+     */
+    public boolean alignFlushes() {
+        return alignFlushes;
+    }
+
+    /**
      * Batching disabled.
      *
      * @return a {@link BatchingPolicy} with batching disabled
@@ -117,6 +127,7 @@ public final class BatchingPolicy {
         private Duration maxPublishDelay = DEFAULT_MAX_PUBLISH_DELAY;
         private int maxMessages = DEFAULT_MAX_MESSAGES;
         private MemorySize maxSize = DEFAULT_MAX_SIZE;
+        private boolean alignFlushes = false;
 
         private Builder() {
         }
@@ -166,10 +177,29 @@ public final class BatchingPolicy {
         }
 
         /**
+         * Whether to flush partial batches at the same moments as the other producers of the client that enable this
+         * and use the same {@link #maxPublishDelay}. Default is {@code false}.
+         *
+         * <p>The batches that go to one broker connection then share network writes. This saves CPU in the client, the
+         * brokers and the bookies when many producers send few messages each.
+         *
+         * <p>{@link #maxPublishDelay} stays the longest wait while the producer is ready to publish, but messages often
+         * wait less. Batches can therefore be smaller, which can cost more than it saves when few producers send over a
+         * connection. After a batch that couldn't be built, messages can wait longer, until the batch is tried again.
+         *
+         * @param alignFlushes whether to align the flushes
+         * @return this builder
+         */
+        public Builder alignFlushes(boolean alignFlushes) {
+            this.alignFlushes = alignFlushes;
+            return this;
+        }
+
+        /**
          * @return a new {@link BatchingPolicy} instance
          */
         public BatchingPolicy build() {
-            return new BatchingPolicy(enabled, maxPublishDelay, maxMessages, maxSize);
+            return new BatchingPolicy(enabled, maxPublishDelay, maxMessages, maxSize, alignFlushes);
         }
     }
 }

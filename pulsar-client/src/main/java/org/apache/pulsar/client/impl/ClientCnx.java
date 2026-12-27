@@ -52,6 +52,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
@@ -297,6 +298,11 @@ public class ClientCnx extends PulsarHandler {
     private boolean supportsTcMetadataDiscovery;
     @Getter
     private boolean supportsAutoProduceBytesWithoutSchema;
+
+    // The producers that align their batch flushes flush at this time plus the multiples of their publish delay. The
+    // random part spreads the flushes of clients that connect at the same time, for example after a broker restart.
+    private final long batchFlushOriginNanos =
+            System.nanoTime() - ThreadLocalRandom.current().nextLong(TimeUnit.HOURS.toNanos(1));
 
     /** Idle stat. **/
     @Getter
@@ -2040,6 +2046,12 @@ public class ClientCnx extends PulsarHandler {
 
     void registerConsumer(final long consumerId, final ConsumerImpl<?> consumer) {
         consumers.put(consumerId, consumer);
+    }
+
+    /** Where the batch flushes of this connection's aligned producers start to count, see {@link BatchFlushGrid}. */
+    @VisibleForTesting
+    long batchFlushOriginNanos() {
+        return batchFlushOriginNanos;
     }
 
     void registerProducer(final long producerId, final ProducerImpl<?> producer) {

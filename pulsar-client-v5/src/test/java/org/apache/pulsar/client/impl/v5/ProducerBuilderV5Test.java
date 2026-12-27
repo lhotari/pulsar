@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
+import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.testng.annotations.Test;
 
@@ -36,5 +37,18 @@ public class ProducerBuilderV5Test {
 
         builder.sendTimeout(Duration.ZERO);
         assertThat(builder.getConfForTesting().getSendTimeoutMs()).as("explicitly disabled").isZero();
+    }
+
+    @Test
+    public void testAlignFlushesOfBatchingPolicy() {
+        ProducerBuilderV5<byte[]> builder = new ProducerBuilderV5<>(null, Schema.bytes());
+        assertThat(builder.getConfForTesting().isBatchingAlignFlushes()).isFalse();
+
+        builder.batchingPolicy(BatchingPolicy.builder().alignFlushes(true).build());
+        // Each segment's producer gets a copy
+        assertThat(builder.getConfForTesting().clone().isBatchingAlignFlushes()).isTrue();
+
+        builder.batchingPolicy(BatchingPolicy.builder().build());
+        assertThat(builder.getConfForTesting().isBatchingAlignFlushes()).isFalse();
     }
 }
