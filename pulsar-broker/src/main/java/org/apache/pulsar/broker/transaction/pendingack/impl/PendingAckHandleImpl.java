@@ -599,9 +599,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 return;
             }
             commitFuture.complete(null);
-            if (hasIndividualAcks) {
-                handleLowWaterMark(txnID, lowWaterMark);
-            }
+            handleLowWaterMark(txnID, lowWaterMark);
         });
     }
 
@@ -727,9 +725,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 return;
             }
             abortFuture.complete(null);
-            if (hasIndividualAcks) {
-                handleLowWaterMark(txnId, lowWaterMark);
-            }
+            handleLowWaterMark(txnId, lowWaterMark);
         });
         return abortFuture.whenComplete((__, t) -> this.handleStats.recordAbortTxn(t == null));
     }
@@ -799,44 +795,53 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         return abortFuture;
     }
 
+    /**
+     * Releases an ack that arrived after its transaction had ended. The coordinator keeps a transaction until each
+     * participant has confirmed the end, so none up to its low water mark is open, or has a commit on its way here.
+     */
     private void handleLowWaterMark(TxnID txnID, long lowWaterMark) {
         if (TopicName.get(topicName).isSegment()) {
             // Segments have no low water mark and pass 0, which is also the number of a coordinator's first transaction
             return;
         }
-        lowWaterMarks.compute(txnID.getMostSigBits(), (tcId, oldLowWaterMark) -> {
-            if (oldLowWaterMark == null || oldLowWaterMark < lowWaterMark) {
-                return lowWaterMark;
-            } else {
-                return oldLowWaterMark;
-            }
-        });
+        lowWaterMarks.merge(txnID.getMostSigBits(), lowWaterMark, Long::max);
 
         if (handleLowWaterMark.tryAcquire()) {
-            if (individualAckOfTransaction != null && !individualAckOfTransaction.isEmpty()) {
-                TxnID firstTxn = individualAckOfTransaction.firstKey();
-                long tCId = firstTxn.getMostSigBits();
-                Long lowWaterMarkOfFirstTxnId = lowWaterMarks.get(tCId);
-                if (lowWaterMarkOfFirstTxnId != null && firstTxn.getLeastSigBits() <= lowWaterMarkOfFirstTxnId) {
-                    abortTxn(firstTxn, null, lowWaterMarkOfFirstTxnId).thenRun(() -> {
-                        log.warn()
-                                .attr("txnId", firstTxn)
-                                .attr("lowWatermark", lowWaterMarkOfFirstTxnId)
-                                .log("Transaction pending ack handle low water mark success");
-                        handleLowWaterMark.release();
-                    }).exceptionally(ex -> {
-                        log.warn()
-                                .attr("txnId", firstTxn)
-                                .attr("lowWatermark", lowWaterMarkOfFirstTxnId)
-                                .log("Transaction pending ack handle low water mark failed");
-                        handleLowWaterMark.release();
-                        return null;
-                    });
-                    return;
-                }
+            TxnID endedTxn = findTxnUpToLowWaterMark();
+            if (endedTxn == null) {
+                handleLowWaterMark.release();
+                return;
             }
-            handleLowWaterMark.release();
+            long lowWaterMarkOfEndedTxn = lowWaterMarks.get(endedTxn.getMostSigBits());
+            abortTxn(endedTxn, null, lowWaterMarkOfEndedTxn).thenRun(() -> {
+                log.warn()
+                        .attr("txnId", endedTxn)
+                        .attr("lowWatermark", lowWaterMarkOfEndedTxn)
+                        .log("Transaction pending ack handle low water mark success");
+                handleLowWaterMark.release();
+            }).exceptionally(ex -> {
+                log.warn()
+                        .attr("txnId", endedTxn)
+                        .attr("lowWatermark", lowWaterMarkOfEndedTxn)
+                        .log("Transaction pending ack handle low water mark failed");
+                handleLowWaterMark.release();
+                return null;
+            });
         }
+    }
+
+    private synchronized TxnID findTxnUpToLowWaterMark() {
+        if (cumulativeAckOfTransaction != null && isUpToLowWaterMark(cumulativeAckOfTransaction.getKey())) {
+            return cumulativeAckOfTransaction.getKey();
+        }
+        return individualAckOfTransaction != null && !individualAckOfTransaction.isEmpty()
+                && isUpToLowWaterMark(individualAckOfTransaction.firstKey())
+                ? individualAckOfTransaction.firstKey() : null;
+    }
+
+    private boolean isUpToLowWaterMark(TxnID txnID) {
+        Long lowWaterMark = lowWaterMarks.get(txnID.getMostSigBits());
+        return lowWaterMark != null && txnID.getLeastSigBits() <= lowWaterMark;
     }
 
     @Override

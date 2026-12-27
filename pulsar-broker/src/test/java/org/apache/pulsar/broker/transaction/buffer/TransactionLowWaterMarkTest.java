@@ -20,27 +20,36 @@ package org.apache.pulsar.broker.transaction.buffer;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.collections4.map.LinkedMap;
+import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBuffer;
+import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
@@ -50,6 +59,7 @@ import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientExce
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
+import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
@@ -61,6 +71,7 @@ import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -289,6 +300,125 @@ public class TransactionLowWaterMarkTest extends TransactionTestBase {
         } else {
             fail();
         }
+    }
+
+    @DataProvider
+    public Object[][] ackTypes() {
+        return new Object[][] {{AckType.Individual}, {AckType.Cumulative}};
+    }
+
+    /** With the low water marks of the real coordinator, while another transaction is open and after its end. */
+    @Test(dataProvider = "ackTypes")
+    public void testLowWaterMarkReleasesAckAfterEndOfTransaction(AckType ackType) throws Exception {
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(TOPIC).subscriptionName("late-ack")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscriptionType(SubscriptionType.Failover).subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(TOPIC).enableBatching(false).create();
+        List<MessageIdAdv> ids = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            producer.send(new byte[] {(byte) i});
+            ids.add((MessageIdAdv) consumer.receive(10, TimeUnit.SECONDS).getMessageId());
+        }
+        PendingAckHandle handle = getPulsarServiceList().get(0).getBrokerService().getTopicIfExists(TOPIC).get()
+                .map(topic -> ((PersistentTopic) topic).getSubscription("late-ack")).orElseThrow()
+                .getPendingAckHandle();
+
+        Transaction open = newTransaction(null);
+        consumer.acknowledgeAsync(ids.get(0), open).get(10, TimeUnit.SECONDS);
+        Transaction aborted = newTransaction(open);
+        aborted.abort().get(10, TimeUnit.SECONDS);
+        Position late = PositionFactory.create(ids.get(1).getLedgerId(), ids.get(1).getEntryId());
+        if (ackType == AckType.Cumulative) {
+            handle.cumulativeAcknowledgeMessage(aborted.getTxnID(), List.of(late)).get(10, TimeUnit.SECONDS);
+        } else {
+            handle.individualAcknowledgeMessage(aborted.getTxnID(), List.of(MutablePair.of(late, 1)))
+                    .get(10, TimeUnit.SECONDS);
+        }
+
+        Transaction next = newTransaction(open);
+        consumer.acknowledgeAsync(ids.get(2), next).get(10, TimeUnit.SECONDS);
+        next.commit().get(10, TimeUnit.SECONDS);
+        Awaitility.await().during(1, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertNotNull(handle.getPositionInPendingAck(
+                    PositionFactory.create(ids.get(0).getLedgerId(), ids.get(0).getEntryId())));
+            assertTrue(holdsAck(handle, ackType, aborted, late));
+        });
+        open.commit().get(10, TimeUnit.SECONDS);
+
+        next = newTransaction(open);
+        consumer.acknowledgeAsync(ids.get(3), next).get(10, TimeUnit.SECONDS);
+        next.commit().get(10, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertFalse(holdsAck(handle, ackType, aborted, late)));
+        // Only the late ack was released
+        consumer.close();
+        @Cleanup
+        Consumer<byte[]> reconnected = pulsarClient.newConsumer().topic(TOPIC).subscriptionName("late-ack")
+                .subscriptionType(SubscriptionType.Failover).subscribe();
+        assertEquals(reconnected.receive(10, TimeUnit.SECONDS).getMessageId(), ids.get(1));
+        assertNull(reconnected.receive(2, TimeUnit.SECONDS));
+    }
+
+    /**
+     * An application that acknowledges only cumulatively and in transactions gets a conflict with the ack of an ended
+     * transaction. The client then aborts the transaction, and this has to release the ack.
+     */
+    @Test
+    public void testFailedCumulativeAckReleasesAckOfEndedTransaction() throws Exception {
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(TOPIC).subscriptionName("only-cumulative")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscriptionType(SubscriptionType.Failover).subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(TOPIC).enableBatching(false).create();
+        List<MessageIdAdv> ids = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            producer.send(new byte[] {(byte) i});
+            ids.add((MessageIdAdv) consumer.receive(10, TimeUnit.SECONDS).getMessageId());
+        }
+        PendingAckHandle handle = getPulsarServiceList().get(0).getBrokerService().getTopicIfExists(TOPIC).get()
+                .map(topic -> ((PersistentTopic) topic).getSubscription("only-cumulative")).orElseThrow()
+                .getPendingAckHandle();
+        Transaction ended = newTransaction(null);
+        ended.abort().get(10, TimeUnit.SECONDS);
+        Position position = PositionFactory.create(ids.get(0).getLedgerId(), ids.get(0).getEntryId());
+        handle.cumulativeAcknowledgeMessage(ended.getTxnID(), List.of(position)).get(10, TimeUnit.SECONDS);
+
+        Transaction failed = newTransaction(ended);
+        assertThrows(ExecutionException.class,
+                () -> consumer.acknowledgeCumulativeAsync(ids.get(1), failed).get(10, TimeUnit.SECONDS));
+        assertTrue(holdsAck(handle, AckType.Cumulative, ended, position));
+        assertThrows(ExecutionException.class, () -> failed.commit().get(10, TimeUnit.SECONDS));
+        Awaitility.await().untilAsserted(() -> assertFalse(holdsAck(handle, AckType.Cumulative, ended, position)));
+
+        Transaction next = newTransaction(ended);
+        consumer.acknowledgeCumulativeAsync(ids.get(1), next).get(10, TimeUnit.SECONDS);
+        next.commit().get(10, TimeUnit.SECONDS);
+        consumer.close();
+        @Cleanup
+        Consumer<byte[]> reconnected = pulsarClient.newConsumer().topic(TOPIC).subscriptionName("only-cumulative")
+                .subscriptionType(SubscriptionType.Failover).subscribe();
+        assertEquals(reconnected.receive(10, TimeUnit.SECONDS).getMessageId(), ids.get(2));
+    }
+
+    private static boolean holdsAck(PendingAckHandle handle, AckType ackType, Transaction txn, Position position) {
+        return ackType == AckType.Cumulative
+                ? handle.getTransactionInPendingAckStats(txn.getTxnID()).cumulativeAckPosition != null
+                : handle.getPositionInPendingAck(position) != null;
+    }
+
+    /** Creates a transaction with the coordinator of another one, if there is one. */
+    private Transaction newTransaction(Transaction sameCoordinator) throws Exception {
+        for (int i = 0; i < 64; i++) {
+            Transaction txn = pulsarClient.newTransaction().withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
+            if (sameCoordinator == null
+                    || txn.getTxnID().getMostSigBits() == sameCoordinator.getTxnID().getMostSigBits()) {
+                return txn;
+            }
+            txn.abort().get(10, TimeUnit.SECONDS);
+        }
+        throw new AssertionError("No transaction of the same coordinator");
     }
 
     @Test
