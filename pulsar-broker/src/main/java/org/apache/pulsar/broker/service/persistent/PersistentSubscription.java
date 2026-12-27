@@ -596,11 +596,7 @@ public class PersistentSubscription extends AbstractSubscription {
             AckCallback callback = new AckCallback(previousMarkDeletePosition, future);
             cursor.asyncDelete(positions, callback, callback);
             if (config.isTransactionCoordinatorEnabled()) {
-                positions.forEach(position -> {
-                    if ((cursor.isMessageDeleted(position))) {
-                        pendingAckHandle.clearIndividualPosition(position);
-                    }
-                });
+                positions.forEach(pendingAckHandle::clearIndividualPosition);
             }
 
             if (dispatcher != null) {

@@ -575,14 +575,17 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     private CompletableFuture<Void> commitIndividualAcks(PendingAckStore pendingAckStore, TxnID txnID,
                                                          Map<String, Long> properties) {
         return pendingAckStore.appendCommitMark(txnID, AckType.Individual).thenComposeAsync(__ -> {
-            synchronized (PendingAckHandleImpl.this) {
-                log.debug()
-                        .attr("txnId", txnID)
-                        .log("Transaction pending ack store commit individual success");
-                return individualAckCommitCommon(txnID,
-                        hasIndividualAcks(txnID) ? individualAckOfTransaction.get(txnID) : null, properties);
-            }
+            log.debug()
+                    .attr("txnId", txnID)
+                    .log("Transaction pending ack store commit individual success");
+            // Not under the lock, see releaseAcks. Only this executor changes the acks of the transaction: other
+            // threads change the ack sets of individualAckPositions, which are copies.
+            return individualAckCommitCommon(txnID, getIndividualAcks(txnID), properties);
         }, internalPinnedExecutor);
+    }
+
+    private synchronized Map<Position, MutablePair<Position, Integer>> getIndividualAcks(TxnID txnID) {
+        return hasIndividualAcks(txnID) ? individualAckOfTransaction.get(txnID) : null;
     }
 
     private boolean hasCumulativeAck(TxnID txnID) {
@@ -689,21 +692,37 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     /**
      * Releases both kinds of acks, also a kind that the transaction didn't have when the abort started: the record of
      * an ack may have been in progress, and is then completed before the mark.
+     *
+     * <p>The subscription and its dispatcher must not be called while holding the lock of this handle. The dispatcher
+     * holds its own lock when it acknowledges a message that it skips, for example an aborted one, and that ack takes
+     * the lock of this handle, see {@link #clearIndividualPosition}. Closing the subscription takes the locks of the
+     * subscription and of this handle in that order too.
      */
-    private synchronized void releaseAcks(TxnID txnId, Consumer consumer) {
+    private void releaseAcks(TxnID txnId, Consumer consumer) {
         log.debug()
                 .attr("txnId", txnId)
                 .log("Transaction pending ack store abort success");
-        // in cumulative ack with transaction, don't depend on server redeliver message,
-        // it will cause the messages to be out of order
-        clearCumulativeAck(txnId);
-        if (hasIndividualAcks(txnId)) {
-            var pendingAckMessageForCurrentTxn = individualAckOfTransaction.get(txnId);
-            individualAckAbortCommon(txnId, pendingAckMessageForCurrentTxn);
-            List<Position> positionsToRedeliver = new ArrayList<>(pendingAckMessageForCurrentTxn.keySet());
+        // The acks are released before the redelivery is requested: the dispatcher skips messages with a pending ack
+        List<Position> positionsToRedeliver = releaseAcksOfTransaction(txnId);
+        if (!positionsToRedeliver.isEmpty()) {
             releaseConsumersPendingAcks(positionsToRedeliver);
             persistentSubscription.redeliverUnacknowledgedMessages(consumer, positionsToRedeliver);
         }
+    }
+
+    /**
+     * @return the positions of the individual acks, to be redelivered
+     */
+    private synchronized List<Position> releaseAcksOfTransaction(TxnID txnId) {
+        // in cumulative ack with transaction, don't depend on server redeliver message,
+        // it will cause the messages to be out of order
+        clearCumulativeAck(txnId);
+        if (!hasIndividualAcks(txnId)) {
+            return Collections.emptyList();
+        }
+        var individualAcks = individualAckOfTransaction.get(txnId);
+        individualAckAbortCommon(txnId, individualAcks);
+        return new ArrayList<>(individualAcks.keySet());
     }
 
     @Override
@@ -935,14 +954,12 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     private CompletableFuture<Void> commitIndividualAckAfterReset(TxnID txnID, Map<String, Long> properties,
                                                                    CompletableFuture<Void> reset) {
         return reset.handle((__, error) -> null).thenComposeAsync(__ -> {
-            synchronized (PendingAckHandleImpl.this) {
-                if (checkIfClose()) {
-                    return CompletableFuture.failedFuture(
-                            new ServiceUnitNotReadyException("Pending ack handle closed"));
-                }
-                // A duplicate commit may have finished, or another reset may have been admitted.
-                return individualAckCommitCommon(txnID, individualAckOfTransaction.get(txnID), properties);
+            if (checkIfClose()) {
+                return CompletableFuture.failedFuture(new ServiceUnitNotReadyException("Pending ack handle closed"));
             }
+            // A duplicate commit may have finished, or another reset may have been admitted. Not under the lock, see
+            // releaseAcks.
+            return individualAckCommitCommon(txnID, getIndividualAcks(txnID), properties);
         }, internalPinnedExecutor);
     }
 
@@ -1064,7 +1081,9 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     @Override
     public synchronized void clearIndividualPosition(Position position) {
-        if (individualAckPositions == null) {
+        // The cursor is checked under the lock: a reset changes the cursor before it rebuilds the positions, and one
+        // that it has restored for another transaction must stay.
+        if (individualAckPositions == null || !persistentSubscription.getCursor().isMessageDeleted(position)) {
             return;
         }
 

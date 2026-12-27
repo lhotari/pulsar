@@ -117,9 +117,9 @@ public interface PendingAckHandle {
     boolean checkIsCanDeleteConsumerPendingAck(Position position);
 
     /**
-     * When the position is actually deleted, we can use this method to clear the cache for individual ack messages.
+     * Clear the cache for individual ack messages after an ack, if the cursor has actually deleted the position.
      *
-     * @param position {@link Position} which position need to clear
+     * @param position {@link Position} which position was acknowledged
      */
     void clearIndividualPosition(Position position);
 

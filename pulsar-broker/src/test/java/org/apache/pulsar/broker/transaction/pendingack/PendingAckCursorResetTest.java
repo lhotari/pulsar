@@ -19,7 +19,12 @@
 package org.apache.pulsar.broker.transaction.pendingack;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -34,8 +39,10 @@ import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
@@ -404,6 +411,74 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
         assertThat(List.of(reconnected.receive(10, TimeUnit.SECONDS).getMessageId(),
                 reconnected.receive(10, TimeUnit.SECONDS).getMessageId())).containsExactlyInAnyOrder(first, last);
         assertNoMoreMessages(reconnected);
+    }
+
+    /**
+     * The ack of a commit removes its position from the pending acks if the cursor has deleted it. A reset can complete
+     * between the ack and this, and then the position belongs to the other transaction again.
+     */
+    @Test
+    public void testCommitDuringSeekKeepsBatchAckOfOpenTxn() throws Exception {
+        String topic = NAMESPACE1 + "/testCommitDuringSeekKeepsBatchAckOfOpenTxn";
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("test")
+                .subscriptionType(SubscriptionType.Exclusive)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
+                .isAckReceiptEnabled(true)
+                .subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topic)
+                .enableBatching(true)
+                .batchingMaxMessages(4)
+                .batchingMaxPublishDelay(1, TimeUnit.MINUTES)
+                .create();
+        for (int i = 0; i < 8; i++) {
+            producer.sendAsync(new byte[]{(byte) i});
+        }
+        producer.flush();
+        List<MessageId> ids = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            ids.add(message.getMessageId());
+        }
+        MessageIdAdv first = (MessageIdAdv) ids.get(0);
+        Position position = PositionFactory.create(first.getLedgerId(), first.getEntryId());
+        PersistentSubscription subscription = getSubscription(topic, "test");
+        PendingAckHandleImpl handle = (PendingAckHandleImpl) subscription.getPendingAckHandle();
+
+        Transaction openTxn = getTxn();
+        try {
+            consumer.acknowledgeAsync(ids.get(1), openTxn).get(10, TimeUnit.SECONDS);
+            Transaction committedTxn = getTxn();
+            consumer.acknowledgeAsync(ids.get(0), committedTxn).get(10, TimeUnit.SECONDS);
+            consumer.acknowledgeCumulativeAsync(ids.get(7)).get(10, TimeUnit.SECONDS);
+            assertTrue(subscription.getCursor().isMessageDeleted(position));
+            consumer.close();
+
+            PendingAckHandle resettingHandle = mock(PendingAckHandle.class, delegatesTo(handle));
+            doAnswer(invocation -> {
+                subscription.resetCursor(position).get(10, TimeUnit.SECONDS);
+                handle.clearIndividualPosition(invocation.getArgument(0));
+                return null;
+            }).when(resettingHandle).clearIndividualPosition(any());
+            FieldUtils.writeField(subscription, "pendingAckHandle", resettingHandle, true);
+            try {
+                committedTxn.commit().get(30, TimeUnit.SECONDS);
+            } finally {
+                FieldUtils.writeField(subscription, "pendingAckHandle", handle, true);
+            }
+
+            assertFalse(subscription.getCursor().isMessageDeleted(position));
+            Position pending = handle.getPositionInPendingAck(position);
+            assertNotNull(pending, "The ack of the open transaction must still be pending");
+            assertEquals(AckSetStateUtil.getAckSetArrayOrNull(pending)[0] & 0b10, 0);
+        } finally {
+            openTxn.abort().get(10, TimeUnit.SECONDS);
+        }
     }
 
     private PersistentSubscription getSubscription(String topic, String subscriptionName) throws Exception {
