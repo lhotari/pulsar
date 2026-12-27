@@ -98,6 +98,16 @@ final class SegmentRouter {
         return activeSegments.get(idx).segmentId();
     }
 
+    /**
+     * Route a message without a key whose sequence ID the application set, by the hash of the ID through the
+     * hash ranges: what a segment refuses can then only be re-sent to its successors, never to a segment
+     * that has already stored a higher ID. Round robin on a synthetic layout, whose segments never split.
+     */
+    long routeSequenceId(long sequenceId, List<ActiveSegment> activeSegments) {
+        return allLegacy(activeSegments) ? routeRoundRobin(activeSegments)
+                : route(String.valueOf(sequenceId), activeSegments);
+    }
+
     /** True iff every active segment is a legacy segment — signals a synthetic-layout topic. */
     private static boolean allLegacy(List<ActiveSegment> activeSegments) {
         for (var s : activeSegments) {
