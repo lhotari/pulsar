@@ -461,6 +461,269 @@ public class MetadataTransactionBufferTest {
                 .hasValueSatisfying(v -> assertThat(v.value()).isEqualTo(new SegmentWatermark(10, 3))));
     }
 
+    private enum RecoveryRead { OP_RECORDS, HEADER, ABORTED_RECORDS }
+
+    @DataProvider
+    public Object[][] outcomesStoredDuringRecovery() {
+        List<Object[]> cases = new ArrayList<>();
+        for (RecoveryRead read : RecoveryRead.values()) {
+            for (TxnState outcome : List.of(TxnState.COMMITTED, TxnState.ABORTED)) {
+                cases.add(new Object[]{read, outcome, true});
+                cases.add(new Object[]{read, outcome, false});
+            }
+        }
+        return cases.toArray(Object[][]::new);
+    }
+
+    /**
+     * The previous owner stores the outcome of a txn, and the coordinator deletes the header, just before one of the
+     * reads of the new owner's recovery.
+     */
+    @Test(dataProvider = "outcomesStoredDuringRecovery")
+    public void outcomeStoredByPreviousOwnerDuringRecovery(RecoveryRead heldRead, TxnState outcome,
+                                                           boolean headerDeleted) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        txnStore.appendOp(key, new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        if (outcome == TxnState.COMMITTED) {
+            commitTxn(txnId);
+        } else {
+            abortTxn(txnId);
+        }
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<Void> reached = new CompletableFuture<>();
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic,
+                holdRecoveryRead(heldRead, key, reached, release));
+        reached.get(10, TimeUnit.SECONDS);
+        if (outcome == TxnState.ABORTED) {
+            txnStore.putAbortedTxn(SEGMENT, key, 10, 0).get();
+        }
+        txnStore.deleteWriteOpsForSegmentAndTxn(SEGMENT, key).get();
+        if (headerDeleted) {
+            txnStore.deleteHeader(key, txnStore.getHeader(key).get().orElseThrow().version()).get();
+        }
+        release.complete(null);
+        tb.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS);
+
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 0))).isEqualTo(outcome == TxnState.ABORTED);
+        assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
+        tb.clearSnapshotAndClose().get(10, TimeUnit.SECONDS);
+        MetadataTransactionBuffer reloaded = new MetadataTransactionBuffer(topic, txnStore);
+        reloaded.checkIfTBRecoverCompletely().get();
+        assertThat(reloaded.isTxnAborted(txnId, PositionFactory.create(10, 0))).as("after another load")
+                .isEqualTo(outcome == TxnState.ABORTED);
+    }
+
+    /**
+     * The previous owner looks up the header for an abort's event, and is closed before it gets the answer. It then
+     * stores the abort while the new owner recovers.
+     */
+    @Test(dataProvider = "recoveryReads")
+    public void abortStoredByClosedBufferDuringRecovery(RecoveryRead heldRead) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        TxnMetadataStore previousStore = spy(txnStore);
+        MetadataTransactionBuffer previous = new MetadataTransactionBuffer(topic, previousStore);
+        previous.checkIfTBRecoverCompletely().get();
+        ByteBuf entry = Unpooled.copiedBuffer("txn".getBytes());
+        Position position = previous.appendBufferToTxn(txnId, 0, entry).get();
+        entry.release();
+        CompletableFuture<Void> lookupReached = new CompletableFuture<>();
+        CompletableFuture<Void> lookupReleased = new CompletableFuture<>();
+        doAnswer(inv -> {
+            lookupReached.complete(null);
+            return lookupReleased.thenCompose(__ -> txnStore.getHeader(key));
+        }).when(previousStore).getHeader(key);
+        abortTxn(txnId);
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, TxnState.ABORTED)).get();
+        lookupReached.get(10, TimeUnit.SECONDS);
+        previous.closeAsync().get();
+
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<Void> reached = new CompletableFuture<>();
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic,
+                holdRecoveryRead(heldRead, key, reached, release));
+        reached.get(10, TimeUnit.SECONDS);
+        lookupReleased.complete(null);
+        Awaitility.await().untilAsserted(() -> {
+            List<GetResult> operations = new ArrayList<>();
+            txnStore.listOpsByTxn(key, ScanConsumer.collectInto(operations)).get();
+            assertThat(operations).isEmpty();
+        });
+        release.complete(null);
+        tb.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS);
+
+        assertThat(tb.isTxnAborted(txnId, position)).isTrue();
+    }
+
+    @DataProvider
+    public Object[][] recoveryReads() {
+        return new Object[][]{{RecoveryRead.OP_RECORDS}, {RecoveryRead.HEADER}, {RecoveryRead.ABORTED_RECORDS}};
+    }
+
+    /**
+     * A previous owner that hasn't noticed the takeover applies the outcome of a transaction that the new owner
+     * recovered as open, so the coordinator finds no operation records to announce it for, and deletes the header.
+     * The new owner looks at the transaction again when another one ends.
+     */
+    @Test(dataProvider = "outcomes")
+    public void outcomeAppliedByPreviousOwnerAfterRecovery(TxnState outcome) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        txnStore.appendOp(key, new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        assertThat(tb.getOngoingTxnCount()).isOne();
+
+        applyAsPreviousOwner(key, outcome);
+        txnStore.deleteHeader(key, txnStore.getHeader(key).get().orElseThrow().version()).get();
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TxnIds.toKey(new TxnID(1, 2)), TxnState.COMMITTED)).get();
+
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 0))).isEqualTo(outcome == TxnState.ABORTED);
+        assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
+    }
+
+    /** The recovery reads the header as open, and the previous owner stores the outcome before the next read. */
+    @Test(dataProvider = "outcomesWithAndWithoutHeader")
+    public void outcomeStoredAfterRecoveryReadTheOpenHeader(TxnState outcome, boolean headerDeleted)
+            throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        String key = TxnIds.toKey(txnId);
+        createOpenHeader(txnId);
+        txnStore.appendOp(key, new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<Void> reached = new CompletableFuture<>();
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic,
+                holdRecoveryRead(RecoveryRead.ABORTED_RECORDS, key, reached, release));
+        reached.get(10, TimeUnit.SECONDS);
+
+        applyAsPreviousOwner(key, outcome);
+        if (outcome == TxnState.COMMITTED) {
+            commitTxn(txnId);
+        } else {
+            abortTxn(txnId);
+        }
+        if (headerDeleted) {
+            txnStore.deleteHeader(key, txnStore.getHeader(key).get().orElseThrow().version()).get();
+        }
+        release.complete(null);
+        tb.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS);
+
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 0))).isEqualTo(outcome == TxnState.ABORTED);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isZero());
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 0))).isEqualTo(outcome == TxnState.ABORTED);
+        assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
+    }
+
+    @DataProvider
+    public Object[][] outcomesWithAndWithoutHeader() {
+        return new Object[][]{{TxnState.COMMITTED, false}, {TxnState.COMMITTED, true},
+                {TxnState.ABORTED, false}, {TxnState.ABORTED, true}};
+    }
+
+    private void applyAsPreviousOwner(String key, TxnState outcome) throws Exception {
+        if (outcome == TxnState.ABORTED) {
+            txnStore.putAbortedTxn(SEGMENT, key, 10, 0).get();
+        }
+        txnStore.deleteWriteOpsForSegmentAndTxn(SEGMENT, key).get();
+    }
+
+    /** The previous owner stores a newer watermark after the recovery read it. */
+    @Test
+    public void watermarkStoredByPreviousOwnerDuringRecoveryIsNotLowered() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        txnStore.appendOp(TxnIds.toKey(txnId), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        long version = txnStore.casSegmentWatermark(SEGMENT, new SegmentWatermark(10, 1), Optional.of(-1L)).get()
+                .getVersion();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<Void> reached = new CompletableFuture<>();
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic,
+                holdRecoveryRead(RecoveryRead.OP_RECORDS, TxnIds.toKey(txnId), reached, release));
+        reached.get(10, TimeUnit.SECONDS);
+        txnStore.casSegmentWatermark(SEGMENT, new SegmentWatermark(10, 5), Optional.of(version)).get();
+        release.complete(null);
+        tb.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS);
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 1));
+
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 6));
+        endAndPublishEvent(txnId, TxnState.COMMITTED);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 6)));
+        assertThat(txnStore.getSegmentWatermark(SEGMENT).get().orElseThrow().value().entryId())
+                .isGreaterThanOrEqualTo(5);
+        // The write with the outdated version failed, and the next one has the current version
+        publish(tb, 7);
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getSegmentWatermark(SEGMENT).get())
+                .hasValueSatisfying(v -> assertThat(v.value()).isEqualTo(new SegmentWatermark(10, 7))));
+    }
+
+    @Test(dataProvider = "recoveryReads")
+    public void failedReadFailsTheRecovery(RecoveryRead failedRead) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        txnStore.appendOp(TxnIds.toKey(txnId), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, holdRecoveryRead(failedRead,
+                TxnIds.toKey(txnId), new CompletableFuture<>(),
+                CompletableFuture.failedFuture(new MetadataStoreException("injected"))));
+
+        assertThatThrownBy(() -> tb.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS))
+                .hasRootCauseMessage("injected");
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.EARLIEST);
+    }
+
+    @Test
+    public void failedReadOfOperationsOfTxnWithoutHeaderFailsTheRecovery() throws Exception {
+        String key = TxnIds.toKey(new TxnID(1, 1));
+        txnStore.appendOp(key, new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        TxnMetadataStore failing = spy(txnStore);
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("injected")))
+                .when(failing).listOpsByTxn(any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, failing);
+
+        assertThatThrownBy(() -> tb.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS))
+                .hasRootCauseMessage("injected");
+    }
+
+    /** A store in which one of the reads of a recovery waits. */
+    private TxnMetadataStore holdRecoveryRead(RecoveryRead heldRead, String key, CompletableFuture<Void> reached,
+                                              CompletableFuture<Void> release) {
+        TxnMetadataStore held = spy(txnStore);
+        switch (heldRead) {
+            case OP_RECORDS -> doAnswer(inv -> {
+                reached.complete(null);
+                return release.thenCompose(__ -> txnStore.listWritesBySegment(SEGMENT, inv.getArgument(1)));
+            }).when(held).listWritesBySegment(any(), any());
+            case HEADER -> doAnswer(inv -> {
+                reached.complete(null);
+                return release.thenCompose(__ -> txnStore.getHeader(key));
+            }).when(held).getHeader(any());
+            case ABORTED_RECORDS -> doAnswer(inv -> {
+                reached.complete(null);
+                return release.thenCompose(__ -> txnStore.scanAbortedTxns(SEGMENT, inv.getArgument(1),
+                        inv.getArgument(2), inv.getArgument(3)));
+            }).when(held).scanAbortedTxns(any(), any(), any(), any());
+            default -> throw new IllegalArgumentException(heldRead.toString());
+        }
+        return held;
+    }
+
+    @Test
+    public void recoveryDiscoveredTxnWithoutHeader_isAborted() throws Exception {
+        // The op record is still there, so it was written after the coordinator deleted the header.
+        TxnID txnId = new TxnID(1, 1);
+        txnStore.appendOp(TxnIds.toKey(txnId), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+
+        assertThat(tb.isTxnAborted(txnId, PositionFactory.create(10, 0))).isTrue();
+    }
+
     @Test
     public void recoveryDiscoveredOpenTxn_pinsAtWatermark() throws Exception {
         // /txn/op records exist for an open txn (broker was processing publishes for txn T;
