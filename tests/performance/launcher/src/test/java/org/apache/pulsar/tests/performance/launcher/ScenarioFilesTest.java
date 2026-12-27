@@ -188,6 +188,11 @@ public class ScenarioFilesTest {
         JsonNode workload = loader.select(resolved, "workloads.iotTelemetry");
         JsonNode producer = workload.at("/gateways/producer");
         assertThat(producer.at("/transactions/mode").asText()).isEqualTo("transaction");
+        assertThat(producer.at("/transactions/messages").asInt()).isEqualTo(10);
+        assertThat(producer.at("/transactions/sameDevice").asBoolean()).isTrue();
+        assertThat(producer.at("/transactions/abortEvery").asInt(-1)).isZero();
+        assertThat(cluster.bookies().env()).containsEntry("journalMaxGroupWaitMSec", "1");
+        assertThat(cluster.brokers().env()).containsEntry("PULSAR_PREFIX_scalableTopicEntryBucketBudget", "1");
         // One transaction for each gateway at a time
         assertThat(producer.path("sendThreads").asInt()).isEqualTo(workload.at("/gateways/count").asInt());
         assertThat(workload.at("/applications/acknowledgmentBatch").isMissingNode()).isTrue();

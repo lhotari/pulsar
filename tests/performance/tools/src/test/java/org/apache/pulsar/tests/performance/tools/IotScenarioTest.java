@@ -871,6 +871,8 @@ public class IotScenarioTest {
         }
         assertThatThrownBy(() -> partitioned(transactions, ten))
                 .hasMessageContaining("transactions needs topics.count 1, topics.scalable without autoScale");
+        assertThatThrownBy(() -> scalable(with(valid, transactions, ten, "applications.podsPerApplication", 1000)))
+                .hasMessageContaining("needs an applications.podsPerApplication of at most");
         assertThatThrownBy(() -> scalable(with(valid, transactions, ten, "behaviors.podRestarts",
                 Map.of("intervalSeconds", 30, "fraction", 0.1))))
                 .hasMessageContaining("transactions doesn't support applications.acknowledgmentBatch");

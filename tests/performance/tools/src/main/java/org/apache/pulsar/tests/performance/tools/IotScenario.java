@@ -1041,6 +1041,10 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         require(applications.acknowledgmentBatch() == null && !podRestarts.enabled(),
                 "gateways.producer.transactions doesn't support applications.acknowledgmentBatch and"
                         + " behaviors.podRestarts");
+        // With more pods than segments, pods can share a segment, and one gets the marker before another its messages
+        require(applications.podsPerApplication() <= topics.scalable().initialSegments(),
+                "gateways.producer.transactions needs an applications.podsPerApplication of at most"
+                        + " topics.scalable.initialSegments");
         // The threads draw free devices at random, so many of them have to be free
         long devicesInFlight = (long) producer.sendThreads()
                 * (transactions.sameDevice() ? 1 : transactions.messages());

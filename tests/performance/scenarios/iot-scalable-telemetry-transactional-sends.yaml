@@ -19,9 +19,10 @@
 # transaction, wait for each to be stored, commit, and start the next. 1,000 msg/s, so 100 transactions per second, to
 # one scalable topic of 16 segments, read by an application of 16 pods with the V5 client's stream consumers. The
 # metadata store is Oxia, which transactions of scalable topics are designed for.
-# The messages of a transaction are of 10 different devices and so go to several segments. For 10 messages of one device,
-# which all go to one segment: --set workloads.iotTelemetry.gateways.producer.transactions.sameDevice=true. The control,
-# which sends the same messages in the same way without transactions:
+# The messages of a transaction are of one device and so go to one segment. The other case, as important, is 10 different
+# devices, whose messages go to several segments:
+# --set workloads.iotTelemetry.gateways.producer.transactions.sameDevice=false
+# The control sends the same messages in the same way without transactions:
 # --set workloads.iotTelemetry.gateways.producer.transactions.mode=plain
 extends: iot-scalable-telemetry.yaml
 cluster:
@@ -47,7 +48,7 @@ workloads:
         transactions:
           mode: transaction
           messages: 10
-          sameDevice: false
+          sameDevice: true
           # 50 aborts every 50th transaction once before it commits the same messages. A comparison with mode plain
           # needs 0, since plain sends have no aborts
           abortEvery: 0

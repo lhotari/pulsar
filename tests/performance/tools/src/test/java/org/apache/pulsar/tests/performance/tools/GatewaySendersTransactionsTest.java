@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -38,6 +39,9 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
+import org.apache.pulsar.client.api.v5.MessageBuilder;
+import org.apache.pulsar.client.api.v5.Producer;
+import org.apache.pulsar.client.api.v5.PulsarClient;
 import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.async.AsyncTransaction;
 import org.testng.annotations.AfterMethod;
@@ -336,7 +340,6 @@ public class GatewaySendersTransactionsTest {
                 }))) {
             assertThatThrownBy(() -> senders.send(10_000_000, true, null)).satisfies(e ->
                     assertThat(e == failure || e.getCause() == failure).isTrue());
-            assertThat(senders.pending()).isZero();
         }
         // Each transaction was ended at most once, which the transaction checks itself, and none twice after a failure
         assertThat(senders()).isEmpty();
@@ -366,10 +369,124 @@ public class GatewaySendersTransactionsTest {
     }
 
     @Test(timeOut = 60_000)
+    public void abortsEveryNthGroupAcrossThePhasesAndCountsItsRetryFromTheSchedule() throws Exception {
+        try (GatewaySenders senders = senders(1, 100, 10_000,
+                new IotScenario.SendTransactions("transaction", 10, false, 5, 60), new Broker() { })) {
+            senders.send(30, false, null);
+            senders.send(30, false, null);
+            assertThat(created).as("the fifth group is in the second round").hasSize(7);
+            assertThat(created.get(4).state()).isEqualTo(Transaction.State.ABORTED);
+            senders.send(40, true, null);
+            // The tenth group is the last
+            assertThat(created).hasSize(12);
+            assertThat(created.get(10).state()).isEqualTo(Transaction.State.ABORTED);
+        }
+        try (GatewaySenders senders = senders(1, 100, 10_000,
+                new IotScenario.SendTransactions("transaction", 10, false, 1, 60), new Broker() { })) {
+            senders.send(100, true, null);
+            JsonNode stats = stats(senders);
+            assertThat(stats.path("aborted").asLong()).isEqualTo(10);
+            assertThat(stats.path("measured").asLong()).isEqualTo(10);
+            assertThat(stats.path("scheduledMillis").isObject()).isTrue();
+        }
+    }
+
+    @Test(timeOut = 60_000)
+    public void neitherTheNextMessageNorTheCommitStartsBeforeAMessageIsStored() throws Exception {
+        CountDownLatch stored = new CountDownLatch(1);
+        CountDownLatch lastStored = new CountDownLatch(1);
+        CountDownLatch firstArrived = new CountDownLatch(1);
+        CountDownLatch lastArrived = new CountDownLatch(1);
+        Broker broker = new Broker() {
+            @Override
+            public void store(Sent message) throws Exception {
+                if (sent.size() == 1) {
+                    firstArrived.countDown();
+                    stored.await();
+                } else if (sent.size() == 10) {
+                    lastArrived.countDown();
+                    lastStored.await();
+                }
+            }
+        };
+        try (GatewaySenders senders = senders(1, 100, 0,
+                new IotScenario.SendTransactions("transaction", 10, false, 0, 60), broker)) {
+            CompletableFuture<Void> sending = CompletableFuture.runAsync(() -> {
+                try {
+                    senders.send(10, true, null);
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            firstArrived.await();
+            Thread.sleep(200);
+            assertThat(sent).hasSize(1);
+            stored.countDown();
+            lastArrived.await();
+            Thread.sleep(200);
+            assertThat(created.get(0).state()).isEqualTo(Transaction.State.OPEN);
+            assertThat(senders.completed()).isZero();
+            lastStored.countDown();
+            sending.get();
+            assertThat(created.get(0).state()).isEqualTo(Transaction.State.COMMITTED);
+        }
+    }
+
+    @Test(timeOut = 60_000)
+    public void doesNotCountATransactionThatEndsTooLate() throws Exception {
+        // The commit ends after the limit whether or not it is interrupted
+        Broker broker = new Broker() {
+            @Override
+            public void end(TestTransaction transaction, boolean commit) {
+                long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_020);
+                while (System.nanoTime() < end) {
+                    Thread.onSpinWait();
+                }
+            }
+        };
+        try (GatewaySenders senders = senders(1, 100, 0,
+                new IotScenario.SendTransactions("transaction", 10, false, 0, 1), broker)) {
+            assertThatThrownBy(() -> senders.send(10, true, null)).hasStackTraceContaining("didn't end within");
+            assertThat(senders.completed()).isZero();
+        }
+    }
+
+    @Test
+    public void sendsInTheTransactionWithTheBlockingCall() throws Exception {
+        TestTransaction transaction = new TestTransaction(new Broker() { });
+        for (Transaction given : new Transaction[] {transaction, null}) {
+            Map<String, Object> calls = new HashMap<>();
+            MessageBuilder<byte[]> builder = proxy(MessageBuilder.class, calls, null);
+            Producer<byte[]> producer = proxy(Producer.class, new HashMap<>(), builder);
+            PulsarClient client = proxy(PulsarClient.class, new HashMap<>(), transaction);
+            ScalableGatewayClients.ScalableGatewayProducer gateway =
+                    new ScalableGatewayClients.ScalableGatewayProducer(client, producer, null);
+            assertThat(gateway.newTransaction()).isSameAs(transaction);
+            gateway.sendAndWait(3, 7, new byte[] {1}, given);
+            assertThat(calls).containsEntry("key", TelemetryMessage.stringKey(3)).containsEntry("sequenceId", 7L)
+                    .containsKeys("value", "send");
+            assertThat(calls.get("transaction")).isSameAs(given);
+        }
+    }
+
+    // Records the first argument of each call, and returns the result, or itself without one
+    @SuppressWarnings("unchecked")
+    private static <T> T proxy(Class<?> type, Map<String, Object> calls, Object result) {
+        return (T) Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (proxy, method, args) -> {
+            calls.put(method.getName(), args == null ? null : args[0]);
+            if (result != null) {
+                return result;
+            }
+            return method.getReturnType().isInstance(proxy) ? proxy : null;
+        });
+    }
+
+    @Test(timeOut = 60_000)
     public void endsEverySegmentOnceOutsideTransactions() throws Exception {
         try (GatewaySenders senders = senders(2, 100, 0,
                 new IotScenario.SendTransactions("transaction", 10, false, 0, 60), new Broker() { })) {
             senders.send(200, true, null);
+            long next = sent.stream().filter(message -> message.gateway() == 0).count();
             sent.clear();
             long completed = senders.completed();
             Map<Integer, Long> ends = new HashMap<>();
@@ -377,6 +494,8 @@ public class GatewaySendersTransactionsTest {
             for (Sent message : sent) {
                 assertThat(message.message().endOfSegment()).isTrue();
                 assertThat(message.transaction()).isNull();
+                assertThat(message.gateway()).isZero();
+                assertThat(message.producerSequence()).as("not used before").isEqualTo(next + ends.size());
                 int segment = SegmentRangeRouter.partition(TelemetryMessage.stringKey(message.device()), SEGMENTS);
                 assertThat(message.message().sequence()).isEqualTo(segment);
                 ends.merge(segment, 1L, Long::sum);

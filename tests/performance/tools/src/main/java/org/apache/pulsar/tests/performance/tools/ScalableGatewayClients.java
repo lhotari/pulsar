@@ -77,7 +77,7 @@ final class ScalableGatewayClients implements GatewayClients {
         clients.close();
     }
 
-    private record ScalableGatewayProducer(PulsarClient client, Producer<byte[]> producer,
+    record ScalableGatewayProducer(PulsarClient client, Producer<byte[]> producer,
                                            AsyncProducer<byte[]> async) implements GatewayProducer {
         @Override
         public CompletableFuture<?> send(long deviceId, long sequenceId, byte[] payload, LongSupplier deliverAt) {
