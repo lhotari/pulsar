@@ -61,6 +61,8 @@ import org.apache.pulsar.metadata.impl.oxia.OxiaMetadataStoreProvider;
 @CustomLog
 public class MigrationCoordinator implements AutoCloseable {
     private final MetadataStore sourceStore;
+    /** The store of this process if it takes part in migrations, or null. */
+    private final DualMetadataStore dualStore;
     private final String targetUrl;
     private final AsyncOxiaClient oxiaClient;
     /** The threads and connections of the client, or null if the client was passed in. */
@@ -74,6 +76,20 @@ public class MigrationCoordinator implements AutoCloseable {
     private static final Duration DEFAULT_PREPARATION_TIMEOUT = Duration.ofSeconds(60);
     private static final Duration DEFAULT_START_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration RECOVERY_TIMEOUT = Duration.ofSeconds(10);
+
+    private static final String FAILED_BEFORE_MESSAGE = """
+            The last migration failed. Before another attempt: \
+            1. Read the migration state in ZooKeeper with 'get -s %1$s'. If metadataStoreUrl contains a path, the node \
+            is below it. Go on only if the phase is FAILED, and note the dataVersion. \
+            2. Restart all processes that use the source metadata store, such as brokers and bookies, because they can \
+            still be connected to the old target. Wait until all of them are back. \
+            3. Run 'set -v <dataVersion> %1$s {"phase":"NOT_STARTED"}' with the version from before the restarts. If \
+            it's refused or its result is unclear, read the state again. With FAILED, start over with step 1. With \
+            NOT_STARTED, it has been set back already: make sure that all processes were restarted before that, then \
+            start the migration. With any other phase, leave the state alone. \
+            Never change the state COMPLETED, and don't delete the node. The next attempt needs an empty Oxia \
+            namespace."""
+            .formatted(MigrationState.MIGRATION_FLAG_PATH);
 
     /** This coordinator doesn't run the migration: it can't start in the current state, or the state has changed. */
     public static class MigrationRefusedException extends MetadataStoreException {
@@ -119,8 +135,8 @@ public class MigrationCoordinator implements AutoCloseable {
                          Duration startTimeout, AsyncOxiaClient oxiaClient) throws MetadataStoreException {
         // Work on the source store directly: a DualMetadataStore rejects writes while the migration is in progress, and
         // the coordinator has to keep updating the migration state
-        this.sourceStore = sourceStore instanceof DualMetadataStore dualStore
-                ? dualStore.getSourceStore() : sourceStore;
+        this.dualStore = sourceStore instanceof DualMetadataStore store ? store : null;
+        this.sourceStore = dualStore != null ? dualStore.getSourceStore() : sourceStore;
         this.targetUrl = targetUrl;
         this.preparationTimeout = preparationTimeout;
         this.startTimeout = startTimeout;
@@ -217,13 +233,21 @@ public class MigrationCoordinator implements AutoCloseable {
                 MigrationState currentState = ObjectMapperFactory.getMapper().reader()
                         .readValue(existing.get().getValue(), MigrationState.class);
                 expectedVersion = switch (currentState.getPhase()) {
-                    // A leftover flag from a failed (or never started) migration can be replaced. The
-                    // expected version guards against concurrent migration starts.
-                    case NOT_STARTED, FAILED -> Optional.of(existing.get().getStat().getVersion());
+                    // The expected version guards against concurrent migration starts
+                    case NOT_STARTED -> Optional.of(existing.get().getStat().getVersion());
+                    // Processes that took part keep their connection to the old target until they are restarted, and
+                    // the coordinator can't find out whether they were
+                    case FAILED -> throw new MigrationRefusedException(FAILED_BEFORE_MESSAGE);
                     case PREPARATION, COPYING -> throw new MigrationRefusedException(
                             "Migration is already in progress (phase: " + currentState.getPhase() + ")");
                     case COMPLETED -> throw new MigrationRefusedException("Migration has already been completed");
                 };
+            }
+
+            if (dualStore != null && dualStore.hasTargetStore()) {
+                throw new MigrationRefusedException("This process is connected to the target of another migration."
+                        + " Check the migration status. If no migration is running, restart all processes that use the"
+                        + " source metadata store, such as brokers and bookies, before another attempt.");
             }
 
             // Check the target between the read of the state and the write on its version. Another attempt that writes

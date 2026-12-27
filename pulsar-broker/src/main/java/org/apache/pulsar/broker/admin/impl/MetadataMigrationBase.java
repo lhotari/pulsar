@@ -88,8 +88,8 @@ public class MetadataMigrationBase extends AdminResource {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "204", description = "Migration started successfully"),
             @ApiResponse(responseCode = "400", description = "Invalid target URL"),
-            @ApiResponse(responseCode = "409", description = "Migration already in progress or completed, or the "
-                    + "target isn't empty"),
+            @ApiResponse(responseCode = "409", description = "Migration already in progress or completed, the "
+                    + "last one failed and the state wasn't set back, or the target isn't empty"),
             @ApiResponse(responseCode = "500", description = "Internal server error"),
             @ApiResponse(responseCode = "504", description = "The migration wasn't started in time, or the "
                     + "broker couldn't confirm whether it started. The message says which.")

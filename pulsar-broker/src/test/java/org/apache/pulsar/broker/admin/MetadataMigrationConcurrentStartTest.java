@@ -31,6 +31,7 @@ import jakarta.ws.rs.core.Response;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -43,6 +44,7 @@ import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.admin.v2.MetadataMigration;
 import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.migration.MigrationState;
+import org.apache.pulsar.common.policies.data.ErrorData;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.OxiaTestServer;
 import org.apache.pulsar.metadata.api.GetResult;
@@ -51,6 +53,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
+import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-admin")
@@ -101,38 +104,105 @@ public class MetadataMigrationConcurrentStartTest {
         when(pulsar.getMetadataMigrationExecutor()).thenReturn(executor);
         sourceStore.pendingReads = new CountDownLatch(2);
 
-        List<CompletableFuture<Integer>> statuses = Stream.generate(() ->
+        List<CompletableFuture<Response>> responses = Stream.generate(() ->
                 start(pulsar, "oxia://" + server.getServiceAddress())).limit(2).toList();
 
         try {
-            assertThat(statuses).extracting(status -> status.get(60, TimeUnit.SECONDS))
+            assertThat(responses).extracting(response -> response.get(60, TimeUnit.SECONDS).getStatus())
                     .containsExactlyInAnyOrder(204, 409);
+            // It depends on how far the other start is
+            Response refused = responses.stream().map(CompletableFuture::join)
+                    .filter(response -> response.getStatus() == 409).findFirst().orElseThrow();
+            assertThat(((ErrorData) refused.getEntity()).reason).containsAnyOf(
+                    "The migration state was changed at the same time",
+                    "This process is connected to the target of another migration.",
+                    "The target isn't empty");
             assertThat(sourceStore.pendingReads.getCount()).isZero();
         } finally {
             // The migration goes on after the response. Let it end before the stores are closed.
             executor.shutdown();
             assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
         }
-        byte[] state = sourceStore.get(MigrationState.MIGRATION_FLAG_PATH).get().orElseThrow().getValue();
-        assertThat(ObjectMapperFactory.getMapper().reader().readValue(state, MigrationState.class).getPhase())
-                .isEqualTo(MigrationPhase.COMPLETED);
+        assertThat(readPhase(sourceStore)).isEqualTo(MigrationPhase.COMPLETED);
     }
 
-    private static CompletableFuture<Integer> start(PulsarService pulsar, String targetUrl) {
+    /** After a failure, the state has to be set back and the broker has to be restarted. */
+    @Test(timeOut = 120000)
+    public void testStartAfterFailure() throws Exception {
+        @Cleanup
+        OxiaContainer server = OxiaTestServer.start(1);
+        String targetUrl = "oxia://" + server.getServiceAddress();
+        @Cleanup
+        SourceStore sourceStore = new SourceStore();
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newCachedThreadPool();
+        PulsarService pulsar = mock(PulsarService.class);
+        when(pulsar.getConfiguration()).thenReturn(new ServiceConfiguration());
+        when(pulsar.getConfig()).thenReturn(new ServiceConfiguration());
+        when(pulsar.getMetadataMigrationExecutor()).thenReturn(executor);
+
+        byte[] failedState;
+        try (DualMetadataStore store = new DualMetadataStore(sourceStore, MetadataStoreConfig.builder().build())) {
+            when(pulsar.getLocalMetadataStore()).thenReturn(store);
+            // The broker takes part in a migration that fails
+            String oldTargetUrl = "memory:" + UUID.randomUUID();
+            writeState(sourceStore, new MigrationState(MigrationPhase.PREPARATION, oldTargetUrl));
+            Awaitility.await().until(store::hasTargetStore);
+            writeState(sourceStore, new MigrationState(MigrationPhase.FAILED, oldTargetUrl));
+            assertRefused(start(pulsar, targetUrl), "The last migration failed.");
+
+            failedState = sourceStore.get(MigrationState.MIGRATION_FLAG_PATH).get().orElseThrow().getValue();
+            writeState(sourceStore, MigrationState.NOT_STARTED);
+            assertRefused(start(pulsar, targetUrl), "This process is connected to the target of another migration.");
+        }
+
+        // After the restart, the broker finds the state FAILED
+        @Cleanup
+        SourceStore newSourceStore = new SourceStore();
+        newSourceStore.put(MigrationState.MIGRATION_FLAG_PATH, failedState, Optional.empty()).get();
+        @Cleanup
+        DualMetadataStore newStore = new DualMetadataStore(newSourceStore, MetadataStoreConfig.builder().build());
+        when(pulsar.getLocalMetadataStore()).thenReturn(newStore);
+        assertRefused(start(pulsar, targetUrl), "The last migration failed.");
+
+        writeState(newSourceStore, MigrationState.NOT_STARTED);
+        assertThat(start(pulsar, targetUrl).get(60, TimeUnit.SECONDS).getStatus()).isEqualTo(204);
+        executor.shutdown();
+        assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(readPhase(newSourceStore)).isEqualTo(MigrationPhase.COMPLETED);
+    }
+
+    private static void assertRefused(CompletableFuture<Response> start, String reason) throws Exception {
+        Response response = start.get(60, TimeUnit.SECONDS);
+        assertThat(response.getStatus()).isEqualTo(409);
+        assertThat(((ErrorData) response.getEntity()).reason).contains(reason);
+    }
+
+    private static MigrationPhase readPhase(SourceStore store) throws Exception {
+        byte[] state = store.get(MigrationState.MIGRATION_FLAG_PATH).get().orElseThrow().getValue();
+        return ObjectMapperFactory.getMapper().reader().readValue(state, MigrationState.class).getPhase();
+    }
+
+    private static void writeState(SourceStore store, MigrationState state) throws Exception {
+        store.put(MigrationState.MIGRATION_FLAG_PATH,
+                ObjectMapperFactory.getMapper().writer().writeValueAsBytes(state), Optional.empty()).get();
+    }
+
+    private static CompletableFuture<Response> start(PulsarService pulsar, String targetUrl) {
         MetadataMigration resource = spy(new MetadataMigration());
         resource.setPulsar(pulsar);
         doNothing().when(resource).validateSuperUserAccess();
-        CompletableFuture<Integer> status = new CompletableFuture<>();
+        CompletableFuture<Response> result = new CompletableFuture<>();
         AsyncResponse asyncResponse = mock(AsyncResponse.class);
         when(asyncResponse.resume(any(Object.class))).thenAnswer(invocation -> {
             Object response = invocation.getArgument(0);
-            return status.complete(((Response) response).getStatus());
+            return result.complete((Response) response);
         });
         when(asyncResponse.resume(any(Throwable.class))).thenAnswer(invocation -> {
             WebApplicationException error = invocation.getArgument(0);
-            return status.complete(error.getResponse().getStatus());
+            return result.complete(error.getResponse());
         });
         resource.startMigration(asyncResponse, targetUrl);
-        return status;
+        return result;
     }
 }
