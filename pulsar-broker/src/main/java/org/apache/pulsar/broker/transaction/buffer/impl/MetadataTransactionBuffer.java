@@ -23,6 +23,7 @@ import io.netty.buffer.ByteBuf;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -41,6 +42,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -137,6 +139,16 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     @VisibleForTesting
     static final Duration HOLDING_TXN_CHECK_INTERVAL = Duration.ofSeconds(10);
 
+    /** The most txns whose outcomes are stored together, and the most op records deleted with them. */
+    @VisibleForTesting
+    static final int MAX_OUTCOMES_STORED_TOGETHER = 100;
+    /** A txn with more op records is stored alone. */
+    @VisibleForTesting
+    static final int MAX_OP_RECORDS_DELETED_TOGETHER = 1_000;
+    /** The pause before a failed outcome is stored again. It doubles with each failure, up to the maximum. */
+    private static final Duration FIRST_STORE_RETRY = Duration.ofSeconds(1);
+    private static final Duration MAX_STORE_RETRY = Duration.ofMinutes(1);
+
     private final PersistentTopic topic;
     private final ManagedLedger ledger;
     private final TxnMetadataStore txnStore;
@@ -170,8 +182,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     /**
      * Aborted txns whose aborted record this buffer still has to store, with the number of applies that will store it:
      * 0 between the recovery and its apply. A record with a lower position, of a previous owner or of another apply,
-     * must not be pruned meanwhile. If storing it fails, the txn stays here until the segment is loaded again, which
-     * at worst keeps a record longer than needed.
+     * must not be pruned meanwhile. The txn stays here until its record is stored, or until the segment is loaded again
+     * if this buffer gives it up, which at worst keeps a record longer than needed.
      */
     private final Map<String, Integer> abortsToStore = new HashMap<>();
 
@@ -204,10 +216,22 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     private Position maxReadPosition = PositionFactory.EARLIEST;
 
     /**
-     * Serialised chain for watermark-persist + op-record-cleanup. Storing an outcome is enqueued on the
+     * Serialised chain for watermark-persist + op-record-cleanup. Storing outcomes is enqueued on the
      * tail (see {@link #enqueueStateUpdate}) so we never have two in-flight watermark CASes racing.
      */
     private CompletableFuture<Void> stateTail = CompletableFuture.completedFuture(null);
+
+    /**
+     * Applied outcomes that wait to be stored. {@link #storeOutcomes} takes several of them at a time, so that a
+     * segment keeps up with more txns than the metadata store has round trips for. Guarded by {@link #lock}.
+     */
+    private final ArrayDeque<EndedTxn> outcomesToStore = new ArrayDeque<>();
+    /** Whether a {@link #storeOutcomes} is enqueued or running. Its end enqueues the next. Guarded by {@link #lock}. */
+    private boolean storingOutcomes;
+    /** Outcomes that couldn't be stored, until {@link #storeFailedOutcomesAgain}. Guarded by {@link #lock}. */
+    private final List<EndedTxn> failedOutcomes = new ArrayList<>();
+    /** The next {@link #storeFailedOutcomesAgain}, or null if none is scheduled. Guarded by {@link #lock}. */
+    private ScheduledFuture<?> failedOutcomesRetry;
 
     /**
      * Publishes waiting to be handed to the managed ledger, in publish order: the entry of an
@@ -1109,7 +1133,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      */
     private void ledgerAppendCompleted(TxnAppend append, Position position, Throwable failure) {
         Position advancedTo;
-        CompletableFuture<Void> appendsDone = null;
+        boolean startStoring = false;
         synchronized (lock) {
             TxnEntry entry = append.appendedTo;
             if (entry == null) {
@@ -1123,18 +1147,19 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 entry.appendFailed(highestPositionOfFailedAppend());
                 entry.ledgerFenced |= failure instanceof ManagedLedgerException.ManagedLedgerFencedException;
             }
-            if (entry.appendsInLedger == 0) {
-                appendsDone = entry.appendsDone;
-            }
             // Also when the txn was resolved meanwhile: its outcome was applied with maxReadPosition below this
             // entry, and on a sealed segment nothing else moves it.
             advancedTo = recomputeMaxReadPositionLocked();
+            if (entry.appendsInLedger == 0 && entry.abortToStore != null) {
+                startStoring = addOutcomeToStoreLocked(entry.abortToStore);
+                entry.abortToStore = null;
+            }
         }
         if (advancedTo != null) {
             readersCanAdvance(advancedTo);
         }
-        if (appendsDone != null) {
-            appendsDone.complete(null);
+        if (startStoring) {
+            enqueueStoreOutcomes();
         }
     }
 
@@ -1343,11 +1368,6 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         return holding;
     }
 
-    private void logFailedStore(String txnIdKey, Throwable err) {
-        log.warn().attr("segment", segmentName).attr("txnId", txnIdKey).exception(err)
-                .log("Storing the outcome of a transaction failed; the next load of the segment retries it");
-    }
-
     /**
      * Runs the update after the ones enqueued before it. Not to be called with {@link #lock} held: without an
      * earlier update in progress, the update starts before this returns, and it calls the topic.
@@ -1366,9 +1386,9 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     }
 
     /**
-     * Applies the outcome in memory at once, and stores it after the state updates enqueued before (see
-     * {@link #stateTail}). It isn't applied by them: until it is, each event reads the header again, and readers
-     * don't get the messages. Not to be called with {@link #lock} held.
+     * Applies the outcome in memory at once, and leaves it to {@link #storeOutcomes} to store it. It doesn't wait for
+     * that: until it is applied, each event reads the header again, and readers don't get the messages. Not to be
+     * called with {@link #lock} held.
      *
      * <p>An abort is stored only once the txn's appends handed to the ledger ended: the aborted record must not be
      * pruned before the last of their entries is trimmed. Until then the txn's op records stay, so that recovery finds
@@ -1384,7 +1404,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         boolean alreadyTerminal;
         Position advancedTo = null;
         TxnEntry entry;
-        CompletableFuture<Void> appendsDone = null;
+        boolean startStoring = false;
         synchronized (lock) {
             entry = txns.get(txnIdKey);
             if (entry == null || read != null && entry != read.entry()) {
@@ -1425,18 +1445,18 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             // aborted txn stays there, a committed/unknown one correctly reads as visible). The
             // appends still on their way to the ledger, and the durable side-effects below, hold the entry itself.
             txns.remove(txnIdKey);
+            EndedTxn ended = new EndedTxn(txnIdKey, newState, entry);
             if (newState == TxnState.ABORTED && entry.appendsInLedger > 0) {
-                appendsDone = new CompletableFuture<>();
-                entry.appendsDone = appendsDone;
+                entry.abortToStore = ended;
+            } else {
+                startStoring = addOutcomeToStoreLocked(ended);
             }
         }
         if (advancedTo != null) {
             readersCanAdvance(advancedTo);
         }
-        if (appendsDone != null) {
-            appendsDone.thenRun(() -> enqueueStoreOutcome(txnIdKey, newState, entry));
-        } else {
-            enqueueStoreOutcome(txnIdKey, newState, entry);
+        if (startStoring) {
+            enqueueStoreOutcomes();
         }
     }
 
@@ -1454,60 +1474,198 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }
     }
 
-    private void enqueueStoreOutcome(String txnIdKey, TxnState newState, TxnEntry entry) {
-        enqueueStateUpdate(() -> storeOutcome(txnIdKey, newState, entry), err -> logFailedStore(txnIdKey, err));
-    }
-
     private void addAbortToStoreLocked(String txnIdKey, int applies) {
         abortedTxns.add(txnIdKey);
         abortsToStore.merge(txnIdKey, applies, Integer::sum);
         abortsBeingPruned.remove(txnIdKey);
     }
 
-    private CompletableFuture<Void> storeOutcome(String txnIdKey, TxnState newState, TxnEntry entry) {
+    /** Returns whether the caller has to call {@link #enqueueStoreOutcomes} once it has released {@link #lock}. */
+    private boolean addOutcomeToStoreLocked(EndedTxn ended) {
         if (deleted || closed) {
             // The segment is being deleted along with its state, or its next owner may be recovering already: skip
             // the durable side effects. The op records left in place let the transaction be recovered when the topic
             // is loaded again, also if the delete fails.
-            return CompletableFuture.completedFuture(null);
+            return false;
         }
+        outcomesToStore.add(ended);
+        return startStoringLocked();
+    }
 
+    private boolean startStoringLocked() {
+        if (storingOutcomes || outcomesToStore.isEmpty()) {
+            return false;
+        }
+        storingOutcomes = true;
+        return true;
+    }
+
+    private void enqueueStoreOutcomes() {
+        enqueueStateUpdate(this::storeOutcomes, err -> log.warn().attr("segment", segmentName).exception(err)
+                .log("Storing the outcomes of transactions failed"));
+    }
+
+    /**
+     * A turn that stores the outcomes of several txns: their aborted records, the watermark once, and then deletes their
+     * op records. For each txn, the op records go last, since recovery finds an outcome that isn't stored only through
+     * them. The watermark may be above an abort that isn't stored yet, for the same reason. It is above all outcomes of
+     * the turn, or needs no update, since they were applied before.
+     *
+     * <p>The outcomes that couldn't be stored are kept, and stored again after a pause; the others go on. Only after a
+     * version conflict of the watermark, which another owner of the segment can have caused, the op records of all
+     * outcomes of the turn are left to the next load of the segment.
+     */
+    private CompletableFuture<Void> storeOutcomes() {
+        List<EndedTxn> turn = takeOutcomesToStore();
+        Set<EndedTxn> failed = ConcurrentHashMap.newKeySet();
+        return FutureUtil.supplySafely(() -> forEachOutcome(turn, failed, this::storeAbortedRecord))
+                .thenCompose(__ -> turn.isEmpty()
+                        ? CompletableFuture.completedFuture(null) : persistWatermarkIfAdvanced())
+                .thenCompose(__ -> forEachOutcome(turn.stream().filter(ended -> !failed.contains(ended)).toList(),
+                        failed, this::deleteKnownOpRecords))
+                .handle((__, err) -> {
+                    outcomesStored(turn, failed, err);
+                    return null;
+                });
+    }
+
+    private List<EndedTxn> takeOutcomesToStore() {
+        List<EndedTxn> turn = new ArrayList<>();
+        synchronized (lock) {
+            if (deleted || closed) {
+                // Left to the next owner. Not kept here: the end of the turn would start the next one at once.
+                outcomesToStore.clear();
+                return turn;
+            }
+            int opRecords = 0;
+            while (!outcomesToStore.isEmpty() && turn.size() < MAX_OUTCOMES_STORED_TOGETHER) {
+                EndedTxn next = outcomesToStore.peek();
+                int ofNext = next.entry.opRecords.size();
+                if (!turn.isEmpty() && opRecords + ofNext > MAX_OP_RECORDS_DELETED_TOGETHER) {
+                    break;
+                }
+                outcomesToStore.poll();
+                // After a fenced append, another broker may own the segment, with later entries of the txn. The topic
+                // closes this buffer soon, but the failure gets here first: leave the outcome to the next owner.
+                if (!next.entry.ledgerFenced) {
+                    turn.add(next);
+                    opRecords += ofNext;
+                }
+            }
+        }
+        return turn;
+    }
+
+    /** Runs the step for each of the txns, whether it fails for others or not, and adds those that failed. */
+    private CompletableFuture<Void> forEachOutcome(List<EndedTxn> txns, Set<EndedTxn> failed,
+                                                   Function<EndedTxn, CompletableFuture<Void>> step) {
+        List<CompletableFuture<Void>> steps = new ArrayList<>(txns.size());
+        for (EndedTxn ended : txns) {
+            steps.add(FutureUtil.supplySafely(() -> step.apply(ended)).exceptionally(err -> {
+                log.warn().attr("segment", segmentName).attr("txnId", ended.txnIdKey).exception(err)
+                        .log("Storing the outcome of a transaction failed; will retry");
+                failed.add(ended);
+                return null;
+            }));
+        }
+        return FutureUtil.waitForAll(steps);
+    }
+
+    private void outcomesStored(List<EndedTxn> turn, Set<EndedTxn> failed, Throwable err) {
+        Collection<EndedTxn> again = failed;
+        if (err != null) {
+            boolean conflict = FutureUtil.unwrapCompletionException(err)
+                    instanceof MetadataStoreException.BadVersionException;
+            again = conflict ? List.of() : turn;
+            log.warn().attr("segment", segmentName).attr("transactions", turn.size()).exception(err)
+                    .log(conflict ? "Storing the watermark found another version. The operation records of the"
+                            + " transactions stay until the next load of the segment"
+                            : "Storing the outcomes of transactions failed; will retry");
+        }
+        boolean next;
+        synchronized (lock) {
+            if (!again.isEmpty() && !closed && !deleted) {
+                again.forEach(ended -> ended.failures++);
+                failedOutcomes.addAll(again);
+                scheduleFailedOutcomesRetryLocked();
+            }
+            storingOutcomes = false;
+            next = startStoringLocked();
+        }
+        if (next) {
+            enqueueStoreOutcomes();
+        }
+    }
+
+    private void scheduleFailedOutcomesRetryLocked() {
+        ScheduledExecutorService executor = brokerExecutor();
+        if (failedOutcomesRetry != null || executor == null) {
+            return;
+        }
+        int failures = failedOutcomes.stream().mapToInt(ended -> ended.failures).max().orElse(1);
+        // No overflow: the maximum is reached long before
+        long pauseMs = Math.min(FIRST_STORE_RETRY.toMillis() << Math.min(failures - 1, 10),
+                MAX_STORE_RETRY.toMillis());
+        try {
+            failedOutcomesRetry = executor.schedule(
+                    Runnables.catchingAndLoggingThrowables(this::storeFailedOutcomesAgain),
+                    pauseMs, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            log.debug().attr("segment", segmentName).exception(e)
+                    .log("Not storing failed outcomes again, because the broker is closing");
+        }
+    }
+
+    @VisibleForTesting
+    void storeFailedOutcomesAgain() {
+        boolean start;
+        synchronized (lock) {
+            failedOutcomesRetry = null;
+            if (closed || deleted) {
+                return;
+            }
+            outcomesToStore.addAll(failedOutcomes);
+            failedOutcomes.clear();
+            start = startStoringLocked();
+        }
+        if (start) {
+            enqueueStoreOutcomes();
+        }
+    }
+
+    private CompletableFuture<Void> storeAbortedRecord(EndedTxn ended) {
         Position lastPos;
         synchronized (lock) {
-            if (entry.ledgerFenced) {
-                // Another broker may own the segment, with later entries of the txn. The topic closes this buffer
-                // soon, but the failure gets here first: leave the outcome to the next owner, as above.
+            // Not again after a later step failed: it can have been pruned since
+            if (ended.state != TxnState.ABORTED || ended.abortedRecordStored) {
                 return CompletableFuture.completedFuture(null);
             }
-            lastPos = entry.lastPosition;
+            lastPos = ended.entry.lastPosition;
         }
-
-        // Persist aborted record if this is an abort.
-        CompletableFuture<Void> persistAborted = (newState == TxnState.ABORTED)
-                ? persistAbortedRecord(txnIdKey, lastPos).thenRun(() -> {
-                    synchronized (lock) {
-                        abortsToStore.computeIfPresent(txnIdKey, (__, applies) -> applies > 1 ? applies - 1 : null);
-                    }
-                })
-                : CompletableFuture.completedFuture(null);
-
-        return persistAborted
-                .thenCompose(__ -> persistWatermarkIfAdvanced())
-                .thenCompose(__ -> deleteKnownOpRecords(txnIdKey, entry));
+        return persistAbortedRecord(ended.txnIdKey, lastPos).thenRun(() -> {
+            synchronized (lock) {
+                ended.abortedRecordStored = true;
+                abortsToStore.computeIfPresent(ended.txnIdKey, (__, applies) -> applies > 1 ? applies - 1 : null);
+            }
+        });
     }
 
     /**
      * Not the op records of another owner of the segment, see the class description. A record that isn't there as
-     * expected isn't an error, and nothing is retried: it is gone, or it isn't the one of this buffer.
+     * expected isn't an error, and isn't tried again: it is gone, or it isn't the one of this buffer.
      */
-    private CompletableFuture<Void> deleteKnownOpRecords(String txnIdKey, TxnEntry entry) {
+    private CompletableFuture<Void> deleteKnownOpRecords(EndedTxn ended) {
         List<OpRecord> opRecords;
+        boolean firstTime;
         synchronized (lock) {
-            opRecords = List.copyOf(entry.opRecords);
+            opRecords = List.copyOf(ended.entry.opRecords);
+            firstTime = !ended.deleteStarted;
+            ended.deleteStarted = true;
         }
         return txnStore.deleteOpsAtVersion(opRecords).thenAccept(notFound -> {
-            if (notFound > 0) {
-                log.warn().attr("segment", segmentName).attr("txnId", txnIdKey).attr("notFound", notFound)
+            // The first try can have deleted some of them, also one that failed
+            if (notFound > 0 && firstTime) {
+                log.warn().attr("segment", segmentName).attr("txnId", ended.txnIdKey).attr("notFound", notFound)
                         .attr("records", opRecords.size())
                         .log("Operation records of a transaction were deleted by someone else."
                                 + " Another broker may own the segment too, or have owned it until just now");
@@ -1596,6 +1754,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                                     watermarkVersion = -1L;
                                 }
                             }
+                        }).exceptionally(readFailure -> {
+                            // The next write then finds the conflict again. It's a conflict for the caller too.
+                            log.warn().attr("segment", segmentName).exception(readFailure)
+                                    .log("Reading the watermark after a version conflict failed");
+                            return null;
                         }).thenCompose(__ -> FutureUtil.failedFuture(cause));
                     }
                     return FutureUtil.failedFuture(cause);
@@ -1734,6 +1897,13 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 holdingTxnCheck.cancel(false);
                 holdingTxnCheck = null;
             }
+            if (failedOutcomesRetry != null) {
+                failedOutcomesRetry.cancel(false);
+                failedOutcomesRetry = null;
+            }
+            // The next owner finds them through their op records
+            outcomesToStore.clear();
+            failedOutcomes.clear();
         }
         closeSubscriptionQuietly();
         return CompletableFuture.completedFuture(null);
@@ -1934,6 +2104,23 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     // ---- helpers ----------------------------------------------------------
 
+    /** A txn whose outcome was applied, until it is stored. Its fields are guarded by {@link #lock}. */
+    private static final class EndedTxn {
+        final String txnIdKey;
+        final TxnState state;
+        final TxnEntry entry;
+        boolean abortedRecordStored;
+        boolean deleteStarted;
+        /** How many times storing the outcome failed. */
+        int failures;
+
+        EndedTxn(String txnIdKey, TxnState state, TxnEntry entry) {
+            this.txnIdKey = txnIdKey;
+            this.state = state;
+            this.entry = entry;
+        }
+    }
+
     private static final class TxnEntry {
         TxnState state;
         /**
@@ -1964,8 +2151,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         boolean appendFailed;
         /** Whether an append of the txn failed because the ledger was fenced. */
         boolean ledgerFenced;
-        /** Set when the txn is aborted with {@link #appendsInLedger}; completed when the last of them ended. */
-        CompletableFuture<Void> appendsDone;
+        /** Set when the txn is aborted with {@link #appendsInLedger}, until the last of them ended. */
+        EndedTxn abortToStore;
         /**
          * Latest position the TB itself has seen on this segment for this txn, or an upper bound of it after a
          * failed append.
