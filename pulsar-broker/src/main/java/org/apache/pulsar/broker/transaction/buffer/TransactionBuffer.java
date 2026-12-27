@@ -22,10 +22,12 @@ import com.google.common.annotations.Beta;
 import io.netty.buffer.ByteBuf;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PublishTrace;
+import org.apache.pulsar.broker.service.BrokerServiceException.NotAllowedException;
 import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.transaction.exception.TransactionException.TransactionSealedException;
 import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferException.TransactionNotFoundException;
@@ -64,6 +66,16 @@ public interface TransactionBuffer {
      * @throws TransactionNotFoundException if the transaction is not in the buffer.
      */
     CompletableFuture<TransactionMeta> getTransactionMeta(TxnID txnID);
+
+    /**
+     * Terminates the ledger of the topic. A buffer that ends a transaction with an entry in this ledger has to fail
+     * with a {@link NotAllowedException} while a transaction is open, since it couldn't be ended anymore.
+     *
+     * @param termination starts the termination of the ledger
+     */
+    default CompletableFuture<Position> terminate(Supplier<CompletableFuture<Position>> termination) {
+        return termination.get();
+    }
 
     /**
      * Append the buffer to the transaction buffer.

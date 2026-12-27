@@ -34,6 +34,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Supplier;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -46,6 +47,7 @@ import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.mledger.PublishTrace.Stage;
 import org.apache.commons.collections4.map.LinkedMap;
 import org.apache.pulsar.broker.service.BrokerServiceException;
+import org.apache.pulsar.broker.service.BrokerServiceException.NotAllowedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.PersistenceException;
 import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -126,6 +128,11 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
      * that no task is queued.
      */
     private volatile boolean appendsQueued;
+    /**
+     * The transactional messages that are queued or on their way to the ledger. Each one counts until it is in
+     * {@link #ongoingTxns} or has failed. Guarded by the monitor of this buffer.
+     */
+    private int appendsUnderWay;
 
     private static AbortedTxnProcessor createSnapshotProcessor(PersistentTopic topic) {
         return topic.getBrokerService().getPulsar().getConfiguration().isTransactionBufferSegmentedSnapshotEnabled()
@@ -384,6 +391,47 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
     }
 
     private CompletableFuture<Position> append(TxnID txnId, long sequenceId, ByteBuf buffer, PublishContext context) {
+        synchronized (this) {
+            appendsUnderWay++;
+        }
+        return FutureUtil.supplySafely(() -> appendOrQueue(txnId, sequenceId, buffer, context))
+                .whenComplete((__, ex) -> {
+                    synchronized (this) {
+                        appendsUnderWay--;
+                    }
+                });
+    }
+
+    /**
+     * An open transaction can only be ended with a marker in the ledger, so the termination is refused while there is
+     * one. The ledger is called without the monitor of this buffer: it may fail publishes in the same thread. A publish
+     * that arrives between the check and this call isn't held back, and can still leave an open transaction behind.
+     */
+    @Override
+    public CompletableFuture<Position> terminate(Supplier<CompletableFuture<Position>> termination) {
+        if (topic.getManagedLedger().isTerminated()) {
+            return termination.get();
+        }
+        return transactionBufferFuture.exceptionally(ex -> {
+            Throwable cause = FutureUtil.unwrapCompletionException(ex);
+            throw new CompletionException(new BrokerServiceException.ServiceUnitNotReadyException("The topic "
+                    + topic.getName() + " can't be terminated: its transaction buffer failed to recover, so it isn't"
+                    + " known if a transaction is open. Cause: " + cause.getMessage(), cause));
+        }).thenCompose(__ -> {
+            synchronized (this) {
+                if (!ongoingTxns.isEmpty() || appendsUnderWay > 0) {
+                    return CompletableFuture.failedFuture(new NotAllowedException("The topic " + topic.getName()
+                            + " can't be terminated, it has " + ongoingTxns.size() + " open transactions and "
+                            + appendsUnderWay + " messages of transactions that are being published. Commit or abort"
+                            + " the transactions, or wait until they time out, and try again"));
+                }
+            }
+            return termination.get();
+        });
+    }
+
+    private CompletableFuture<Position> appendOrQueue(TxnID txnId, long sequenceId, ByteBuf buffer,
+                                                      PublishContext context) {
         PublishTrace trace = PublishTrace.from(context);
         if (trace != null) {
             trace.path(publishTracePath());
@@ -573,7 +621,8 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
     private CompletableFuture<Void> takeFirstSnapshot() {
         CompletableFuture<Void> firstSnapshottingFuture = new CompletableFuture<>();
-        snapshotAbortedTxnProcessor.takeAbortedTxnsSnapshot(maxReadPosition).thenRun(() -> {
+        FutureUtil.supplySafely(() ->
+                snapshotAbortedTxnProcessor.takeAbortedTxnsSnapshot(maxReadPosition)).thenRun(() -> {
             if (changeToReadyStateFromNoSnapshot()) {
                 timer.newTimeout(TopicTransactionBuffer.this,
                         takeSnapshotIntervalTime, TimeUnit.MILLISECONDS);

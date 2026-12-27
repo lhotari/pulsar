@@ -645,7 +645,10 @@ public class ScalableTopicController {
         // A 404 can come from a stale cache of the topic's owner: keep asking, at the longest delay.
         boolean missing = failure instanceof PulsarAdminException.NotFoundException;
         LegacyTopic previous = legacyTopics.put(legacyTopic, missing ? LegacyTopic.MISSING : LegacyTopic.WRITABLE);
-        if (!missing && previous != LegacyTopic.WRITABLE) {
+        // The refusal names the number of open transactions. It is logged each time, at most once a minute after the
+        // first ones: an operator has to see if it lasts because new transactions keep opening on the old topic.
+        boolean refused = failure instanceof PulsarAdminException.ConflictException;
+        if (refused || !missing && previous != LegacyTopic.WRITABLE) {
             log.warn().attr("legacyTopic", legacyTopic).exceptionMessage(failure)
                     .log("Failed to terminate a migrated topic, retrying; its segment is kept until then");
         }
