@@ -62,6 +62,7 @@ import org.apache.pulsar.broker.transaction.metadata.AbortedTxnRecord;
 import org.apache.pulsar.broker.transaction.metadata.SegmentWatermark;
 import org.apache.pulsar.broker.transaction.metadata.TxnIds;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
+import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore.OpRecord;
 import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
 import org.apache.pulsar.broker.transaction.metadata.TxnPaths;
@@ -108,6 +109,13 @@ import org.apache.pulsar.metadata.api.Stat;
  * storing outcomes. The buffer subscribes to the segment-event stream before all this. Nothing is
  * readable, and no watermark is stored, before all of those txns
  * are known. The broker makes a segment available only once its recovery succeeded.
+ *
+ * <p><b>Two owners.</b> A broker that lost its metadata session can go on with a segment that another broker has
+ * taken over, and apply the outcome of a txn first. It doesn't know the entries of the new owner, so the position in
+ * its aborted record can be too low. The op records of the new owner have to stay until the new owner, or the one
+ * after it, has stored the outcome: a buffer deletes only the op records that it has written or found in its recovery.
+ * One case is left: if the segment is taken over after this buffer's ledger was opened and before its recovery has read
+ * the op records, those of the new owner can be among them.
  *
  * <p><b>TC ordering contract.</b> There is a TOCTOU window between the header authorization read
  * and the {@code /txn/op} write: the TC may flip the header (commit or abort) in between. The op
@@ -326,14 +334,18 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         // that comes after finds the abort.
 
         // 2. Scan /txn/op for this segment to discover txns that were open at last shutdown.
-        Map<String, Boolean> writeOpsByTxn = new ConcurrentHashMap<>();
+        Map<String, List<OpRecord>> writeOpsByTxn = new ConcurrentHashMap<>();
         CompletableFuture<Void> opsLoad = watermarkLoad.thenCompose(__ ->
                 txnStore.listWritesBySegment(segmentName, new ScanConsumer() {
                     @Override
                     public void onNext(GetResult r) {
                         String txnIdKey = TxnPaths.txnIdFromOpPath(r.getStat().getPath());
-                        if (txnIdKey != null) {
-                            writeOpsByTxn.put(txnIdKey, Boolean.TRUE);
+                        // The scan doesn't have to filter by the segment itself, and these records are deleted later
+                        // One that can't be read fails the load: without it, an aborted txn could stay unknown
+                        if (txnIdKey != null && isWriteOpOfThisSegment(r)) {
+                            writeOpsByTxn.computeIfAbsent(txnIdKey,
+                                            key -> Collections.synchronizedList(new ArrayList<>()))
+                                    .add(new OpRecord(r.getStat().getPath(), txnIdKey, r.getStat().getVersion()));
                         }
                     }
 
@@ -352,9 +364,9 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         Map<String, TxnState> terminalTxns = new ConcurrentHashMap<>();
         CompletableFuture<Void> headersLoad = opsLoad.thenCompose(__ -> {
             List<CompletableFuture<Void>> reads = new ArrayList<>();
-            writeOpsByTxn.keySet().forEach(txnIdKey -> reads.add(readStateUnlessApplied(txnIdKey)
+            writeOpsByTxn.forEach((txnIdKey, opRecords) -> reads.add(readStateUnlessApplied(txnIdKey)
                     .thenAccept(state -> state.ifPresent(s ->
-                            addRecoveredTxn(txnIdKey, s, terminalTxns)))));
+                            addRecoveredTxn(txnIdKey, s, opRecords, terminalTxns)))));
             return FutureUtil.waitForAll(reads);
         });
 
@@ -453,8 +465,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         return txnStore.listOpsByTxn(txnIdKey, new ScanConsumer() {
             @Override
             public void onNext(GetResult r) {
-                TxnOp op = TxnMetadataStore.fromJson(r.getValue(), TxnOp.class);
-                if (op.getKind() == TxnOpKind.WRITE && segmentName.equals(op.getSegment())) {
+                if (isWriteOpOfThisSegment(r)) {
                     found.set(true);
                 }
             }
@@ -471,9 +482,16 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }).thenApply(__ -> found.get());
     }
 
-    private void addRecoveredTxn(String txnIdKey, TxnState state, Map<String, TxnState> terminalTxns) {
+    private boolean isWriteOpOfThisSegment(GetResult opRecord) {
+        TxnOp op = TxnMetadataStore.fromJson(opRecord.getValue(), TxnOp.class);
+        return op.getKind() == TxnOpKind.WRITE && segmentName.equals(op.getSegment());
+    }
+
+    private void addRecoveredTxn(String txnIdKey, TxnState state, List<OpRecord> opRecords,
+                                 Map<String, TxnState> terminalTxns) {
         synchronized (lock) {
             TxnEntry entry = new TxnEntry(state);
+            entry.opRecords.addAll(opRecords);
             if (state == TxnState.OPEN) {
                 entry.recoveryDiscovered = true;
                 // Its header was read after its op records
@@ -547,12 +565,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             if (trace != null && recoveryEndNs > recoveryWait) {
                 trace.interval(Stage.TRANSACTION_BUFFER_RECOVERY_WAIT, recoveryWait, recoveryEndNs);
             }
-            return writeOpRecord(txnId, txnIdKey, trace);
+            return writeOpRecord(append);
         })
                 .whenComplete((opRecord, opWriteFailure) -> {
                     append.opWriteCompleted(opRecord, opWriteFailure);
                     if (opWriteFailure == null) {
-                        checkEndAfterFirstOp(txnIdKey);
+                        checkEndAfterFirstOp(append);
                     }
                 });
         return published;
@@ -563,11 +581,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * op record of this segment and doesn't announce the outcome, so look for it once such a record is written: a txn
      * that is still open then is announced when it ends. The publish doesn't wait for this.
      */
-    private void checkEndAfterFirstOp(String txnIdKey) {
+    private void checkEndAfterFirstOp(TxnAppend append) {
+        String txnIdKey = append.txnIdKey;
         TxnEntry entry;
         synchronized (lock) {
-            entry = txns.get(txnIdKey);
-            if (closed || entry == null || entry.state != TxnState.OPEN) {
+            entry = append.entry;
+            if (closed || entry.state != TxnState.OPEN) {
                 return;
             }
             entry.opStored = true;
@@ -649,7 +668,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         /** Set under {@link #lock} before it's ready, and not changed after. */
         private boolean opWriteDone;
         private Throwable opWriteFailure;
-        private Stat opRecord;
+        /** The txn's entry that the op record was written for. Set under {@link #lock} before the write. */
+        private TxnEntry entry;
 
         private final PublishContext context;
         private final PublishTrace trace;
@@ -669,12 +689,24 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }
 
         void opWriteCompleted(Stat stat, Throwable failure) {
+            OpRecord writtenAfterEnd = null;
             synchronized (lock) {
+                if (failure == null) {
+                    OpRecord opRecord = new OpRecord(stat.getPath(), txnIdKey, stat.getVersion());
+                    if (entry.state == TxnState.OPEN) {
+                        // Before the append is ready: once it is in the ledger, the outcome can be applied at any time
+                        entry.opRecords.add(opRecord);
+                    } else {
+                        writtenAfterEnd = opRecord;
+                    }
+                }
                 opWriteDone = true;
-                opRecord = stat;
                 opWriteFailure = failure;
             }
             handOverPendingPublishes();
+            if (writtenAfterEnd != null) {
+                deleteOpRecordWrittenAfterEnd(writtenAfterEnd);
+            }
         }
 
         @Override
@@ -782,7 +814,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         });
     }
 
-    private CompletableFuture<Stat> writeOpRecord(TxnID txnId, String txnIdKey, PublishTrace trace) {
+    private CompletableFuture<Stat> writeOpRecord(TxnAppend append) {
+        TxnID txnId = append.txnId;
+        String txnIdKey = append.txnIdKey;
+        PublishTrace trace = append.trace;
         if (closed) {
             return FutureUtil.failedFuture(new BrokerServiceException.ServiceUnitNotReadyException(
                     "Transaction buffer is closed"));
@@ -795,6 +830,14 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     if (terminal) {
                         return FutureUtil.failedFuture(new BrokerServiceException.NotAllowedException(
                                 "Transaction " + txnId + " is already " + state + " — TxnConflict"));
+                    }
+                    synchronized (lock) {
+                        TxnEntry entry = txns.get(txnIdKey);
+                        if (entry == null || entry.state != TxnState.OPEN) {
+                            // Its outcome was applied since the state was read
+                            return FutureUtil.failedFuture(txnConflict(append, entry));
+                        }
+                        append.entry = entry;
                     }
                     // 1. Write /txn/op first. Positions are unknown at this point; the WRITE-kind
                     // record uses sentinel 0/0 (positions live in the TB's in-memory tracking).
@@ -838,11 +881,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * appended afterwards would escape it: an aborted txn's would sit above its aborted record, and be
      * read as committed once the record is pruned because the ledger trimmed past it. The txn is
      * checked, and the entry handed over, under the lock {@link #applyTerminalNow} reads the positions
-     * under, so no outcome is applied in between.
+     * under, so no outcome is applied in between. The txn can have another entry by then, from a header that was read
+     * before the end. The op record of this append isn't among those of that entry, so the append is refused too.
      */
     private void appendToLedgerIfOpen(TxnAppend append) {
         Throwable failure = null;
-        boolean ended = false;
         List<Runnable> deferred;
         PublishTrace trace = append.trace;
         long start = PublishTrace.now(trace);
@@ -853,10 +896,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 failure = publishFailure;
             } else if (closed) {
                 failure = new BrokerServiceException.ServiceUnitNotReadyException("Transaction buffer is closed");
-            } else if (entry == null || entry.state != TxnState.OPEN) {
-                ended = true;
-                failure = new BrokerServiceException.NotAllowedException("Transaction " + append.txnId
-                        + " is already " + (entry == null ? "resolved" : entry.state.toString()) + " — TxnConflict");
+            } else if (entry != append.entry || entry.state != TxnState.OPEN) {
+                failure = txnConflict(append, append.entry);
             } else {
                 append.appendedTo = entry;
                 // Confirmed before this append is submitted, so the txn's entry is above it. Not below
@@ -877,22 +918,27 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             // Only this append fails: the ones behind it still go to the ledger.
             append.result.completeExceptionally(failure);
         }
-        if (ended) {
-            deleteOpOfRefusedAppend(append);
-        }
+    }
+
+    private static BrokerServiceException txnConflict(TxnAppend append, TxnEntry entry) {
+        return new BrokerServiceException.NotAllowedException("Transaction " + append.txnId + " is already "
+                + (entry == null ? "resolved" : entry.state.toString()) + " — TxnConflict");
     }
 
     /**
-     * The op record can have been written after the txn's op records were deleted with its outcome. Nothing else
-     * deletes it then before the segment is loaded again, and the TC keeps the header of a txn with op records.
+     * The outcome was applied while the op record was being written, so it isn't among those deleted with the outcome,
+     * and its append is refused. Nothing else deletes it before the segment is loaded again, and the TC keeps the
+     * header of a txn with op records.
+     *
+     * <p>Not for a record whose write completes after this buffer was closed while the txn is open: the next owner may
+     * have found it, and relies on it to learn the outcome. Without it, an entry of an aborted txn could get readable.
      */
-    private void deleteOpOfRefusedAppend(TxnAppend append) {
-        txnStore.deleteOps(List.of(new TxnMetadataStore.OpRecord(append.opRecord.getPath(), append.txnIdKey,
-                append.opRecord.getVersion()))).exceptionally(err -> {
-                    log.warn().attr("segment", segmentName).attr("txnId", append.txnIdKey).exception(err)
-                            .log("Deleting the operation record of a refused append failed");
-                    return null;
-                });
+    private void deleteOpRecordWrittenAfterEnd(OpRecord opRecord) {
+        txnStore.deleteOps(List.of(opRecord)).exceptionally(err -> {
+            log.warn().attr("segment", segmentName).attr("txnId", opRecord.txnId()).exception(err)
+                    .log("Deleting the operation record of a refused append failed");
+            return null;
+        });
     }
 
     private void appendToLedger(ByteBuf buffer, CompletableFuture<Position> result, PublishContext context) {
@@ -1357,7 +1403,26 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
         return persistAborted
                 .thenCompose(__ -> persistWatermarkIfAdvanced())
-                .thenCompose(__ -> txnStore.deleteWriteOpsForSegmentAndTxn(segmentName, txnIdKey));
+                .thenCompose(__ -> deleteKnownOpRecords(txnIdKey, entry));
+    }
+
+    /**
+     * Not the op records of another owner of the segment, see the class description. A record that isn't there as
+     * expected isn't an error, and nothing is retried: it is gone, or it isn't the one of this buffer.
+     */
+    private CompletableFuture<Void> deleteKnownOpRecords(String txnIdKey, TxnEntry entry) {
+        List<OpRecord> opRecords;
+        synchronized (lock) {
+            opRecords = List.copyOf(entry.opRecords);
+        }
+        return txnStore.deleteOpsAtVersion(opRecords).thenAccept(notFound -> {
+            if (notFound > 0) {
+                log.warn().attr("segment", segmentName).attr("txnId", txnIdKey).attr("notFound", notFound)
+                        .attr("records", opRecords.size())
+                        .log("Operation records of a transaction were deleted by someone else."
+                                + " Another broker may own the segment too, or have owned it until just now");
+            }
+        });
     }
 
     /**
@@ -1781,6 +1846,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     private static final class TxnEntry {
         TxnState state;
+        /**
+         * The op records to delete with the outcome: those that the recovery found, and those that this buffer wrote
+         * while the txn was open. Guarded by {@link #lock}, and not changed once the txn has ended.
+         */
+        final List<OpRecord> opRecords = new ArrayList<>();
         /** Whether an op record of the txn is known to be stored on this segment. */
         boolean opStored;
         /** Whether the header was read again after an op record was written (see {@link #checkEndAfterFirstOp}). */

@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -193,16 +194,6 @@ public class TxnMetadataStore {
     }
 
     /**
-     * Delete every {@code /txn/op} write record for {@code (segment, txnId)} — used by the TB once
-     * an event tells it the txn is terminal. Path extraction follows the layout in
-     * {@link TxnPaths#txnIdFromOpPath}. Best-effort: tolerates concurrent deletions via
-     * {@link MetadataStore#deleteIfExists}.
-     */
-    public CompletableFuture<Void> deleteWriteOpsForSegmentAndTxn(String segment, String txnId) {
-        return scanAndDeleteOpsForTxn(txnId, collector -> listWritesBySegment(segment, collector));
-    }
-
-    /**
      * Delete every {@code /txn/op} write record for {@code segment}, of any txn — used when the segment is
      * deleted: the TB deletes them as it applies the txns' outcomes, which it never does for a txn still
      * open by then. Best-effort, see {@link #deleteOps}.
@@ -216,8 +207,9 @@ public class TxnMetadataStore {
 
     /**
      * Delete every {@code /txn/op} ack record for {@code (segment, subscription, txnId)} — used by
-     * the PendingAckStore once an event tells it the txn is terminal. Same path-extraction +
-     * best-effort semantics as {@link #deleteWriteOpsForSegmentAndTxn}.
+     * the PendingAckStore once an event tells it the txn is terminal. Path extraction follows the layout in
+     * {@link TxnPaths#txnIdFromOpPath}. Best-effort: tolerates concurrent deletions via
+     * {@link MetadataStore#deleteIfExists}.
      */
     public CompletableFuture<Void> deleteAckOpsForSegmentSubscriptionAndTxn(String segment, String subscription,
                                                                             String txnId) {
@@ -257,6 +249,15 @@ public class TxnMetadataStore {
      * its path since, for another op of the same txn.
      */
     public CompletableFuture<Void> deleteOps(List<OpRecord> ops) {
+        return deleteOpsAtVersion(ops).thenApply(__ -> null);
+    }
+
+    /**
+     * As {@link #deleteOps}, and returns how many records weren't there anymore at the version given. Whether there is
+     * another one at the path isn't known: Oxia reports a version conflict in both cases.
+     */
+    public CompletableFuture<Integer> deleteOpsAtVersion(List<OpRecord> ops) {
+        AtomicInteger notFound = new AtomicInteger();
         List<CompletableFuture<Void>> deletes = new ArrayList<>(ops.size());
         for (OpRecord op : ops) {
             deletes.add(store.delete(op.path(), Optional.of(op.version()), Set.of(new Option.PartitionKey(op.txnId())))
@@ -264,12 +265,13 @@ public class TxnMetadataStore {
                         Throwable cause = FutureUtil.unwrapCompletionException(ex);
                         if (cause instanceof MetadataStoreException.NotFoundException
                                 || cause instanceof MetadataStoreException.BadVersionException) {
+                            notFound.incrementAndGet();
                             return null;
                         }
                         throw FutureUtil.wrapToCompletionException(cause);
                     }));
         }
-        return FutureUtil.waitForAll(deletes);
+        return FutureUtil.waitForAll(deletes).thenApply(__ -> notFound.get());
     }
 
     /** Stream all ack ops targeting {@code segment}, of any subscription. */
