@@ -145,7 +145,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     /** A txn with more op records is stored alone. */
     @VisibleForTesting
     static final int MAX_OP_RECORDS_DELETED_TOGETHER = 1_000;
-    /** The pause before a failed outcome is stored again. It doubles with each failure, up to the maximum. */
+    /**
+     * The pause before failed outcomes are stored again. There is one pause for all that failed. It doubles with each
+     * failure of the one that has failed most often, up to the maximum. Outcomes that haven't failed don't wait.
+     */
     private static final Duration FIRST_STORE_RETRY = Duration.ofSeconds(1);
     private static final Duration MAX_STORE_RETRY = Duration.ofMinutes(1);
 
@@ -1228,7 +1231,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }).whenComplete((__, err) -> {
             boolean again;
             synchronized (lock) {
-                again = entry.eventDuringRead && entry.state == TxnState.OPEN && !closed;
+                // Also after a close: the topic goes on with this buffer if its delete fails, without further events
+                again = entry.eventDuringRead && entry.state == TxnState.OPEN;
                 entry.eventDuringRead = false;
                 entry.readForEvent = again;
             }
@@ -1370,7 +1374,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     /**
      * Runs the update after the ones enqueued before it. Not to be called with {@link #lock} held: without an
-     * earlier update in progress, the update starts before this returns, and it calls the topic.
+     * earlier update in progress, the update starts before this returns, and it calls the metadata store.
      */
     private void enqueueStateUpdate(Supplier<CompletableFuture<Void>> update, Consumer<Throwable> onFailure) {
         CompletableFuture<Void> lockReleased = new CompletableFuture<>();
@@ -1435,8 +1439,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 }
                 advancedTo = recomputeMaxReadPositionLocked();
             } else if (newState == TxnState.ABORTED) {
-                // Idempotent path — header re-confirms ABORTED. Make sure the in-memory set holds
-                // it (e.g. after an in-memory rebuild that lost the set).
+                // Recovery found the abort and added it already, without an apply that stores it. This is the one.
                 addAbortToStoreLocked(txnIdKey, 1);
             }
             // Drop the now-terminal entry so the cache stays bounded by the open-txn count rather
@@ -1506,22 +1509,23 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     }
 
     /**
-     * A turn that stores the outcomes of several txns: their aborted records, the watermark once, and then deletes their
-     * op records. For each txn, the op records go last, since recovery finds an outcome that isn't stored only through
-     * them. The watermark may be above an abort that isn't stored yet, for the same reason. It is above all outcomes of
-     * the turn, or needs no update, since they were applied before.
+     * A turn: stores the outcomes of several txns. It stores their aborted records, then the watermark once, and then
+     * deletes their op records. For each txn, the op records go last, since recovery finds an outcome that isn't stored
+     * only through them. The watermark may be above an abort that isn't stored yet, for the same reason. It's stored if
+     * the applied outcomes have moved it forward: not while an earlier txn is open, for example.
      *
      * <p>The outcomes that couldn't be stored are kept, and stored again after a pause; the others go on. Only after a
-     * version conflict of the watermark, which another owner of the segment can have caused, the op records of all
-     * outcomes of the turn are left to the next load of the segment.
+     * version conflict of the watermark, the op records of all outcomes of the turn are left to the next load of the
+     * segment. Another owner of the segment can have caused it, or an earlier write of this buffer that was stored but
+     * reported as failed.
      */
     private CompletableFuture<Void> storeOutcomes() {
         List<EndedTxn> turn = takeOutcomesToStore();
-        Set<EndedTxn> failed = ConcurrentHashMap.newKeySet();
+        Map<EndedTxn, Throwable> failed = new ConcurrentHashMap<>();
         return FutureUtil.supplySafely(() -> forEachOutcome(turn, failed, this::storeAbortedRecord))
                 .thenCompose(__ -> turn.isEmpty()
                         ? CompletableFuture.completedFuture(null) : persistWatermarkIfAdvanced())
-                .thenCompose(__ -> forEachOutcome(turn.stream().filter(ended -> !failed.contains(ended)).toList(),
+                .thenCompose(__ -> forEachOutcome(turn.stream().filter(ended -> !failed.containsKey(ended)).toList(),
                         failed, this::deleteKnownOpRecords))
                 .handle((__, err) -> {
                     outcomesStored(turn, failed, err);
@@ -1557,30 +1561,33 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     }
 
     /** Runs the step for each of the txns, whether it fails for others or not, and adds those that failed. */
-    private CompletableFuture<Void> forEachOutcome(List<EndedTxn> txns, Set<EndedTxn> failed,
+    private CompletableFuture<Void> forEachOutcome(List<EndedTxn> txns, Map<EndedTxn, Throwable> failed,
                                                    Function<EndedTxn, CompletableFuture<Void>> step) {
         List<CompletableFuture<Void>> steps = new ArrayList<>(txns.size());
         for (EndedTxn ended : txns) {
             steps.add(FutureUtil.supplySafely(() -> step.apply(ended)).exceptionally(err -> {
-                log.warn().attr("segment", segmentName).attr("txnId", ended.txnIdKey).exception(err)
-                        .log("Storing the outcome of a transaction failed; will retry");
-                failed.add(ended);
+                failed.put(ended, err);
                 return null;
             }));
         }
         return FutureUtil.waitForAll(steps);
     }
 
-    private void outcomesStored(List<EndedTxn> turn, Set<EndedTxn> failed, Throwable err) {
-        Collection<EndedTxn> again = failed;
-        if (err != null) {
-            boolean conflict = FutureUtil.unwrapCompletionException(err)
-                    instanceof MetadataStoreException.BadVersionException;
-            again = conflict ? List.of() : turn;
+    private void outcomesStored(List<EndedTxn> turn, Map<EndedTxn, Throwable> failed, Throwable err) {
+        boolean conflict = FutureUtil.unwrapCompletionException(err)
+                instanceof MetadataStoreException.BadVersionException;
+        Collection<EndedTxn> again = err == null ? failed.keySet() : conflict ? List.of() : turn;
+        if (conflict) {
             log.warn().attr("segment", segmentName).attr("transactions", turn.size()).exception(err)
-                    .log(conflict ? "Storing the watermark found another version. The operation records of the"
-                            + " transactions stay until the next load of the segment"
-                            : "Storing the outcomes of transactions failed; will retry");
+                    .log("The watermark has another version than expected. The operation records of the transactions"
+                            + " that ended stay until the next load of the segment");
+        } else if (!again.isEmpty()) {
+            Map.Entry<EndedTxn, Throwable> first = failed.isEmpty() ? null : failed.entrySet().iterator().next();
+            log.warn().attr("segment", segmentName).attr("transactions", turn.size()).attr("failed", again.size())
+                    .attr("txnId", err != null ? null : first.getKey().txnIdKey)
+                    .exception(err != null ? err : first.getValue())
+                    .log("Storing the outcomes of transactions failed. They are stored again after a pause,"
+                            + " or by the next load of the segment");
         }
         boolean next;
         synchronized (lock) {
@@ -1729,7 +1736,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             expectedVersion = watermarkVersion;
         }
         Optional<Long> expected = Optional.of(expectedVersion);
-        return txnStore.casSegmentWatermark(segmentName, toWrite, expected)
+        return FutureUtil.supplySafely(() -> txnStore.casSegmentWatermark(segmentName, toWrite, expected))
                 .thenAccept(stat -> {
                     synchronized (lock) {
                         watermark = toWrite;
@@ -1740,10 +1747,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     Throwable cause = FutureUtil.unwrapCompletionException(ex);
                     if (cause instanceof MetadataStoreException.BadVersionException) {
                         // Our in-memory version is stale (a concurrent writer moved the record).
-                        // Re-read so the next enqueued apply CASes against the current version
-                        // instead of looping on the stale one. Still propagate this failure so the
-                        // caller logs+retries; the retry now has a fresh version to work with.
-                        return txnStore.getSegmentWatermark(segmentName).thenAccept(opt -> {
+                        // Re-read so the next enqueued update CASes against the current version
+                        // instead of looping on the stale one. Still propagate this failure: the
+                        // caller doesn't delete op records then, see storeOutcomes.
+                        var stored = FutureUtil.supplySafely(() -> txnStore.getSegmentWatermark(segmentName));
+                        return stored.thenAccept(opt -> {
                             synchronized (lock) {
                                 if (opt.isPresent()) {
                                     watermark = opt.get().value();
@@ -1876,7 +1884,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         // Persist the new watermark if it advanced as a result of the non-txn append.
         enqueueStateUpdate(this::persistWatermarkIfAdvanced,
                 err -> log.warn().attr("segment", segmentName).exception(err)
-                        .log("Watermark persist on normal publish failed; will retry"));
+                        .log("Watermark persist on normal publish failed; the next update of the state stores it"));
         // Ignored by the topic when the position is above maxReadPosition, so it comes after the recomputation
         topic.updateLastDispatchablePosition(position);
     }

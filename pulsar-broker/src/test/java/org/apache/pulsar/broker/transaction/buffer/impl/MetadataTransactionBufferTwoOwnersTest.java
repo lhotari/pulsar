@@ -229,6 +229,8 @@ public class MetadataTransactionBufferTwoOwnersTest extends MockedBookKeeperTest
         release.complete(null);
         // By its load, and after the conflict with the watermark of the new owner. It stops there.
         verify(previousStore, timeout(10_000).times(2)).getSegmentWatermark(SEGMENT);
+        // Waits for the end of the update
+        previous.clearSnapshotAndClose().get(10, TimeUnit.SECONDS);
         verify(previousStore, never()).deleteOpsAtVersion(any());
         assertThat(txnStore.getAbortedTxn(SEGMENT, TXN_KEY).get().orElseThrow().value()).isEqualTo(stored);
         assertThat(newOwner.isTxnAborted(TXN, ofPrevious)).as("hidden").isTrue();

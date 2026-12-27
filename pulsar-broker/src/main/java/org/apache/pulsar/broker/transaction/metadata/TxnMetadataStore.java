@@ -260,7 +260,9 @@ public class TxnMetadataStore {
         AtomicInteger notFound = new AtomicInteger();
         List<CompletableFuture<Void>> deletes = new ArrayList<>(ops.size());
         for (OpRecord op : ops) {
-            deletes.add(store.delete(op.path(), Optional.of(op.version()), Set.of(new Option.PartitionKey(op.txnId())))
+            // Safely, so that the result waits for the deletes before this one also if it throws
+            deletes.add(FutureUtil.supplySafely(() -> store.delete(op.path(), Optional.of(op.version()),
+                    Set.of(new Option.PartitionKey(op.txnId()))))
                     .exceptionally(ex -> {
                         Throwable cause = FutureUtil.unwrapCompletionException(ex);
                         if (cause instanceof MetadataStoreException.NotFoundException
