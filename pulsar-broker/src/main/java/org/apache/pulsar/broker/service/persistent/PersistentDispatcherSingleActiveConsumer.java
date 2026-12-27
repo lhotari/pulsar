@@ -406,7 +406,18 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     @Override
     public void redeliverUnacknowledgedMessages(Consumer consumer, List<Position> positions) {
         // We cannot redeliver single messages to single consumers to preserve ordering.
-        redeliverUnacknowledgedMessages(consumer, DEFAULT_CONSUMER_EPOCH);
+        if (consumer != null) {
+            redeliverUnacknowledgedMessages(consumer, DEFAULT_CONSUMER_EPOCH);
+            return;
+        }
+        // The broker itself asks for the redelivery, after the abort of a transaction. Without an active consumer there
+        // is nothing to do: the next one starts from the first unacknowledged message.
+        executor.execute(() -> {
+            Consumer activeConsumer = getActiveConsumer();
+            if (activeConsumer != null) {
+                internalRedeliverUnacknowledgedMessages(activeConsumer, DEFAULT_CONSUMER_EPOCH);
+            }
+        });
     }
 
     @VisibleForTesting

@@ -2056,12 +2056,8 @@ public class PersistentSubscription extends AbstractSubscription {
         if (TxnAction.COMMIT.getValue() == txnAction) {
             return pendingAckHandle.commitTxn(txnID, Collections.emptyMap(), lowWaterMark);
         } else if (TxnAction.ABORT.getValue() == txnAction) {
-            Consumer redeliverConsumer = null;
-            if (getDispatcher() instanceof PersistentDispatcherSingleActiveConsumer) {
-                redeliverConsumer = ((PersistentDispatcherSingleActiveConsumer)
-                        getDispatcher()).getActiveConsumer();
-            }
-            return pendingAckHandle.abortTxn(txnID, redeliverConsumer, lowWaterMark);
+            // The dispatcher finds the active consumer itself, since it can change before the redelivery runs
+            return pendingAckHandle.abortTxn(txnID, null, lowWaterMark);
         } else {
             return FutureUtil.failedFuture(new NotAllowedException("Unsupported txnAction " + txnAction));
         }
