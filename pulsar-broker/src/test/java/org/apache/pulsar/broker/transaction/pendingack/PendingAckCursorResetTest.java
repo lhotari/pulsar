@@ -34,10 +34,12 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
@@ -84,6 +86,8 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
 
     @BeforeClass(alwaysRun = true)
     protected void setup() throws Exception {
+        // Some tests hold the answers to the next writes. This keeps other cursors from writing meanwhile.
+        conf.setManagedLedgerCursorPositionFlushSeconds(3600);
         setUpBase(1, NUM_PARTITIONS, NAMESPACE1 + "/test", 0);
     }
 
@@ -495,6 +499,81 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
         assertEquals(receive(topic), List.of("m-0", "m-1", "m-2", "m-3"));
     }
 
+    /**
+     * The cursor has got the ack of the commit before the reset, but the executor, which other subscriptions use too,
+     * ends the commit only afterwards. The reset must deliver the messages again.
+     */
+    @Test(timeOut = 60000)
+    public void testResetBeforeExecutorEndsCommit() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/reset-before-end-of-commit");
+        var builder = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS).isAckReceiptEnabled(true);
+        @Cleanup
+        Consumer<String> consumer = builder.subscribe();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(true)
+                .batchingMaxMessages(2).batchingMaxPublishDelay(1, TimeUnit.MINUTES).create();
+        PersistentSubscription subscription = getSubscription(topic, "sub");
+        ManagedCursorImpl cursor = (ManagedCursorImpl) subscription.getCursor();
+        PendingAckHandleImpl handle = (PendingAckHandleImpl) subscription.getPendingAckHandle();
+        // Each ack is written at once
+        cursor.setThrottleMarkDelete(0);
+        producer.send("m-0");
+        MessageId first = consumer.receive(10, TimeUnit.SECONDS).getMessageId();
+        // Opens the ledger of the cursor
+        consumer.acknowledge(first);
+        producer.send("m-1");
+        producer.sendAsync("m-2");
+        producer.sendAsync("m-3");
+        producer.flush();
+        Transaction txn = getTxn();
+        // The cursor writes the ack of m-1. For the part of the batch alone, it would write nothing.
+        consumer.acknowledgeAsync(consumer.receive(10, TimeUnit.SECONDS).getMessageId(), txn)
+                .get(10, TimeUnit.SECONDS);
+        MessageIdAdv batch = (MessageIdAdv) consumer.receive(10, TimeUnit.SECONDS).getMessageId();
+        assertEquals(batch.getBatchSize(), 2);
+        consumer.acknowledgeAsync(batch, txn).get(10, TimeUnit.SECONDS);
+        consumer.close();
+
+        long beforeCommit = cursor.getCursorLedgerLastEntry();
+        assertThat(beforeCommit).isNotNegative();
+        var bookKeeper = pulsarTestContexts.get(0).getMockBookKeeper();
+        // The mark of the commit is answered at once, the cursor's writes of the ack and of the reset only later
+        bookKeeper.addEntryResponseGate().complete(null);
+        var ackStored = bookKeeper.addEntryResponseGate();
+        var resetStored = bookKeeper.addEntryResponseGate();
+        var releaseExecutor = new CompletableFuture<Void>();
+        try {
+            // Not through the coordinator, whose log would use the gates
+            var commit = handle.commitTxn(txn.getTxnID(), Map.of(), 0);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .until(() -> cursor.getCursorLedgerLastEntry() == beforeCommit + 1);
+            var reset = subscription.resetCursor(getPosition(first));
+            Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .until(() -> cursor.getCursorLedgerLastEntry() == beforeCommit + 2);
+            var beforeReset = handle.getIndividualAckPositions();
+            handle.getInternalPinnedExecutor().execute(releaseExecutor::join);
+            ackStored.complete(null);
+            resetStored.complete(null);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .until(() -> handle.getIndividualAckPositions() != beforeReset);
+            assertThat(commit).isNotDone();
+            releaseExecutor.complete(null);
+            commit.get(10, TimeUnit.SECONDS);
+            reset.get(10, TimeUnit.SECONDS);
+        } finally {
+            ackStored.complete(null);
+            resetStored.complete(null);
+            releaseExecutor.complete(null);
+        }
+
+        assertThat(receive(topic)).containsExactly("m-0", "m-1", "m-2", "m-3");
+        // Ends the transaction in the coordinator, and the repeated commit doesn't undo the reset
+        txn.commit().get(10, TimeUnit.SECONDS);
+        assertThat(receive(topic)).containsExactly("m-0", "m-1", "m-2", "m-3");
+    }
+
     private static Position getPosition(MessageId messageId) {
         MessageIdAdv id = (MessageIdAdv) messageId;
         return PositionFactory.create(id.getLedgerId(), id.getEntryId());
@@ -677,11 +756,15 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
             assertTrue(subscription.getCursor().isMessageDeleted(position));
             consumer.close();
 
+            AtomicBoolean resetDone = new AtomicBoolean();
             PendingAckHandle resettingHandle = mock(PendingAckHandle.class, delegatesTo(handle));
             doAnswer(invocation -> {
-                // Only these steps of the reset can run here: it also needs the thread that waits for the commit
-                subscription.getCursor().resetCursor(position);
-                handle.rebuildIndividualAckPositionsAfterReset();
+                // Once, since the commit acknowledges again after the reset
+                if (resetDone.compareAndSet(false, true)) {
+                    // Only these steps of the reset can run here: it also needs the thread that waits for the commit
+                    subscription.getCursor().resetCursor(position);
+                    handle.rebuildIndividualAckPositionsAfterReset();
+                }
                 handle.clearIndividualPosition(invocation.getArgument(0));
                 return null;
             }).when(resettingHandle).clearIndividualPosition(any());
@@ -693,6 +776,9 @@ public class PendingAckCursorResetTest extends TransactionTestBase {
             }
 
             assertFalse(subscription.getCursor().isMessageDeleted(position));
+            long[] ackSet = subscription.getCursor().getBatchPositionAckSet(position);
+            assertNotNull(ackSet, "The cursor must have the ack of the committed transaction after the reset");
+            assertEquals(ackSet[0] & 0b11, 0b10);
             Position pending = handle.getPositionInPendingAck(position);
             assertNotNull(pending, "The ack of the open transaction must still be pending");
             assertEquals(AckSetStateUtil.getAckSetArrayOrNull(pending)[0] & 0b10, 0);

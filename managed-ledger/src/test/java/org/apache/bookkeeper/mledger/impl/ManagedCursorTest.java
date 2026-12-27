@@ -3852,6 +3852,45 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertEquals(cursor.getMarkDeletedPosition(), p1);
     }
 
+    @DataProvider
+    public Object[][] batchIndexAcks() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /** The commit of a transaction can acknowledge the same entries again, when their ledger is deleted already. */
+    @Test(timeOut = 20000, dataProvider = "batchIndexAcks")
+    void testDeleteAgainAfterLedgerIsDeleted(boolean batchIndexAcks) throws Exception {
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(2)
+                .setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
+        config.setDeletionAtBatchIndexLevelEnabled(batchIndexAcks);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry("entry".getBytes()));
+        }
+        Position whole = positions.get(0);
+        Position batch = positions.get(1);
+        cursor.delete(List.of(whole, batch));
+        // Leaves a hole, so that the cursor also has individually deleted entries
+        cursor.delete(positions.get(3));
+        Awaitility.await().untilAsserted(() -> {
+            CompletableFuture<Void> trimmed = new CompletableFuture<>();
+            ledger.trimConsumedLedgersInBackground(trimmed);
+            trimmed.get(5, TimeUnit.SECONDS);
+            assertThat(ledger.getLedgersInfo()).doesNotContainKey(whole.getLedgerId());
+        });
+        Position markDeleted = cursor.getMarkDeletedPosition();
+        long consumed = cursor.getMessagesConsumedCounter();
+
+        cursor.delete(List.of(whole, AckSetStateUtil.createPositionWithAckSet(batch.getLedgerId(), batch.getEntryId(),
+                new long[] {0b10})));
+        assertEquals(cursor.getMarkDeletedPosition(), markDeleted);
+        assertEquals(cursor.getMessagesConsumedCounter(), consumed);
+        assertEquals(cursor.getNumberOfEntriesInBacklog(true), 2);
+        assertNull(cursor.getBatchPositionAckSet(batch));
+    }
+
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testSkipEntries(boolean useOpenRangeSet) throws Exception {
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", defaultConfig()
