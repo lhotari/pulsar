@@ -180,8 +180,8 @@ public final class BatchingPolicy {
          * Whether to flush partial batches at the same moments as the other producers of the client that enable this
          * and use the same {@link #maxPublishDelay}. Default is {@code false}.
          *
-         * <p>The batches that go to one broker connection then share network writes. This saves CPU in the client, the
-         * brokers and the bookies when many producers send few messages each.
+         * <p>The batches that go to one broker connection then share network writes. This saves CPU mainly in the
+         * client, when many producers send few messages each.
          *
          * <p>{@link #maxPublishDelay} stays the longest wait while the producer is ready to publish, but messages often
          * wait less. Batches can therefore be smaller, which can cost more than it saves when few producers send over a
