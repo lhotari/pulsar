@@ -1248,6 +1248,57 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    /** The first message for a segment is handed over by the dispatch executor, a later one by the caller. */
+    @DataProvider(name = "errorsWhileBuilding")
+    public static Object[][] errorsWhileBuilding() {
+        return new Object[][] {{true, 0}, {true, 30_000}, {false, 0}, {false, 30_000}};
+    }
+
+    @Test(dataProvider = "errorsWhileBuilding")
+    public void anErrorWhileAMessageIsBuiltFailsOnlyItsSend(boolean firstMessage, long sendTimeoutMs) {
+        create(L1, sendTimeoutMs);
+        if (!firstMessage) {
+            send(KEY_B, "a");
+            completeAll();
+            sent.clear();
+        }
+        Error error = new AssertionError("injected");
+        whileBuilding = () -> {
+            throw error;
+        };
+        var b = send(KEY_B, "b");
+        assertThat(b).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
+                .havingCause().isInstanceOf(org.apache.pulsar.client.api.v5.PulsarClientException.class)
+                .withCause(error);
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(sendTimeouts).allMatch(TestTimeout::isCancelled);
+
+        var c = send(KEY_B, "c");
+        assertThat(values(2)).containsExactly("c");
+        completeAll();
+        assertThat(c).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
+    @Test
+    public void anErrorWhileAMessageIsBuiltLetsTheMessagesBehindItGo() {
+        create(L1, 0);
+        dispatchExecutor.paused = true;
+        var a = send(KEY_B, "a");
+        var b = send(KEY_B, "b");
+        whileBuilding = () -> {
+            throw new AssertionError("injected");
+        };
+        dispatchExecutor.paused = false;
+        dispatchExecutor.runAll();
+        assertThat(a).isCompletedExceptionally();
+        assertThat(values(2)).containsExactly("b");
+        completeAll();
+        assertThat(b).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
     @Test
     public void aSequenceIdCoveredByAnEarlierFailureDoesNotFailTheOneSentAgain() {
         create(L1, 1000);
