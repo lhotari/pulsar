@@ -179,6 +179,23 @@ public class ScenarioFilesTest {
     }
 
     @Test
+    public void theTransactionalSendsScenarioRunsOnOxiaWithTheTransactionCoordinator() {
+        ObjectNode resolved = resolve(SCENARIOS.resolve("iot-scalable-telemetry-transactional-sends.yaml"),
+                List.of());
+        ClusterSettings cluster = ClusterSettings.read(loader.mapper(), resolved.path("cluster"));
+        assertThat(cluster.oxiaImage()).isEqualTo(ClusterSettings.DEFAULT_OXIA_IMAGE);
+        assertThat(cluster.brokers().env()).containsEntry("transactionCoordinatorEnabled", "true");
+        JsonNode workload = loader.select(resolved, "workloads.iotTelemetry");
+        JsonNode producer = workload.at("/gateways/producer");
+        assertThat(producer.at("/transactions/mode").asText()).isEqualTo("transaction");
+        // One transaction for each gateway at a time
+        assertThat(producer.path("sendThreads").asInt()).isEqualTo(workload.at("/gateways/count").asInt());
+        assertThat(workload.at("/applications/acknowledgmentBatch").isMissingNode()).isTrue();
+        assertThat(workload.at("/applications/podsPerApplication").asInt())
+                .isEqualTo(workload.at("/topics/scalable/initialSegments").asInt());
+    }
+
+    @Test
     public void theMemoryConfigurationsSetTheirOwnMemory() {
         // The configuration that a scenario extends last sets the memory, over the default of iot-telemetry-base.yaml
         String defaultMemory = brokerMemory(resolve(SCENARIOS.resolve("iot-telemetry.yaml"), List.of()));
@@ -284,7 +301,7 @@ public class ScenarioFilesTest {
     }
 
     @Test
-    public void onlyTheScalableMaxRateScenariosAndTheirControlsSendFromSeveralThreads() throws IOException {
+    public void onlyTheScalableMaxRateAndTransactionalSendsScenariosSendFromSeveralThreads() throws IOException {
         Map<String, Integer> several = new TreeMap<>();
         try (Stream<Path> files = Files.list(SCENARIOS)) {
             for (Path file : files.filter(path -> path.toString().endsWith(".yaml")).toList()) {
@@ -298,7 +315,8 @@ public class ScenarioFilesTest {
         assertThat(several).containsOnly(entry("iot-scalable-telemetry-max-rate.yaml", 4),
                 entry("iot-scalable-telemetry-max-rate-control.yaml", 4),
                 entry("iot-scalable-telemetry-stream-max-rate.yaml", 4),
-                entry("iot-scalable-telemetry-stream-max-rate-control.yaml", 4));
+                entry("iot-scalable-telemetry-stream-max-rate-control.yaml", 4),
+                entry("iot-scalable-telemetry-transactional-sends.yaml", 64));
     }
 
     @Test

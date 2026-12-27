@@ -249,6 +249,7 @@ workloads:
         precreate: false       # open every producer before the first message
         precreateConcurrency: 32  # with precreate, producers created at the same time, in a random order
         sendThreads: 1         # threads that generate and send the messages, for all the gateways together
+        # transactions:        # send in transactions, see "Sending in transactions"
         # batchingMaxPublishDelayMillis: 10  # how long a batch waits for more messages; the client's default is 1 ms
         # memoryLimitMb: 64    # with clientCount, each client's memory limit; 64 is the client's default
         # keyRouting: segmentRanges  # with topics.partitions, route the keys as a scalable topic does
@@ -578,6 +579,65 @@ on and off. The launcher checks the setting by the name `transactionCoordinatorE
   of the transactions: with the transaction coordinator on, the broker also stores a segment's watermark after
   publishes, one write for each published entry or for several at once, in the `plain` control too.
 - `behaviors.podRestarts` isn't supported: a restarted pod would receive its uncommitted messages again.
+
+### Sending in transactions
+
+`gateways.producer.transactions` makes the gateways send groups of messages, in transactions or without them.
+[`iot-scalable-telemetry-transactional-sends.yaml`](../iot-scalable-telemetry-transactional-sends.yaml) uses it, on
+Oxia:
+
+```yaml
+gateways:
+  count: 64
+  producer:
+    sendThreads: 64            # the most transactions at the same time
+    transactions:
+      mode: transaction        # or plain, the same messages and waits without a transaction
+      messages: 10             # of a transaction
+      sameDevice: false        # true: all of one device, and so of one segment; false by default
+      abortEvery: 0            # n: abort every nth transaction once, then commit the same messages; 0 by default
+      timeoutSeconds: 60       # the longest from creating a transaction to its end; 60 by default
+```
+
+A sending thread creates a transaction, sends its messages one after another with the client's blocking `send()`, commits,
+and then starts the next one. An application that sends asynchronously lets the client put a transaction's messages into
+fewer entries, which costs less; the scenario doesn't have that.
+
+**`sameDevice` changes how many segments a transaction has, so report both.** 10 messages of one device go to one segment.
+10 of different devices go to 7.6 of the 16 segments on average.
+
+```bash
+S=tests/performance/scenarios/iot-scalable-telemetry-transactional-sends.yaml
+T=workloads.iotTelemetry.gateways.producer.transactions
+./gradlew :tests:performance:launcher:run --args="--scenario $S --set $T.sameDevice=true"
+./gradlew :tests:performance:launcher:run --args="--scenario $S --set $T.sameDevice=true --set $T.mode=plain"
+```
+
+For the most transactions per second, set `rate=0`, `warmup.seconds=0` and the numbers of messages, `warmup.messages` and
+`measurement.messages`. The number of threads limits it too: 64 threads can't reach more than 640 per second when a
+transaction takes 100 ms.
+
+- `rate` and the numbers of messages count the committed messages. An aborted transaction comes on top.
+- After its last transaction, the workload ends each segment with a marker, sent without a transaction. An application is
+  finished when it has the marker of every segment. The run fails when it then misses a message or has one twice, out of
+  order or of an aborted transaction.
+- **A duplicate fails the run although Pulsar may deliver a message again,** for example after a lost connection. The
+  application's summary says how many of a device's latest messages were redelivered.
+- The applications don't notice a message that they receive before its transaction is committed.
+- A transaction that fails or takes longer than `timeoutSeconds` fails the run. A commit isn't repeated: without an answer,
+  its outcome is unknown. Closing the clients isn't limited by it.
+- `gateways-summary.json` has the section `transactions`. `committed`, `aborted`, `sentMessages` and `segments`, the sum of
+  the different segments of each transaction, include the warmup. The latencies are the measured transactions' without the
+  aborted ones: `createMillis`, `commitMillis`, `groupMillis` from the creation to the end of the commit, and
+  `scheduledMillis` from when the transaction was due, which only a rate gives. The gateways' latency is that of each
+  message's send.
+- `metadata-operations.csv` has the brokers' puts and deletes in the metadata store. The brokers write a record for the
+  messages of a transaction and delete it after the end, so deletes per transaction show how many there were. They can't
+  show that none is left.
+- The clients connect to the transaction coordinators in both modes, so the broker needs `transactionCoordinatorEnabled:
+  "true"`.
+- It needs one topic with a fixed number of segments and `stream` consumers, and doesn't support
+  `applications.acknowledgmentBatch` and `behaviors.podRestarts`.
 
 ### Running with splits
 

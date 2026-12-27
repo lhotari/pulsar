@@ -139,6 +139,9 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
             long finishedNanos = System.nanoTime();
             long elapsedNanos = finishedNanos - startedNanos;
             long measurementElapsedNanos = finishedNanos - measurementStartedNanos;
+            if (senders.transactionStats() != null) {
+                senders.endSegments();
+            }
             sendLatency.close();
             writeState(senders.deviceSequences());
             if (scenario.handsOverFinalSequences()) {
@@ -162,7 +165,10 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
                             + ",\n  \"messagesPerSecond\": "
                             + senders.measurementCompleted() * 1_000_000_000.0 / measurementElapsedNanos
                             + ",\n  \"measurementStartEpochMs\": " + measurementStartEpochMs
-                            + ",\n  \"measurementEndEpochMs\": " + measurementEndEpochMs + "\n}\n");
+                            + ",\n  \"measurementEndEpochMs\": " + measurementEndEpochMs
+                            + (senders.transactionStats() != null
+                                    ? ",\n  \"transactions\": " + senders.transactionStats().toJson() : "")
+                            + "\n}\n");
         } catch (Throwable e) {
             workFailure = e;
             throw e;
