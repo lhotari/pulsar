@@ -33,6 +33,7 @@ import org.apache.pulsar.client.api.v5.StreamConsumerBuilder;
 import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 
 /**
  * V5 PulsarClient implementation that wraps the v4 PulsarClientImpl for
@@ -118,7 +119,7 @@ final class PulsarClientV5 implements PulsarClient {
         if (transactionTimeout != null) {
             builder.withTransactionTimeout(transactionTimeout.toMillis(), TimeUnit.MILLISECONDS);
         }
-        return builder.build().thenApply(v4Txn -> (Transaction) new TransactionV5(v4Txn))
+        return builder.build().thenApply(v4Txn -> (Transaction) new TransactionV5((TransactionImpl) v4Txn))
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
 
