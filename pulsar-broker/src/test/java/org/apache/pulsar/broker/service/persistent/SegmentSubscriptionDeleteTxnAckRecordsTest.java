@@ -137,6 +137,44 @@ public class SegmentSubscriptionDeleteTxnAckRecordsTest extends V5ClientBaseTest
         newTxn.abort();
     }
 
+    /** With the default flush interval. An earlier message that isn't acknowledged holds back the written position. */
+    @Test
+    public void testAckRecordsOfCommittedTransactionStayUntilTheirAcksAreWritten() throws Exception {
+        String topic = newScalableTopic(1);
+        String segment = singleSegment(topic);
+        assertThat(getPulsar().getConfig().getManagedLedgerCursorPositionFlushSeconds()).isEqualTo(60);
+        PulsarClient client = track(PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .transactionPolicy(TransactionPolicy.builder().timeout(Duration.ofMinutes(2)).build())
+                .build());
+        try (QueueConsumer<String> consumer = client.newQueueConsumer(Schema.string())
+                     .topic(topic)
+                     .subscriptionName("sub")
+                     .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                     .subscribe();
+             Producer<String> producer = client.newProducer(Schema.string()).topic(topic).create()) {
+            producer.newMessage().key("k").value("held").send();
+            producer.newMessage().key("k").value("acked").send();
+            Message<String> held = consumer.receive(Duration.ofSeconds(10));
+            Message<String> acked = consumer.receive(Duration.ofSeconds(10));
+            assertThat(List.of(held.value(), acked.value())).containsExactly("held", "acked");
+            Transaction txn = client.newTransaction();
+            consumer.acknowledge(acked.id(), txn);
+            Awaitility.await().untilAsserted(() -> assertThat(ackRecords(segment, "sub")).hasSize(1));
+            txn.commit();
+
+            Subscription subscription = getTopicReference(segment).orElseThrow().getSubscription("sub");
+            Awaitility.await().untilAsserted(() -> assertThat(subscription.getNumberOfEntriesInBacklog(false))
+                    .as("the ack is applied").isEqualTo(1));
+            Awaitility.await().during(2, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(ackRecords(segment, "sub")).as("record of the committed ack").hasSize(1));
+
+            consumer.acknowledge(held.id());
+            Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(ackRecords(segment, "sub")).isEmpty());
+        }
+    }
+
     /**
      * Publishes a message on {@code topic}, and acknowledges a message on {@code subscription} in {@code txn},
      * waiting until the subscription has recorded it.

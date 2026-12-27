@@ -155,17 +155,18 @@ public class V5FirstTransactionAckTest extends MockedPulsarServiceBaseTest {
         awaitPendingAcks(segment, firstId, new TxnID(firstId.getMostSigBits(), 1));
 
         later.commit();
-        awaitPendingAcks(segment, firstId);
+        // The record of its ack stays, since the cursor's position can't pass the message of the first transaction
+        awaitBacklog(segment, 1);
 
         SoftAssertions soft = new SoftAssertions();
         soft.assertThat(receiveAll(consumer)).as("delivered again while the transaction is open").isEmpty();
+        // Only now, because a wrong delete would come after the commit of the later transaction
+        soft.assertThat(pendingAcks(segment)).as("records").contains(firstId);
         first.commit();
-        awaitPendingAcks(segment);
+        awaitBacklog(segment, 0);
         consumer.close();
         // Loaded again, the subscription has only what is persisted
-        PersistentTopic loaded = (PersistentTopic) pulsar.getBrokerService().getTopic(segment, false)
-                .get(20, TimeUnit.SECONDS).orElseThrow();
-        loaded.close().get(20, TimeUnit.SECONDS);
+        topic(segment).close().get(20, TimeUnit.SECONDS);
         @Cleanup
         QueueConsumer<String> next = subscribe(client);
         soft.assertThat(receiveAll(next)).as("delivered again after the commit").isEmpty();
@@ -194,6 +195,16 @@ public class V5FirstTransactionAckTest extends MockedPulsarServiceBaseTest {
     private void awaitPendingAcks(String segment, TxnID... txnIds) {
         Awaitility.await().atMost(TIMEOUT).untilAsserted(() ->
                 assertThat(pendingAcks(segment)).containsExactlyInAnyOrder(txnIds));
+    }
+
+    private void awaitBacklog(String segment, int messages) {
+        Awaitility.await().atMost(TIMEOUT).untilAsserted(() -> assertThat(topic(segment).getSubscription(SUBSCRIPTION)
+                .getCursor().getNumberOfEntriesInBacklog(true)).isEqualTo(messages));
+    }
+
+    private PersistentTopic topic(String segment) throws Exception {
+        return (PersistentTopic) pulsar.getBrokerService().getTopic(segment, false).get(20, TimeUnit.SECONDS)
+                .orElseThrow();
     }
 
     private List<TxnID> pendingAcks(String segment) throws Exception {

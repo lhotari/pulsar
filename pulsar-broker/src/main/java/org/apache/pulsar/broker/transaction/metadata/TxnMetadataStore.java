@@ -212,17 +212,6 @@ public class TxnMetadataStore {
     }
 
     /**
-     * Delete every {@code /txn/op} ack record for {@code (segment, subscription, txnId)} — used by
-     * the PendingAckStore once an event tells it the txn is terminal. Same path-extraction +
-     * best-effort semantics as {@link #deleteWriteOpsForSegmentAndTxn}.
-     */
-    public CompletableFuture<Void> deleteAckOpsForSegmentSubscriptionAndTxn(String segment, String subscription,
-                                                                            String txnId) {
-        return scanAndDeleteOpsForTxn(txnId,
-                collector -> listAcksBySegmentSubscription(segment, subscription, collector));
-    }
-
-    /**
      * Collect every {@code /txn/op} ack record for {@code (segment, subscription)}, of any txn, for
      * {@link #deleteOps} — used when the subscription is deleted: the PendingAckStore deletes them as it applies the
      * txns' outcomes, which it never does for a txn still open by then. A snapshot: the records a subscription

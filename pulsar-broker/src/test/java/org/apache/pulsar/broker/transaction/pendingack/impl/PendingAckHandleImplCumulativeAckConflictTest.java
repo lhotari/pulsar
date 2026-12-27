@@ -270,7 +270,7 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
         assertThat(nextAck).isNotDone();
 
-        append.complete(null);
+        append.complete(new Stat("/txn/op/" + txn1Key + "-00000000000000000001", 0, 0, 0, false, false));
 
         firstAck.get(10, TimeUnit.SECONDS);
         nextAck.get(10, TimeUnit.SECONDS);

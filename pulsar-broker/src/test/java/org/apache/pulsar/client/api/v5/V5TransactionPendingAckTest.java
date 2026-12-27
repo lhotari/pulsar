@@ -80,6 +80,8 @@ public class V5TransactionPendingAckTest extends MockedPulsarServiceBaseTest {
         config.setTransactionCoordinatorEnabled(true);
         config.setTopicLevelPoliciesEnabled(false);
         config.setAcknowledgmentAtBatchIndexLevelEnabled(true);
+        // The records of a committed transaction's acks are deleted once the cursor has written the acks
+        config.setManagedLedgerCursorPositionFlushSeconds(1);
         super.internalSetup(config);
 
         admin.clusters().createCluster("test",
