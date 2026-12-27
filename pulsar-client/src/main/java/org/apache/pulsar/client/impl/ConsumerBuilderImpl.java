@@ -22,8 +22,10 @@ import static com.google.common.base.Preconditions.checkArgument;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -72,6 +74,13 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
     private ConsumerConfigurationData<T> conf;
     private final Schema<T> schema;
     private List<ConsumerInterceptor<T>> interceptorList;
+    /**
+     * Guards the topic names, to which a client thread adds the retry topic. Not the builder itself: an application
+     * can hold its monitor while it waits in {@link #subscribe()}. For the same reason, nothing that the application
+     * passed in is used under this lock.
+     */
+    @Getter(AccessLevel.NONE)
+    private final Object topicNamesLock = new Object();
 
     private static final long MIN_ACK_TIMEOUT_MILLIS = 1000;
     private static final long MIN_TICK_TIME_MILLIS = 100;
@@ -90,13 +99,13 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
 
     @Override
     public ConsumerBuilder<T> loadConf(Map<String, Object> config) {
-        this.conf = ConfigurationDataUtils.updateData(config, conf.clone());
+        this.conf = ConfigurationDataUtils.updateData(config, conf.clone(copyOfTopicNames()));
         return this;
     }
 
     @Override
     public ConsumerBuilder<T> clone() {
-        ConsumerBuilderImpl<T> copy = new ConsumerBuilderImpl<>(client, conf.clone(), schema);
+        ConsumerBuilderImpl<T> copy = new ConsumerBuilderImpl<>(client, conf.clone(copyOfTopicNames()), schema);
         if (interceptorList != null) {
             copy.interceptorList = new ArrayList<>(interceptorList);
         }
@@ -161,22 +170,30 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
             return FutureUtil.failedFuture(
                     new InvalidConfigurationException("decryptFailListener can't be set with cryptoFailureAction"));
         }
-        if (conf.getDecryptFailListener() == null && conf.getCryptoFailureAction() == null) {
-            conf.setCryptoFailureAction(ConsumerCryptoFailureAction.FAIL);
+        // The consumer reads its configuration while it runs, and subscribing goes on after this method has returned.
+        // With a copy, the builder can be changed and used again meanwhile.
+        ConsumerConfigurationData<T> consumerConf = conf.cloneForSubscribe(copyOfTopicNames());
+        List<ConsumerInterceptor<T>> interceptors =
+                interceptorList == null ? new ArrayList<>() : new ArrayList<>(interceptorList);
+        if (consumerConf.getDecryptFailListener() == null && consumerConf.getCryptoFailureAction() == null) {
+            consumerConf.setCryptoFailureAction(ConsumerCryptoFailureAction.FAIL);
         }
-        if (conf.getBatchReceivePolicy() != null) {
-            conf.setReceiverQueueSize(
-                    Math.max(conf.getBatchReceivePolicy().getMaxNumMessages(), conf.getReceiverQueueSize()));
+        if (consumerConf.getBatchReceivePolicy() != null) {
+            consumerConf.setReceiverQueueSize(Math.max(consumerConf.getBatchReceivePolicy().getMaxNumMessages(),
+                    consumerConf.getReceiverQueueSize()));
         }
+        // The default retry and dead letter topics are also written into the builder and the application's policy, so
+        // that the next consumers created with them use the same topics. Other names would leave messages behind in
+        // the topics used so far. A client thread writes them, so what the names depend on is read from the copy here.
         CompletableFuture<Void> applyDLQConfig;
-        if (conf.isRetryEnable() && conf.getTopicNames().size() > 0) {
-            TopicName topicFirst = TopicName.get(conf.getTopicNames().iterator().next());
+        if (consumerConf.isRetryEnable() && consumerConf.getTopicNames().size() > 0) {
+            TopicName topicFirst = TopicName.get(consumerConf.getTopicNames().iterator().next());
             //Issue 9327: do compatibility check in case of the default retry and dead letter topic name changed
             String oldRetryLetterTopic = TopicName.get(topicFirst.getDomain().value(), topicFirst.getNamespaceObject(),
-                    conf.getSubscriptionName() + RetryMessageUtil.RETRY_GROUP_TOPIC_SUFFIX).toString();
+                    consumerConf.getSubscriptionName() + RetryMessageUtil.RETRY_GROUP_TOPIC_SUFFIX).toString();
             String oldDeadLetterTopic = TopicName.get(topicFirst.getDomain().value(), topicFirst.getNamespaceObject(),
-                    conf.getSubscriptionName() + RetryMessageUtil.DLQ_GROUP_TOPIC_SUFFIX).toString();
-            DeadLetterPolicy deadLetterPolicy = conf.getDeadLetterPolicy();
+                    consumerConf.getSubscriptionName() + RetryMessageUtil.DLQ_GROUP_TOPIC_SUFFIX).toString();
+            DeadLetterPolicy deadLetterPolicy = consumerConf.getDeadLetterPolicy();
             if (deadLetterPolicy == null || StringUtils.isBlank(deadLetterPolicy.getRetryLetterTopic())
                     || StringUtils.isBlank(deadLetterPolicy.getDeadLetterTopic())) {
                 CompletableFuture<Boolean> retryLetterTopicMetadata;
@@ -204,23 +221,25 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
                                 deadLetterTopic = oldDeadLetterTopic;
                             }
                             if (deadLetterPolicy == null) {
-                                conf.setDeadLetterPolicy(DeadLetterPolicy.builder()
+                                DeadLetterPolicy defaultPolicy = DeadLetterPolicy.builder()
                                         .maxRedeliverCount(RetryMessageUtil.MAX_RECONSUMETIMES)
                                         .retryLetterTopic(retryLetterTopic)
                                         .deadLetterTopic(deadLetterTopic)
-                                        .build());
+                                        .build();
+                                conf.setDeadLetterPolicy(defaultPolicy);
+                                consumerConf.setDeadLetterPolicy(defaultPolicy);
                             } else {
                                 if (StringUtils.isBlank(deadLetterPolicy.getRetryLetterTopic())) {
-                                    conf.getDeadLetterPolicy().setRetryLetterTopic(retryLetterTopic);
+                                    deadLetterPolicy.setRetryLetterTopic(retryLetterTopic);
                                 }
                                 if (StringUtils.isBlank(deadLetterPolicy.getDeadLetterTopic())) {
-                                    conf.getDeadLetterPolicy().setDeadLetterTopic(deadLetterTopic);
+                                    deadLetterPolicy.setDeadLetterTopic(deadLetterTopic);
                                 }
                             }
-                            conf.getTopicNames().add(conf.getDeadLetterPolicy().getRetryLetterTopic());
+                            addRetryTopic(consumerConf);
                         });
             } else {
-                conf.getTopicNames().add(conf.getDeadLetterPolicy().getRetryLetterTopic());
+                addRetryTopic(consumerConf);
                 applyDLQConfig = CompletableFuture.completedFuture(null);
             }
         } else {
@@ -228,24 +247,32 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
         }
         return applyDLQConfig.thenCompose(__ -> {
             // Automatically add tracing interceptor if tracing is enabled
-            List<ConsumerInterceptor<T>> effectiveInterceptors = interceptorList;
             if (client.getConfiguration().isTracingEnabled()) {
-                if (effectiveInterceptors == null) {
-                    effectiveInterceptors = new java.util.ArrayList<>();
-                } else {
-                    effectiveInterceptors = new java.util.ArrayList<>(effectiveInterceptors);
-                }
-                effectiveInterceptors.add(
+                interceptors.add(
                         new org.apache.pulsar.client.impl.tracing.OpenTelemetryConsumerInterceptor<>(
                                 client.instrumentProvider()));
             }
 
-            if (effectiveInterceptors == null || effectiveInterceptors.size() == 0) {
-                return client.subscribeAsync(conf, schema, null);
+            if (interceptors.isEmpty()) {
+                return client.subscribeAsync(consumerConf, schema, null);
             } else {
-                return client.subscribeAsync(conf, schema, new ConsumerInterceptors<>(effectiveInterceptors));
+                return client.subscribeAsync(consumerConf, schema, new ConsumerInterceptors<>(interceptors));
             }
         });
+    }
+
+    private Set<String> copyOfTopicNames() {
+        synchronized (topicNamesLock) {
+            return new LinkedHashSet<>(conf.getTopicNames());
+        }
+    }
+
+    private void addRetryTopic(ConsumerConfigurationData<T> consumerConf) {
+        String retryTopic = consumerConf.getDeadLetterPolicy().getRetryLetterTopic();
+        synchronized (topicNamesLock) {
+            conf.getTopicNames().add(retryTopic);
+        }
+        consumerConf.getTopicNames().add(retryTopic);
     }
 
     @Override
@@ -261,7 +288,10 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
                 "Passed in topicNames list should not be null or empty.");
         topicNames.stream().forEach(topicName ->
                 checkArgument(StringUtils.isNotBlank(topicName), "topicNames cannot have blank topic"));
-        conf.getTopicNames().addAll(topicNames.stream().map(StringUtils::trim).collect(Collectors.toList()));
+        List<String> trimmedTopicNames = topicNames.stream().map(StringUtils::trim).collect(Collectors.toList());
+        synchronized (topicNamesLock) {
+            conf.getTopicNames().addAll(trimmedTopicNames);
+        }
         return this;
     }
 
