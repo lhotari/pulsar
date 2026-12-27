@@ -372,7 +372,25 @@ public class ScalableTopics extends AdminResource {
                                                              TopicName persistentBase, boolean force) {
         return resources().runWithCreationLock(scalableName,
                         lock -> createMigratedScalableTopicAsync(scalableName, persistentBase, force, lock))
-                .thenCompose(partitions -> terminateLegacyTopicsAsync(persistentBase, partitions));
+                .thenCompose(partitions -> terminateLegacyTopicsAsync(persistentBase, partitions)
+                        .whenComplete((__, ex) -> {
+                            if (ex != null) {
+                                // The topic is scalable now. Its controller retries the termination, so make
+                                // sure that there is one, also if no consumer or admin request creates it.
+                                createControllerAfterFailedMigration(scalableName);
+                            }
+                        }));
+    }
+
+    private void createControllerAfterFailedMigration(TopicName scalableName) {
+        FutureUtil.supplySafely(() -> pulsar().getBrokerService().getScalableTopicService()
+                        .getOrCreateController(scalableName))
+                .exceptionally(ex -> {
+                    log.warn().attr("topic", scalableName).exceptionMessage(ex)
+                            .log("Failed to create the controller after a failed migration,"
+                                    + " the old topics may stay writable until it is created");
+                    return null;
+                });
     }
 
     /**

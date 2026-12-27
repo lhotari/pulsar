@@ -287,9 +287,13 @@ public class ScalableTopicLegacySegmentTest extends V5ClientBaseTest {
         producer.newMessage().key("k").value("post").send();
     }
 
+    /** The controller of the topic, once it has terminated the legacy topics, so that its GC looks at them. */
     private ScalableTopicController controller(String topic) throws Exception {
-        return getPulsar().getBrokerService().getScalableTopicService()
+        ScalableTopicController controller = getPulsar().getBrokerService().getScalableTopicService()
                 .getOrCreateController(TopicName.get(topic)).get();
+        Awaitility.await().until(() -> !controller.legacyTopicStates()
+                .contains(ScalableTopicController.LegacyTopic.WRITABLE));
+        return controller;
     }
 
     private List<Long> segmentIds(String topic) throws Exception {
