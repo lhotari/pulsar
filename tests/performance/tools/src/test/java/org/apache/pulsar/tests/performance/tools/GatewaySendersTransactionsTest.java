@@ -460,12 +460,44 @@ public class GatewaySendersTransactionsTest {
         assertThat(senders.pending()).isZero();
     }
 
-    @Test(timeOut = 60_000)
-    public void startsNothingMoreAfterTheTimeLimit() throws Exception {
+    @DataProvider
+    public static Object[][] lateMarkers() {
+        // Whether the late call returns at all
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "lateMarkers", timeOut = 60_000)
+    public void failsForAMarkerThatEndsTooLate(boolean returns) throws Exception {
+        Broker broker = new Broker() {
+            @Override
+            public void store(Sent message) throws Exception {
+                if (message.message().endOfSegment()) {
+                    passSeconds(61);
+                    if (!returns) {
+                        new CountDownLatch(1).await();
+                    }
+                }
+            }
+        };
+        try (GatewaySenders senders = senders(1, 100, 0,
+                new IotScenario.SendTransactions("transaction", 10, false, 0, 60), broker)) {
+            senders.send(10, true, null);
+            assertThatThrownBy(senders::endSegments).hasStackTraceContaining("didn't end within");
+        }
+        assertThat(sent).as("the group and one marker").hasSize(11);
+    }
+
+    @DataProvider
+    public static Object[][] lateMessages() {
+        return new Object[][] {{3}, {10}};
+    }
+
+    @Test(dataProvider = "lateMessages", timeOut = 60_000)
+    public void startsNothingMoreAfterTheTimeLimit(int lateMessage) throws Exception {
         Broker broker = new Broker() {
             @Override
             public void store(Sent message) {
-                if (sent.size() == 3) {
+                if (sent.size() == lateMessage) {
                     passSeconds(61);
                 }
             }
@@ -474,7 +506,7 @@ public class GatewaySendersTransactionsTest {
                 new IotScenario.SendTransactions("transaction", 10, false, 0, 60), broker)) {
             assertThatThrownBy(() -> senders.send(10, true, null)).hasStackTraceContaining("didn't end within");
         }
-        assertThat(sent).hasSize(3);
+        assertThat(sent).hasSize(lateMessage);
         assertThat(created.get(0).state()).isEqualTo(Transaction.State.OPEN);
     }
 
