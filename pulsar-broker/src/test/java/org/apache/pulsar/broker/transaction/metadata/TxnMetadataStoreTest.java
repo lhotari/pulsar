@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.transaction.metadata;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -155,6 +156,27 @@ public class TxnMetadataStoreTest {
         txn.listOpsByTxn("tx-1", collectOps(remaining)).get();
         txn.listOpsByTxn("tx-2", collectOps(remaining)).get();
         assertThat(remaining).containsExactlyInAnyOrder(otherSegmentWrite, ack);
+    }
+
+    @Test
+    public void ackRecord_isReadAcrossVersions() {
+        TxnOp current = new TxnOp(TxnOpKind.ACK, "segment", "sub", 1L, 5L, null, new long[] {-1L, 3L}, "generation");
+        String currentJson = new String(TxnMetadataStore.toJson(current), StandardCharsets.UTF_8);
+        assertThat(currentJson).contains("\"ackSet\":[-1,3]", "\"generation\":\"generation\"");
+        assertThat(TxnMetadataStore.fromJson(currentJson.getBytes(StandardCharsets.UTF_8), TxnOp.class))
+                .isEqualTo(current);
+
+        String oldJson = "{\"kind\":\"ACK\",\"segment\":\"segment\",\"subscription\":\"sub\",\"ledgerId\":1,"
+                + "\"entryId\":5}";
+        TxnOp old = new TxnOp(TxnOpKind.ACK, "segment", "sub", 1L, 5L, null);
+        assertThat(TxnMetadataStore.fromJson(oldJson.getBytes(StandardCharsets.UTF_8), TxnOp.class)).isEqualTo(old);
+        assertThat(old.getGeneration()).isNull();
+        assertThat(new String(TxnMetadataStore.toJson(old), StandardCharsets.UTF_8)).isEqualTo(oldJson);
+
+        // Older versions read the records with the same mapper: fields they don't know don't fail them
+        assertThat(TxnMetadataStore.fromJson(
+                currentJson.replace("generation", "unknownField").getBytes(StandardCharsets.UTF_8), TxnOp.class)
+                .getEntryId()).isEqualTo(5L);
     }
 
     @Test

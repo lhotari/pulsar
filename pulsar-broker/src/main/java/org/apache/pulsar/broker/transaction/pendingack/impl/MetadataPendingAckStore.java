@@ -35,6 +35,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -60,8 +61,9 @@ import org.apache.pulsar.metadata.api.ScanConsumer;
  * <ul>
  *   <li><b>Ack</b> — {@link #appendIndividualAck} / {@link #appendCumulativeAck} write a
  *       {@link TxnOp} record under {@code /txn/op/<txnId>-<seq>} with
- *       {@code kind=ACK, segment, subscription, ledgerId, entryId, cumulative}. The associated
- *       {@code PendingAckHandle} keeps the in-memory state via the legacy interface.</li>
+ *       {@code kind=ACK, segment, subscription, ledgerId, entryId, cumulative}, and for an individual ack
+ *       also {@code ackSet, generation}. The associated {@code PendingAckHandle} keeps the in-memory state
+ *       via the legacy interface.</li>
  *   <li><b>Commit / Abort marks</b> — {@link #appendCommitMark} / {@link #appendAbortMark} are
  *       <b>no-ops</b>. In v5 the TC owns the lifecycle: it CAS-updates the header and publishes
  *       subscription events; this store consumes those events.</li>
@@ -260,16 +262,12 @@ public class MetadataPendingAckStore implements PendingAckStore {
             // it in any case.
             trackOpenTxn(txnIdKey);
         }
-        // Append one TxnOp per position. Nothing has checked that the txn is still open: if it isn't, the next check
-        // of the open txns applies its outcome to these acks too.
-        CompletableFuture<?>[] appends = new CompletableFuture<?>[positions.size()];
-        for (int i = 0; i < positions.size(); i++) {
-            Position p = positions.get(i).getLeft();
-            TxnOp op = new TxnOp(TxnOpKind.ACK, segmentName, subscriptionName,
-                    p.getLedgerId(), p.getEntryId(), cumulative ? Boolean.TRUE : null);
-            appends[i] = txnStore.appendOp(txnIdKey, op);
-        }
-        CompletableFuture.allOf(appends).whenComplete((__, err) -> {
+        // Nothing has checked that the txn is still open: if it isn't, the next check of the open txns applies its
+        // outcome to these acks too.
+        CompletableFuture<Void> appends = cumulative ? appendAckOps(txnIdKey, positions, true, null)
+                : FutureUtil.supplySafely(() -> subscription.getTxnAckGeneration().getOrCreate())
+                        .thenCompose(generation -> appendAckOps(txnIdKey, positions, false, generation));
+        appends.whenComplete((__, err) -> {
             // Completed while the append still counts as in progress, so that an outcome can't be applied before the
             // completion of the ack is queued on the handle's executor.
             if (err != null) {
@@ -293,6 +291,21 @@ public class MetadataPendingAckStore implements PendingAckStore {
             }
         });
         return appended;
+    }
+
+    /** Append one {@link TxnOp} per position. */
+    private CompletableFuture<Void> appendAckOps(String txnIdKey, List<MutablePair<Position, Integer>> positions,
+                                                 boolean cumulative, String generation) {
+        CompletableFuture<?>[] appends = new CompletableFuture<?>[positions.size()];
+        for (int i = 0; i < positions.size(); i++) {
+            Position p = positions.get(i).getLeft();
+            long[] ackSet = cumulative ? null : AckSetStateUtil.getAckSetArrayOrNull(p);
+            TxnOp op = new TxnOp(TxnOpKind.ACK, segmentName, subscriptionName,
+                    p.getLedgerId(), p.getEntryId(), cumulative ? Boolean.TRUE : null,
+                    ackSet == null || ackSet.length == 0 ? null : ackSet, generation);
+            appends[i] = txnStore.appendOp(txnIdKey, op);
+        }
+        return CompletableFuture.allOf(appends);
     }
 
     @Override

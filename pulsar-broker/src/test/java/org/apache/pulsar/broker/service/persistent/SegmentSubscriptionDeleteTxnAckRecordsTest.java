@@ -23,9 +23,14 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
+import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnPaths;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.Producer;
@@ -87,6 +92,51 @@ public class SegmentSubscriptionDeleteTxnAckRecordsTest extends V5ClientBaseTest
         newTxn.abort();
     }
 
+    @Test
+    public void testAckRecordsNameTheCursorOfTheSubscription() throws Exception {
+        String topic = newScalableTopic(1);
+        String segment = singleSegment(topic);
+        PulsarClient client = track(PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .transactionPolicy(TransactionPolicy.builder().timeout(Duration.ofMinutes(2)).build())
+                .build());
+        Transaction txn = client.newTransaction();
+        ackInTransaction(topic, client, "sub", txn);
+        List<TxnOp> records = ackOps(segment, "sub");
+        String generation = records.get(0).getGeneration();
+        assertThat(generation).isNotNull();
+        Subscription subscription = getTopicReference(segment).orElseThrow().getSubscription("sub");
+        // The generation is internal: an update that sends the properties back must not contain it
+        assertThat(subscription.getSubscriptionProperties()).doesNotContainValue(generation);
+        subscription.updateSubscriptionProperties(Map.of("key", "value")).get();
+        assertThat(subscription.getSubscriptionProperties()).containsExactlyEntriesOf(Map.of("key", "value"));
+
+        // The segment is loaded again: the same cursor
+        getTopicReference(segment).orElseThrow().close(false).get(30, TimeUnit.SECONDS);
+        ackInTransaction(topic, client, "sub", txn);
+        assertThat(ackOps(segment, "sub")).hasSize(2).extracting(TxnOp::getGeneration).containsOnly(generation);
+        txn.abort();
+        Awaitility.await().untilAsserted(() -> assertThat(ackRecords(segment, "sub")).isEmpty());
+
+        // The cursor is reset: the acks from before don't count any more
+        Subscription loaded = getTopicReference(segment).orElseThrow().getSubscription("sub");
+        loaded.resetCursor(PositionFactory.EARLIEST).get(30, TimeUnit.SECONDS);
+        Transaction txnAfterReset = client.newTransaction();
+        ackInTransaction(topic, client, "sub", txnAfterReset);
+        String generationAfterReset = ackOps(segment, "sub").get(0).getGeneration();
+        assertThat(generationAfterReset).isNotNull().isNotEqualTo(generation);
+        txnAfterReset.abort();
+        Awaitility.await().untilAsserted(() -> assertThat(ackRecords(segment, "sub")).isEmpty());
+
+        // The subscription is created again: another cursor
+        admin.scalableTopics().deleteSubscription(topic, "sub");
+        Transaction newTxn = client.newTransaction();
+        ackInTransaction(topic, client, "sub", newTxn);
+        assertThat(ackOps(segment, "sub")).hasSize(1).extracting(TxnOp::getGeneration)
+                .doesNotContainNull().doesNotContain(generation, generationAfterReset);
+        newTxn.abort();
+    }
+
     /**
      * Publishes a message on {@code topic}, and acknowledges a message on {@code subscription} in {@code txn},
      * waiting until the subscription has recorded it.
@@ -114,12 +164,21 @@ public class SegmentSubscriptionDeleteTxnAckRecordsTest extends V5ClientBaseTest
 
     /** The paths of the {@link TxnPaths#TXN_OP_PREFIX} ack records of {@code subscription} on the segment. */
     private List<String> ackRecords(String segment, String subscription) throws Exception {
+        return scanAckRecords(segment, subscription, r -> r.getStat().getPath());
+    }
+
+    private List<TxnOp> ackOps(String segment, String subscription) throws Exception {
+        return scanAckRecords(segment, subscription, r -> TxnMetadataStore.fromJson(r.getValue(), TxnOp.class));
+    }
+
+    private <T> List<T> scanAckRecords(String segment, String subscription, Function<GetResult, T> mapper)
+            throws Exception {
         TxnMetadataStore txnStore = new TxnMetadataStore(getPulsar().getLocalMetadataStore());
-        List<String> paths = Collections.synchronizedList(new ArrayList<>());
+        List<T> records = Collections.synchronizedList(new ArrayList<>());
         txnStore.listAcksBySegmentSubscription(segment, subscription, new ScanConsumer() {
             @Override
             public void onNext(GetResult r) {
-                paths.add(r.getStat().getPath());
+                records.add(mapper.apply(r));
             }
 
             @Override
@@ -130,7 +189,7 @@ public class SegmentSubscriptionDeleteTxnAckRecordsTest extends V5ClientBaseTest
             public void onCompleted() {
             }
         }).get();
-        return paths;
+        return records;
     }
 
     private String singleSegment(String topic) throws Exception {

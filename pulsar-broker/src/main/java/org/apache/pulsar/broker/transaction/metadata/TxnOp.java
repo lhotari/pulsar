@@ -27,8 +27,12 @@ import lombok.NoArgsConstructor;
  * {@code /txn/op/&lt;txnId&gt;-&lt;seq&gt;} (with {@code partitionKey = txnId}) every time a
  * participant applies a transactional operation on a segment.
  *
- * <p>{@link #kind} discriminates writes from acks. {@link #subscription} and {@link #cumulative}
- * are only set on {@link TxnOpKind#ACK} entries.
+ * <p>{@link #kind} discriminates writes from acks. {@link #subscription}, {@link #cumulative} and the fields after
+ * them are only set on {@link TxnOpKind#ACK} entries.
+ *
+ * <p>An individual ack without {@link #generation} was written by a version that recorded neither which messages of a
+ * batch it is for nor whether it was accepted. One that has it was reserved in the pending acks of that generation.
+ * That doesn't mean that it was confirmed to the client: the request can fail after the record was written.
  */
 @Data
 @NoArgsConstructor
@@ -56,4 +60,21 @@ public class TxnOp {
      * acks. Always {@code null} for {@link TxnOpKind#WRITE} entries.
      */
     private Boolean cumulative;
+
+    /**
+     * The messages of the batch that an individual ack leaves unacknowledged, as in the ack command. {@code null} if
+     * the ack is for the whole entry. Not set for cumulative acks.
+     */
+    private long[] ackSet;
+
+    /**
+     * Identifies the cursor that the subscription had when the individual ack was reserved. A subscription that is
+     * deleted and created again with the same name has another one. Not set for cumulative acks.
+     */
+    private String generation;
+
+    public TxnOp(TxnOpKind kind, String segment, String subscription, long ledgerId, long entryId,
+                 Boolean cumulative) {
+        this(kind, segment, subscription, ledgerId, entryId, cumulative, null, null);
+    }
 }

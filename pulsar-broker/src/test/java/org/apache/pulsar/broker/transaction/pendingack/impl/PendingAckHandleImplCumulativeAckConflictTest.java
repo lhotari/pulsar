@@ -136,6 +136,8 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
         when(subscription.getLastCursorResetFuture()).thenReturn(null);
         // The cursor is before m0; both cumulative acks are past the mark-delete position.
         when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(2, -1));
+        when(subscription.getTxnAckGeneration().getOrCreate())
+                .thenReturn(CompletableFuture.completedFuture("generation"));
         // The cursor ack completes at once, so a commit that gets applied is not held up by the mock.
         when(subscription.acknowledgeMessageAsync(anyList(), any(), any()))
                 .thenReturn(CompletableFuture.completedFuture(null));
