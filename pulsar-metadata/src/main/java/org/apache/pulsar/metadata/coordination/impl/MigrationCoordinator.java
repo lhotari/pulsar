@@ -22,16 +22,18 @@ import com.google.common.annotations.VisibleForTesting;
 import io.oxia.client.api.AsyncOxiaClient;
 import io.oxia.client.api.options.defs.OptionOverrideModificationsCount;
 import io.oxia.client.api.options.defs.OptionOverrideVersionId;
+import java.io.IOException;
 import java.time.Duration;
-import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -41,10 +43,9 @@ import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.GetResult;
-import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
-import org.apache.pulsar.metadata.api.extended.CreateOption;
+import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.oxia.OxiaMetadataStoreProvider;
 
@@ -59,12 +60,12 @@ public class MigrationCoordinator implements AutoCloseable {
     private final MetadataStore sourceStore;
     private final String targetUrl;
     private final AsyncOxiaClient oxiaClient;
-    private final MetadataCache<MigrationState> migrationStateCache;
     private final Duration preparationTimeout;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     private static final int MAX_PENDING_OPS = 1000;
     private static final Duration DEFAULT_PREPARATION_TIMEOUT = Duration.ofSeconds(60);
+    private static final Duration RECOVERY_TIMEOUT = Duration.ofSeconds(10);
 
     public MigrationCoordinator(MetadataStore sourceStore, String targetUrl) throws MetadataStoreException {
         this(sourceStore, targetUrl, DEFAULT_PREPARATION_TIMEOUT);
@@ -89,7 +90,6 @@ public class MigrationCoordinator implements AutoCloseable {
                 ? dualStore.getSourceStore() : sourceStore;
         this.targetUrl = targetUrl;
         this.preparationTimeout = preparationTimeout;
-        this.migrationStateCache = this.sourceStore.getMetadataCache(MigrationState.class);
 
         if (!targetUrl.startsWith("oxia://")) {
             throw new MetadataStoreException("Expected target metadata store to be Oxia");
@@ -126,28 +126,21 @@ public class MigrationCoordinator implements AutoCloseable {
 
         // 1. Create migration flag. If another migration is already in progress, this fails without
         // affecting the existing migration state.
-        setInitialMigrationPhase();
+        long version = setInitialMigrationPhase();
 
-        try {
-            // 2. Wait for participants to prepare
-            waitForPreparation();
+        // 2. Wait for participants to prepare
+        version = runStep(version, this::waitForPreparation, MigrationPhase.COPYING);
 
-            // 3. Copy persistent data
-            updatePhase(MigrationPhase.COPYING);
-            copyPersistentData();
+        // 3. Copy persistent data and set state to completed
+        runStep(version, this::copyPersistentData, MigrationPhase.COMPLETED);
 
-            // 4. Set state to completed
-            updatePhase(MigrationPhase.COMPLETED);
-
-            log.info("=== Migration Complete ===");
-        } catch (Exception e) {
-            log.error().exception(e).log("Migration failed");
-            updatePhase(MigrationPhase.FAILED);
-            throw e;
-        }
+        log.info("=== Migration Complete ===");
     }
 
-    private void setInitialMigrationPhase() throws MetadataStoreException {
+    /**
+     * @return the version of the state that was written
+     */
+    private long setInitialMigrationPhase() throws MetadataStoreException {
         try {
             Optional<GetResult> existing = sourceStore.get(MigrationState.MIGRATION_FLAG_PATH).get();
             Optional<Long> expectedVersion;
@@ -167,10 +160,7 @@ public class MigrationCoordinator implements AutoCloseable {
                 };
             }
 
-            sourceStore.put(MigrationState.MIGRATION_FLAG_PATH,
-                    ObjectMapperFactory.getMapper().writer()
-                            .writeValueAsBytes(new MigrationState(MigrationPhase.PREPARATION, targetUrl)),
-                    expectedVersion).get();
+            return writePhase(MigrationPhase.PREPARATION, expectedVersion).get().getVersion();
         } catch (MetadataStoreException e) {
             throw e;
         } catch (Exception e) {
@@ -178,13 +168,120 @@ public class MigrationCoordinator implements AutoCloseable {
         }
     }
 
-    private void updatePhase(MigrationPhase phase) throws MetadataStoreException {
+    private CompletableFuture<Stat> writePhase(MigrationPhase phase, Optional<Long> expectedVersion)
+            throws IOException {
+        return sourceStore.put(MigrationState.MIGRATION_FLAG_PATH, ObjectMapperFactory.getMapper().writer()
+                .writeValueAsBytes(new MigrationState(phase, targetUrl)), expectedVersion);
+    }
+
+    private interface Step {
+        void run() throws Exception;
+    }
+
+    /**
+     * Run a step of the migration and write the phase that follows it.
+     *
+     * @param version the version of the state that this attempt wrote last
+     * @return the version of the state with the next phase
+     */
+    private long runStep(long version, Step step, MigrationPhase nextPhase) throws Exception {
+        MigrationPhase unconfirmedPhase = null;
         try {
-            migrationStateCache.put(MigrationState.MIGRATION_FLAG_PATH,
-                    new MigrationState(phase, targetUrl), EnumSet.noneOf(CreateOption.class)).get();
+            step.run();
+            unconfirmedPhase = nextPhase;
+            return writePhase(nextPhase, Optional.of(version)).get().getVersion();
         } catch (Exception e) {
-            throw new MetadataStoreException(e);
+            return recover(version, unconfirmedPhase, e);
         }
+    }
+
+    /**
+     * Mark the migration as failed, unless the write that failed was stored. That happens for example when its response
+     * is lost. If it was {@link MigrationPhase#COMPLETED}, participants may already use the target store, and sending
+     * them back to the source store would lose what they have written since.
+     *
+     * <p>Every write is conditional on the previous one of this attempt, so its next write is stored at the next
+     * version. A state at any other version was written by somebody else, for example by a later attempt, and is kept.
+     *
+     * @param stateVersion     the version of the state that this attempt wrote last
+     * @param unconfirmedPhase the phase whose write failed, or null if something else failed
+     * @return the version of the state with the unconfirmed phase, if it was stored and the migration can go on
+     * @throws Exception the failure, if the migration is marked as failed. If it's not known how the
+     *                   migration ended, a {@link MetadataStoreException} that says so.
+     */
+    private long recover(long stateVersion, MigrationPhase unconfirmedPhase, Exception failure)
+            throws Exception {
+        log.warn().attr("unconfirmedPhase", unconfirmedPhase).exception(failure)
+                .log("A migration step failed, checking the migration state");
+        long deadline = System.nanoTime() + RECOVERY_TIMEOUT.toNanos();
+        Backoff backoff = Backoff.builder().initialDelay(Duration.ofMillis(100)).maxBackoff(Duration.ofSeconds(1))
+                .mandatoryStop(RECOVERY_TIMEOUT).build();
+        boolean interrupted = failure instanceof InterruptedException;
+        MigrationPhase outcome = null;
+        MigrationState foreignState = null;
+        Exception lastError = null;
+        boolean waitBeforeRetry = false;
+        while (outcome == null && foreignState == null && System.nanoTime() < deadline) {
+            try {
+                if (waitBeforeRetry) {
+                    waitBeforeRetry = false;
+                    TimeUnit.NANOSECONDS.sleep(Math.min(backoff.next().toNanos(), deadline - System.nanoTime()));
+                    continue;
+                }
+                // Without the sync, the read could return an older state
+                callUntil(deadline, () -> sourceStore.sync(MigrationState.MIGRATION_FLAG_PATH));
+                GetResult current = callUntil(deadline, () -> sourceStore.get(MigrationState.MIGRATION_FLAG_PATH))
+                        .orElse(null);
+                MigrationState state = current == null ? MigrationState.NOT_STARTED : ObjectMapperFactory.getMapper()
+                        .reader().readValue(current.getValue(), MigrationState.class);
+                long version = current == null ? -1 : current.getStat().getVersion();
+                boolean written = version == stateVersion + 1 && targetUrl.equals(state.getTargetUrl())
+                        && (state.getPhase() == unconfirmedPhase || state.getPhase() == MigrationPhase.FAILED);
+                if (version != stateVersion && !written) {
+                    foreignState = state;
+                    continue;
+                }
+                stateVersion = version;
+                if (written && (state.getPhase() != MigrationPhase.COPYING || !interrupted)) {
+                    outcome = state.getPhase();
+                } else {
+                    callUntil(deadline, () -> writePhase(MigrationPhase.FAILED, Optional.of(version)));
+                    outcome = MigrationPhase.FAILED;
+                }
+            } catch (InterruptedException e) {
+                // Finish the recovery nevertheless, it takes a limited time
+                interrupted = true;
+            } catch (Exception e) {
+                log.warn().exception(e).log("Failed to check or update the migration state");
+                lastError = e;
+                waitBeforeRetry = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+
+        if (outcome == MigrationPhase.FAILED) {
+            log.error().exception(failure).log("Migration failed");
+            throw failure;
+        } else if (outcome == null) {
+            MetadataStoreException unclear = new MetadataStoreException("The outcome of the migration is unclear: "
+                    + (foreignState != null ? "its state was changed by somebody else, to " + foreignState
+                    : "its state couldn't be read or updated"), failure);
+            if (lastError != null) {
+                unclear.addSuppressed(lastError);
+            }
+            throw unclear;
+        }
+        log.info().attr("phase", outcome).log("The migration phase was stored although its write failed");
+        return stateVersion;
+    }
+
+    private static <T> T callUntil(long deadline, Callable<CompletableFuture<T>> operation) throws Exception {
+        if (System.nanoTime() >= deadline) {
+            throw new TimeoutException("No time left to check or update the migration state");
+        }
+        return operation.call().get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
     }
 
     private void waitForPreparation() throws Exception {
