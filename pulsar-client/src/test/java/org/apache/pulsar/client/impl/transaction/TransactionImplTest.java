@@ -197,6 +197,24 @@ public class TransactionImplTest {
         assertThat(actions).hasValue(1);
     }
 
+    @Test(timeOut = 30000, dataProvider = "callerCompletionModes")
+    public void testCallerCannotEndTheTransactionThroughItsTerminalState(String completionMode) throws Exception {
+        Fixture fixture = new Fixture();
+        CompletableFuture<State> terminalState = fixture.transaction.terminalState();
+        switch (completionMode) {
+            case "cancel" -> terminalState.cancel(true);
+            case "timeout" -> terminalState.orTimeout(1, TimeUnit.MILLISECONDS).exceptionally(__ -> null).get();
+            case "complete" -> terminalState.complete(State.ABORTED);
+            default -> terminalState.completeExceptionally(new IllegalStateException("by the caller"));
+        }
+        assertThat(fixture.transaction.terminalState()).isNotDone();
+        CompletableFuture<State> other = fixture.transaction.terminalState();
+        CompletableFuture<Void> commit = fixture.transaction.commit();
+        fixture.commitResponse.complete(null);
+        commit.get(1, TimeUnit.SECONDS);
+        assertThat(other).isCompletedWithValue(State.COMMITTED);
+    }
+
     @Test(timeOut = 30000)
     public void testRetryableCommitFailurePreservesActionsUntilSuccessfulRetry() throws Exception {
         Fixture fixture = new Fixture();
