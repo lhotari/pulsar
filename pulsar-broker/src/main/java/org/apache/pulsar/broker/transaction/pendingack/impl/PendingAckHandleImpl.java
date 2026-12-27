@@ -69,6 +69,7 @@ import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStor
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TransactionInPendingAckStats;
 import org.apache.pulsar.common.policies.data.TransactionPendingAckStats;
 import org.apache.pulsar.common.stats.PositionInPendingAckStats;
@@ -799,6 +800,10 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     }
 
     private void handleLowWaterMark(TxnID txnID, long lowWaterMark) {
+        if (TopicName.get(topicName).isSegment()) {
+            // Segments have no low water mark and pass 0, which is also the number of a coordinator's first transaction
+            return;
+        }
         lowWaterMarks.compute(txnID.getMostSigBits(), (tcId, oldLowWaterMark) -> {
             if (oldLowWaterMark == null || oldLowWaterMark < lowWaterMark) {
                 return lowWaterMark;
