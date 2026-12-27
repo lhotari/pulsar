@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -39,12 +40,14 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.client.api.EncodeData;
@@ -60,7 +63,6 @@ import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.EntryBucketBatcherBuilder;
 import org.apache.pulsar.client.impl.MemoryLimitController;
 import org.apache.pulsar.client.impl.ProducerImpl;
-import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.schema.AutoProduceBytesSchema;
@@ -89,6 +91,12 @@ import org.apache.pulsar.common.util.FutureUtil;
  * owned are held until the sends that were pending on it have been re-sent, which takes until the new
  * layout reaches the client; sends of other keys, and sends without a key, are not held. Synchronous
  * and asynchronous sends share the same dispatch and recovery state.
+ *
+ * <p>A segment that the layout drops keeps its producer until all messages handed to it are answered. A
+ * producer that has lost its connection sends them again, and the segment confirms those it has stored and
+ * refuses the others. Only refused messages go to another segment (see {@link #closeIfRetired}). So a message is
+ * stored twice only if the segment can't tell which ones it has: without deduplication, with a broker that refuses
+ * all messages to a sealed segment, or when the segment's producer has closed itself because the segment was deleted.
  *
  * <p>Sequence IDs set by the application: a segment with deduplication drops a message whose ID isn't
  * above the highest one it has stored from this producer, and reports it as sent. So a segment must
@@ -197,8 +205,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     private final ConcurrentHashMap<Long, SegmentProducerFuture<T>> segmentProducers = new ConcurrentHashMap<>();
 
     /**
-     * The segment producers that a layout has dropped, until they are closed: acknowledgements can still
-     * arrive for them. Added here before they are removed from {@link #segmentProducers}.
+     * The producers of dropped segments, from the time when no send is in flight to them any more until they are
+     * closed. Added here before they are removed from {@link #segmentProducers}. One that is still being created
+     * stays until it is created and closed, or its creation has failed.
      */
     private final Set<SegmentProducerFuture<T>> closingSegmentProducers = ConcurrentHashMap.newKeySet();
 
@@ -337,6 +346,11 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
 
     // Current active segments (volatile for visibility across threads)
     private volatile List<ActiveSegment> activeSegments = List.of();
+    /** The IDs of {@link #activeSegments}. Guarded by {@link #orderLock}. */
+    private Set<Long> activeSegmentIds = Set.of();
+
+    /** The result of {@link #eagerAttachInitialAsync}. Closing fails it: the wait for a segment may never end. */
+    private final CompletableFuture<Void> initialAttachment = new CompletableFuture<>();
 
     private volatile boolean closed = false;
     /** Completes once {@link #closeAsync} is done; set by its first call. */
@@ -518,9 +532,12 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     private static final class QueuedDispatch<V> {
         final AtomicReference<PendingSend<V>> send;
         final AtomicReference<Runnable> cancellation = new AtomicReference<>();
+        /** The segment that the send is routed to. */
+        final SegmentSends<V> target;
 
-        QueuedDispatch(PendingSend<V> send) {
+        QueuedDispatch(PendingSend<V> send, SegmentSends<V> target) {
             this.send = new AtomicReference<>(send);
+            this.target = target;
         }
 
         PendingSend<V> take() {
@@ -586,22 +603,38 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     /** Owns closing one physical producer, including a creation that completes after logical close. */
     private static final class SegmentProducerFuture<V>
             extends CompletableFuture<org.apache.pulsar.client.api.Producer<V>> {
-        private final AtomicReference<CompletableFuture<Void>> closing = new AtomicReference<>();
+        private final long segmentId;
+        private final AtomicBoolean closing = new AtomicBoolean();
+        private final CompletableFuture<Void> closed = new CompletableFuture<>();
+        /**
+         * Whether the producer refuses every message from now on: the topic is terminated or deleted. Guarded by
+         * {@link #orderLock}.
+         */
+        private boolean ended;
+        /** Whether a layout didn't have the segment since the producer was created. Guarded by the same lock. */
+        private boolean dropped;
+
+        SegmentProducerFuture(long segmentId) {
+            this.segmentId = segmentId;
+        }
 
         CompletableFuture<Void> closeProducer(org.apache.pulsar.client.api.Producer<V> producer) {
-            CompletableFuture<Void> result = new CompletableFuture<>();
-            if (!closing.compareAndSet(null, result)) {
-                return closing.get();
+            if (closing.compareAndSet(false, true)) {
+                CompletableFuture.completedFuture(producer).thenCompose(p -> p.closeAsync())
+                        .whenComplete((__, failure) -> {
+                            if (failure == null) {
+                                closed.complete(null);
+                            } else {
+                                closed.completeExceptionally(failure);
+                            }
+                        });
             }
-            CompletableFuture.completedFuture(producer).thenCompose(p -> p.closeAsync())
-                    .whenComplete((__, failure) -> {
-                        if (failure == null) {
-                            result.complete(null);
-                        } else {
-                            result.completeExceptionally(failure);
-                        }
-                    });
-            return result;
+            return closed;
+        }
+
+        /** Completes when the producer is closed, whoever closes it, or fails if it couldn't be created. */
+        CompletableFuture<Void> whenClosed() {
+            return thenCompose(__ -> closed);
         }
     }
 
@@ -615,6 +648,19 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         int inFlight;
         final List<PendingSend<V>> parked = new ArrayList<>();
         boolean retiring;
+        /**
+         * Whether the current layout doesn't have the segment. Only written under {@link #orderLock}, but read
+         * without it for each message: one that isn't handed to the segment's producer yet doesn't go there.
+         */
+        volatile boolean dropped;
+        /**
+         * Whether a layout has dropped the segment while it was retiring. Not reset if the segment comes back: the
+         * refused messages have got a layout to be routed by. If the segment refuses them again, a new retirement
+         * starts, with its own checks.
+         */
+        boolean replaced;
+        /** Whether the warning about sends with an unknown outcome was logged. */
+        boolean unknownOutcomeLogged;
 
         boolean isIdle() {
             return inFlight == 0 && parked.isEmpty() && !retiring;
@@ -785,6 +831,15 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         return t instanceof org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException
                 || t instanceof org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException
                 || t instanceof SegmentNotActiveException;
+    }
+
+    /**
+     * True if the segment's producer closed itself with the message pending, normally because the segment's topic was
+     * deleted: this producer only closes one that has no message. The segment may have stored the message.
+     */
+    private static boolean isOutcomeUnknown(Throwable segmentGoneError) {
+        return FutureUtil.unwrapCompletionException(segmentGoneError)
+                instanceof org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
     }
 
     /**
@@ -1032,6 +1087,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             return true;
         }
         long segmentId;
+        SegmentSends<T> routedTo = null;
         Throwable failure = null;
         boolean failsAlone = false;
         synchronized (orderLock) {
@@ -1060,7 +1116,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             } else {
                 try {
                     segmentId = routeMessage(send);
-                    segmentSends.computeIfAbsent(segmentId, __ -> new SegmentSends<>()).inFlight++;
+                    routedTo = segmentSends.computeIfAbsent(segmentId, __ -> new SegmentSends<>());
+                    routedTo.inFlight++;
                     send.state = SEND_IN_FLIGHT;
                     send.segmentId = segmentId;
                 } catch (Exception e) {
@@ -1081,7 +1138,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
 
         // A segment producer can wait indefinitely for exclusive access. Its dispatch chain must
         // retain only this clearable reference, not the send and its payload after timeout/close.
-        QueuedDispatch<T> queued = new QueuedDispatch<>(send);
+        QueuedDispatch<T> queued = new QueuedDispatch<>(send, routedTo);
         send.queuedDispatch.set(queued);
         if (send.finished.get()) {
             queued.cancel();
@@ -1111,6 +1168,11 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                             var message = buildV4Message(producer, queuedSend);
                             // Last, as building the message can run user code and take a while.
                             if (queuedSend.finished.get() || failIfUpToFailed(queuedSend)) {
+                                return;
+                            }
+                            if (queued.target.dropped) {
+                                onSendFailure(queuedSend, routedSegmentId,
+                                        new SegmentNotActiveException(routedSegmentId), false);
                                 return;
                             }
                             // take() claimed this dispatch. Do not serialize v4/user/crypto code
@@ -1146,7 +1208,12 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                                 finish(queuedSend, new MessageIdV5(v4MsgId, routedSegmentId), null);
                             } else {
                                 // Failure from the v4 send (e.g. the segment sealed mid-flight).
+                                boolean ended = isSegmentGoneError(ex) && producerEnded(routedSegmentId, producer);
                                 onSendFailure(queuedSend, routedSegmentId, ex, isMessageRejected(ex));
+                                if (ended) {
+                                    // The send can have timed out before, and nothing else might follow.
+                                    closeIfRetired(routedSegmentId);
+                                }
                             }
                         });
                     } finally {
@@ -1244,6 +1311,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         Throwable failure = ex;
         SegmentSends<T> startedRetiring = null;
         boolean shuttingDown;
+        SegmentProducerFuture<T> retired = null;
+        int unknownOutcomes = 0;
         synchronized (orderLock) {
             if (send.finished.get() || send.state != SEND_IN_FLIGHT || send.segmentId != segmentId) {
                 // Already given up on: finish() untracked it.
@@ -1256,6 +1325,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             if (!shuttingDown) {
                 SegmentSends<T> sends = segmentSends.get(segmentId);
                 send.lastFailure = ex;
+                if (!sends.unknownOutcomeLogged && isOutcomeUnknown(ex)) {
+                    sends.unknownOutcomeLogged = true;
+                    unknownOutcomes = sends.inFlight;
+                }
                 if (sequenceIdsSet && send.order <= failedUpTo) {
                     failure = failedUpToCause;
                 } else if (send.attempts < SEND_RETRY_MAX_ATTEMPTS) {
@@ -1268,6 +1341,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                     parkedInHold++;
                     sendsParkedOrHeld.incrementAndGet();
                     parked = true;
+                    // Before the parked sends can be re-sent.
+                    retired = removeIfRetired(segmentId);
                 }
                 // One that isn't parked stays in flight until it has failed below: the segment must not
                 // retire, and release the sends behind it, before that.
@@ -1284,6 +1359,15 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             // Closing the client does not close this producer: fail what waits for a layout here.
             failWaitingSends();
             return;
+        }
+        if (unknownOutcomes > 0) {
+            log.warn().attr("segmentId", segmentId).attr("sendsInFlight", unknownOutcomes)
+                    .log("The producer of a segment closed, probably because the segment was deleted. It's unknown"
+                            + " whether the segment stored the messages in flight: sending them again to the segments"
+                            + " that replace it, which can duplicate them");
+        }
+        if (retired != null) {
+            closeRetired(retired);
         }
         if (parked) {
             log.debug().attr("segmentId", segmentId).attr("attempt", send.attempts)
@@ -1368,7 +1452,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                     }
                     batchLayout = layoutChanges;
                     if (sequenceIdsSet && segmentSends.entrySet().stream()
-                            .anyMatch(entry -> entry.getValue().retiring && !hasRetired(entry))) {
+                            .anyMatch(entry -> entry.getValue().retiring && !hasRetired(entry.getValue()))) {
                         return;
                     }
                     boolean retiring = false;
@@ -1379,8 +1463,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                         if (!sends.retiring) {
                             continue;
                         }
-                        if (hasRetired(entry)) {
+                        if (hasRetired(sends)) {
                             batch.addAll(sends.parked);
+                            // A message that still waits for its registration can refer to this object for long.
+                            sends.parked.clear();
                             it.remove();
                         } else {
                             retiring = true;
@@ -1443,9 +1529,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     }
 
     /** Whether a retiring segment is done: see {@link #releaseSends}. Called under {@link #orderLock}. */
-    private boolean hasRetired(Map.Entry<Long, SegmentSends<T>> segment) {
-        SegmentSends<T> sends = segment.getValue();
-        return sends.inFlight == 0 && (!isActive(segment.getKey()) || sends.parked.isEmpty());
+    private static boolean hasRetired(SegmentSends<?> sends) {
+        return sends.inFlight == 0 && (sends.replaced || sends.parked.isEmpty());
     }
 
     /**
@@ -1482,7 +1567,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         synchronized (orderLock) {
             // A send's deadline may end an earlier retirement while the same stale segment is
             // still active. Its old checks must not shorten a later send's recovery budget.
-            if (segmentSends.get(segmentId) != retiring || !retiring.retiring || !isActive(segmentId)) {
+            if (segmentSends.get(segmentId) != retiring || !retiring.retiring || retiring.replaced) {
                 return;
             }
             if (check < SEND_RETRY_MAX_ATTEMPTS || retiring.inFlight > 0) {
@@ -1524,6 +1609,11 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             }
             return waiting;
         }
+    }
+
+    @VisibleForTesting
+    int closingSegmentProducerCount() {
+        return closingSegmentProducers.size();
     }
 
     /** Test hook: how many async sends are in flight to a segment. */
@@ -1595,7 +1685,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         return false;
     }
 
-    private boolean isActive(long segmentId) {
+    @VisibleForTesting
+    boolean isActive(long segmentId) {
         for (var segment : activeSegments) {
             if (segment.segmentId() == segmentId) {
                 return true;
@@ -1607,13 +1698,15 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     /** Drop a finished async send from the ordering state. */
     private void untrack(PendingSend<T> send) {
         boolean release = false;
+        SegmentProducerFuture<T> retired = null;
         synchronized (orderLock) {
             switch (send.state) {
                 case SEND_IN_FLIGHT -> {
                     SegmentSends<T> sends = segmentSends.get(send.segmentId);
                     sends.inFlight--;
                     release = sends.retiring;
-                    if (sends.isIdle() && !isActive(send.segmentId)) {
+                    retired = removeIfRetired(send.segmentId);
+                    if (sends.isIdle() && sends.dropped) {
                         segmentSends.remove(send.segmentId);
                     }
                 }
@@ -1632,8 +1725,88 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             send.state = SEND_UNTRACKED;
             send.segmentId = -1;
         }
+        if (retired != null) {
+            closeRetired(retired);
+        }
         if (release) {
             scheduleRelease();
+        }
+    }
+
+    /**
+     * Close the producer of a segment if no send is in flight to it and the layout has dropped the segment. The same if
+     * the segment is back in the layout, but the producer has ended: the segment needs one that takes messages. If no
+     * layout has dropped the segment yet, a new producer would only be refused until one does. Called
+     * whenever one of these can have become true, and after a segment producer was added, as its creation can have
+     * started before the layout dropped the segment.
+     */
+    private void closeIfRetired(long segmentId) {
+        SegmentProducerFuture<T> producer;
+        synchronized (orderLock) {
+            producer = removeIfRetired(segmentId);
+        }
+        if (producer != null) {
+            closeRetired(producer);
+        }
+    }
+
+    /** Note that a segment's producer has ended, unless another one has replaced it already. */
+    private boolean producerEnded(long segmentId, org.apache.pulsar.client.api.Producer<T> producer) {
+        synchronized (orderLock) {
+            var current = segmentProducers.get(segmentId);
+            if (current == null || current.isCompletedExceptionally() || current.getNow(null) != producer) {
+                return false;
+            }
+            current.ended = true;
+            return true;
+        }
+    }
+
+    /**
+     * Called under {@link #orderLock}, so that a send routed by a layout that has the segment again doesn't find the
+     * producer.
+     *
+     * @return the producer to close, see {@link #closeIfRetired}, or null
+     */
+    private SegmentProducerFuture<T> removeIfRetired(long segmentId) {
+        SegmentSends<T> sends = segmentSends.get(segmentId);
+        if (sends != null && sends.inFlight > 0) {
+            return null;
+        }
+        var producer = segmentProducers.get(segmentId);
+        if (producer == null || (activeSegmentIds.contains(segmentId) && !(producer.dropped && producer.ended))) {
+            return null;
+        }
+        closingSegmentProducers.add(producer);
+        rememberUsedSequenceIds(segmentId, producer);
+        segmentProducers.remove(segmentId, producer);
+        return producer;
+    }
+
+    /**
+     * Not closed here, but on the dispatch executor: the caller can be a callback of the same producer, which holds its
+     * lock and is going through its pending messages.
+     */
+    private void closeRetired(SegmentProducerFuture<T> producer) {
+        long segmentId = producer.segmentId;
+        log.info().attr("segmentId", segmentId).log("Closing producer for sealed segment");
+        // Whoever closes it: closing this producer doesn't wait for the task below.
+        producer.whenClosed().whenComplete((__, ex) -> {
+            closedLastSequenceId.accumulateAndGet(lastSequenceId(List.of(producer)), Math::max);
+            closingSegmentProducers.remove(producer);
+            // A producer whose creation failed, the segment having been sealed before it attached, has nothing
+            // to close.
+            if (ex != null && !producer.isCompletedExceptionally()) {
+                log.warn().attr("segmentId", segmentId)
+                        .exceptionMessage(ex).log("Error closing producer for segment");
+            }
+        });
+        Runnable close = () -> producer.thenAccept(producer::closeProducer);
+        try {
+            dispatchExecutor.execute(close);
+        } catch (RejectedExecutionException e) {
+            // The client is closing. The common pool still runs.
+            ForkJoinPool.commonPool().execute(close);
         }
     }
 
@@ -1827,7 +2000,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             onCreateFailure.accept(new PulsarClientException.AlreadyClosedException("Producer already closed"));
         }
         if (start != null) {
-            if (failedPrevious != null) {
+            if (queued.target.dropped) {
+                // The layout that dropped the segment may have looked for its queue before this one was added.
+                dropWaitingDispatch(segmentId, start);
+            } else if (failedPrevious != null) {
                 // Keep a failed chain failed, including unexpected errors from a dispatch plugin.
                 // This already-completed head invokes the callback outside dispatchLock.
                 var next = start;
@@ -1889,14 +2065,17 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             boolean dropped = false;
             boolean closing;
             synchronized (dispatchLock) {
-                closing = pending.stopped || isShuttingDown() || pending.head.isCompletedExceptionally();
+                if (pending.stopped) {
+                    // Whoever stopped the queue fails it.
+                    return;
+                }
+                closing = isShuttingDown() || pending.head.isCompletedExceptionally();
                 if (!closing) {
                     var iterator = pending.waiters.iterator();
                     if (iterator.hasNext()) {
                         waiter = iterator.next();
-                        if (waiter.txn() != null && !isActive(segmentId)) {
-                            // For a plain message, the closed producer's failure does the same. A transaction
-                            // would count that as a failed operation, and couldn't be committed.
+                        if (waiter.queued().target.dropped) {
+                            // The segment doesn't have this message or those behind it: they skip it.
                             dropped = true;
                         } else if (waiter.txn() != null
                                 && waiter.txn().doneRegistration(producer.getTopic()) == null) {
@@ -1964,9 +2143,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             pending.running = false;
         }
         registration.whenComplete((__, ___) -> resumeDispatch(segmentId, pending, pause));
-        if (!isActive(segmentId)) {
+        if (waiter.queued().target.dropped) {
             // Dropped just before the pause could be seen.
-            failPausedDispatch(segmentId, pending);
+            dropWaitingDispatch(segmentId, pending);
         }
         return true;
     }
@@ -1985,20 +2164,6 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             pending.head.completeExceptionally(
                     new PulsarClientException.AlreadyClosedException("Producer already closed"));
         }
-    }
-
-    /**
-     * The layout has dropped the segment of a paused queue: its sends go to the successors, without waiting for a
-     * registration that they don't need any more.
-     */
-    private void failPausedDispatch(long segmentId, PendingDispatch<T> pending) {
-        synchronized (dispatchLock) {
-            if (pending.pause == null) {
-                return;
-            }
-            pending.pause = null;
-        }
-        failDroppedDispatch(segmentId, pending);
     }
 
     private void failDroppedDispatch(long segmentId, PendingDispatch<T> pending) {
@@ -2040,20 +2205,51 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         }
     }
 
-    /** Drop the dispatch chain of a segment the layout dropped, keeping its tail until it completes. */
-    private void dropDispatchChain(long segmentId) {
-        PendingDispatch<T> pending;
+    /**
+     * Drop the dispatch chains of all segments that aren't active, keeping their tails until they complete, and fail
+     * their waiting queues. A queue can be there without its tail: it was running when an earlier layout dropped the
+     * segment.
+     */
+    private void dropDispatchChains(Set<Long> active) {
+        Map<Long, PendingDispatch<T>> dropped = new HashMap<>();
         synchronized (dispatchLock) {
-            var tail = dispatchChains.remove(segmentId);
-            if (tail != null && !tail.isDone()) {
-                droppedChainTails.add(tail);
-                tail.whenComplete((__, ___) -> droppedChainTails.remove(tail));
+            for (var it = dispatchChains.entrySet().iterator(); it.hasNext();) {
+                var chain = it.next();
+                if (active.contains(chain.getKey())) {
+                    continue;
+                }
+                it.remove();
+                var tail = chain.getValue();
+                if (!tail.isDone()) {
+                    droppedChainTails.add(tail);
+                    tail.whenComplete((__, ___) -> droppedChainTails.remove(tail));
+                }
             }
-            pending = pendingDispatches.get(segmentId);
+            pendingDispatches.forEach((segmentId, pending) -> {
+                if (!active.contains(segmentId)) {
+                    dropped.put(segmentId, pending);
+                }
+            });
         }
-        if (pending != null) {
-            failPausedDispatch(segmentId, pending);
+        dropped.forEach(this::dropWaitingDispatch);
+    }
+
+    /**
+     * Fail a queue of a dropped segment that waits, for the segment producer to be created or for a registration with
+     * a transaction: its sends go to the successors. A running queue notices by itself. The creation goes on, and the
+     * producer is closed when it is created.
+     */
+    private void dropWaitingDispatch(long segmentId, PendingDispatch<T> pending) {
+        synchronized (dispatchLock) {
+            if (pending.running || pending.stopped) {
+                return;
+            }
+            pending.stopped = true;
+            pending.pause = null;
+            // The segment can come back: its next queue must not fail with this one.
+            dispatchChains.remove(segmentId, pending.head);
         }
+        failDroppedDispatch(segmentId, pending);
     }
 
     private org.apache.pulsar.client.api.TypedMessageBuilder<T> buildV4Message(
@@ -2135,12 +2331,17 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         }
         dagWatch.close();
 
+        initialAttachment.completeExceptionally(
+                new PulsarClientException.AlreadyClosedException("Producer already closed"));
         // No new layout is coming: fail the sends waiting for one. The sends in flight fail as their
         // segment producers close below.
         failWaitingSends();
 
         List<CompletableFuture<?>> futures = new ArrayList<>();
-        for (var future : segmentProducers.values()) {
+        // In the order in which a retired producer goes through them, so that it isn't missed.
+        Set<SegmentProducerFuture<T>> producers = new LinkedHashSet<>(segmentProducers.values());
+        producers.addAll(closingSegmentProducers);
+        for (var future : producers) {
             // If creation failed, there's nothing to close — swallow so a single bad
             // segment doesn't fail the overall close.
             var segmentClosed = future.thenCompose(future::closeProducer).exceptionally(__ -> null);
@@ -2197,26 +2398,45 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         // path. (The initial-create path uses {@link #eagerAttachInitialAsync} for
         // strict claim.)
         if (requiresExclusiveAttach() && oldLayout != null) {
-            CompletableFuture.runAsync(() -> {
-                for (var seg : newLayout.activeSegments()) {
-                    if (segmentProducers.containsKey(seg.segmentId())) {
-                        continue;
-                    }
-                    try {
-                        getOrCreateSegmentProducer(seg.segmentId());
-                    } catch (PulsarClientException e) {
-                        log.warn().attr("segmentId", seg.segmentId())
-                                .exceptionMessage(e)
-                                .log("Eager exclusive attach failed; will retry on next send");
-                    }
-                }
-            }, client.v4Client().getInternalExecutorService());
+            attachInOrder(newLayout.activeSegments(), (segmentId, failure) ->
+                    log.warn().attr("segmentId", segmentId)
+                            .exceptionMessage(V5ExceptionMappings.toV5Exception(failure))
+                            .log("Eager exclusive attach failed; will retry on next send"));
         }
+    }
+
+    /**
+     * Create the missing producers of the segments, one after the other. Two exclusive producers of the topic then
+     * compete for the first segment, instead of each getting some of them and waiting for the others. The wait for
+     * exclusive access can be endless, so it must not occupy a thread: other work of the client runs there.
+     *
+     * @param onFailure handles the failure for a segment, after which the next one follows; it can throw to stop
+     */
+    private CompletableFuture<Void> attachInOrder(List<ActiveSegment> segments,
+                                                  BiConsumer<Long, Throwable> onFailure) {
+        CompletableFuture<Void> attached =
+                CompletableFuture.runAsync(() -> { }, client.v4Client().getInternalExecutorService());
+        for (var segment : segments) {
+            long segmentId = segment.segmentId();
+            attached = attached.thenCompose(__ -> {
+                if (isShuttingDown()) {
+                    return CompletableFuture.failedFuture(
+                            new PulsarClientException.AlreadyClosedException("Producer already closed"));
+                }
+                return getOrCreateSegmentProducerAsync(segmentId).handle((___, failure) -> {
+                    if (failure != null) {
+                        onFailure.accept(segmentId, failure);
+                    }
+                    return null;
+                });
+            });
+        }
+        return attached;
     }
 
     private void applyLayout(ClientSegmentLayout layout) {
         // Determine which segments are new and which are gone
-        Set<Long> newSegmentIds = ConcurrentHashMap.newKeySet();
+        Set<Long> newSegmentIds = new HashSet<>();
         for (var seg : layout.activeSegments()) {
             newSegmentIds.add(seg.segmentId());
         }
@@ -2230,45 +2450,36 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             while (it.hasNext()) {
                 var entry = it.next();
                 SegmentSends<T> sends = entry.getValue();
-                if (newSegmentIds.contains(entry.getKey()) || sends.retiring) {
+                // The segment can come back, with a topic that was deleted and created again, or with an earlier
+                // layout that arrives late.
+                sends.dropped = !newSegmentIds.contains(entry.getKey());
+                if (!sends.dropped) {
                     continue;
                 }
                 if (sends.isIdle()) {
                     it.remove();
                 } else {
-                    startRetiring(entry.getKey(), sends, activeSegments);
+                    sends.replaced = true;
+                    if (!sends.retiring) {
+                        startRetiring(entry.getKey(), sends, activeSegments);
+                    }
                 }
             }
             this.activeSegments = layout.activeSegments();
+            activeSegmentIds = newSegmentIds;
             layoutChanges++;
+            segmentProducers.forEach((segmentId, producer) -> producer.dropped |= !newSegmentIds.contains(segmentId));
             holding = holdingSends;
         }
         if (holding) {
             scheduleRelease();
         }
 
-        // Close producers for segments that are no longer active
-        for (var entry : segmentProducers.entrySet()) {
-            if (!newSegmentIds.contains(entry.getKey())) {
-                log.info().attr("segmentId", entry.getKey())
-                        .log("Closing producer for sealed segment");
-                var producerFuture = entry.getValue();
-                closingSegmentProducers.add(producerFuture);
-                producerFuture
-                        .thenCompose(producerFuture::closeProducer)
-                        .whenComplete((__, ex) -> {
-                            closedLastSequenceId.accumulateAndGet(lastSequenceId(List.of(producerFuture)), Math::max);
-                            closingSegmentProducers.remove(producerFuture);
-                            // A producer whose creation failed, the segment having been sealed
-                            // before it attached, has nothing to close.
-                            if (ex != null && !producerFuture.isCompletedExceptionally()) {
-                                log.warn().attr("segmentId", entry.getKey())
-                                        .exceptionMessage(ex).log("Error closing producer for segment");
-                            }
-                        });
-                rememberUsedSequenceIds(entry.getKey(), producerFuture);
-                segmentProducers.remove(entry.getKey());
-                dropDispatchChain(entry.getKey());
+        dropDispatchChains(newSegmentIds);
+        // The producers with sends in flight are closed after the last one.
+        for (var segmentId : segmentProducers.keySet()) {
+            if (!newSegmentIds.contains(segmentId)) {
+                closeIfRetired(segmentId);
             }
         }
 
@@ -2276,7 +2487,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 .attr("activeSegments", newSegmentIds).log("Layout applied");
     }
 
-    /** Called when the segment producer is closing and doesn't take messages any more. */
+    /** Called when no message is on its way to the segment producer, and none follows. */
     private void rememberUsedSequenceIds(long segmentId, SegmentProducerFuture<T> producer) {
         // Without a name of its own, a new producer gets a new one from the broker.
         if (StringUtils.isNotEmpty(producerConf.getProducerName())
@@ -2290,20 +2501,24 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * Strict variant of the eager attach used at initial create time: surfaces any
      * exclusivity failure as a {@link PulsarClientException} so {@code create()} fails
      * up front instead of silently deferring the collision to first send.
+     *
+     * <p>The result can arrive on the thread of a connection, with the lock of a segment's producer. Code of the
+     * application must not run there, see {@link PulsarClientV5#deliverToApplication}.
      */
     CompletableFuture<Void> eagerAttachInitialAsync() {
         if (!requiresExclusiveAttach()) {
             return CompletableFuture.completedFuture(null);
         }
-        return CompletableFuture.runAsync(() -> {
-            for (var seg : activeSegments) {
-                try {
-                    getOrCreateSegmentProducer(seg.segmentId());
-                } catch (PulsarClientException e) {
-                    throw new CompletionException(e);
-                }
+        attachInOrder(activeSegments, (segmentId, failure) -> {
+            throw new CompletionException(V5ExceptionMappings.toV5Exception(failure));
+        }).whenComplete((__, failure) -> {
+            if (failure == null) {
+                initialAttachment.complete(null);
+            } else {
+                initialAttachment.completeExceptionally(failure);
             }
-        }, client.v4Client().getInternalExecutorService());
+        });
+        return initialAttachment;
     }
 
     private boolean requiresExclusiveAttach() {
@@ -2339,7 +2554,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         boolean[] creating = new boolean[1];
         SegmentProducerFuture<T> future = segmentProducers.computeIfAbsent(segmentId, id -> {
             creating[0] = true;
-            SegmentProducerFuture<T> created = new SegmentProducerFuture<>();
+            SegmentProducerFuture<T> created = new SegmentProducerFuture<>(id);
             // Find the segment and the URI to attach the per-segment v4 producer to.
             // Regular segments use the computed segment:// URI; legacy segments (synthetic
             // layouts wrapping an externally managed persistent:// topic) use that URI directly.
@@ -2355,7 +2570,6 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 return created;
             }
 
-            PulsarClientImpl v4Client = client.v4Client();
             // Clone the user-facing producer config so per-segment producers inherit
             // every builder knob (compression, batching, chunking, encryption,
             // initialSequenceId, accessMode, properties, ...) and not just the few
@@ -2380,20 +2594,21 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             }
             applyEntryBucketing(segConf, segment);
             segmentProducersCreated.incrementAndGet();
-            v4Client.createSegmentProducerAsync(segConf, v4Schema).whenComplete((producer, failure) -> {
-                if (failure != null) {
-                    created.completeExceptionally(failure);
-                } else {
-                    // This direct completion guard also runs when the dispatch executor has stopped.
+            var previous = closingProducers(id);
+            if (previous == null) {
+                createSegmentProducer(created, segConf);
+            } else {
+                previous.whenComplete((__, ___) -> {
                     if (isShuttingDown()) {
-                        created.closeProducer(producer);
+                        created.completeExceptionally(
+                                new PulsarClientException.AlreadyClosedException("Producer already closed"));
+                    } else if (!isActive(id)) {
+                        created.completeExceptionally(new SegmentNotActiveException(id));
+                    } else {
+                        createSegmentProducer(created, segConf);
                     }
-                    created.complete(producer);
-                    if (isShuttingDown()) {
-                        created.closeProducer(producer);
-                    }
-                }
-            });
+                });
+            }
             return created;
         });
         if (creating[0]) {
@@ -2411,7 +2626,42 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         if (isShuttingDown()) {
             future.thenAccept(future::closeProducer);
         }
+        if (creating[0]) {
+            closeIfRetired(segmentId);
+        }
         return future;
+    }
+
+    private void createSegmentProducer(SegmentProducerFuture<T> created, ProducerConfigurationData segConf) {
+        client.v4Client().createSegmentProducerAsync(segConf, v4Schema).whenComplete((producer, failure) -> {
+            if (failure != null) {
+                created.completeExceptionally(failure);
+            } else {
+                // This direct completion guard also runs when the dispatch executor has stopped.
+                if (isShuttingDown()) {
+                    created.closeProducer(producer);
+                }
+                created.complete(producer);
+                if (isShuttingDown()) {
+                    created.closeProducer(producer);
+                }
+            }
+        });
+    }
+
+    /**
+     * A segment that is back in the layout can still have a producer that is about to close. The broker refuses a
+     * second one with the same name, and a second exclusive one.
+     *
+     * @return completes when they are closed; null if there is nothing to wait for
+     */
+    private CompletableFuture<Void> closingProducers(long segmentId) {
+        if (StringUtils.isEmpty(producerConf.getProducerName()) && !requiresExclusiveAttach()) {
+            return null;
+        }
+        var closing = closingSegmentProducers.stream().filter(producer -> producer.segmentId == segmentId)
+                .map(SegmentProducerFuture::whenClosed).toArray(CompletableFuture[]::new);
+        return closing.length == 0 ? null : CompletableFuture.allOf(closing);
     }
 
     /**
@@ -2431,23 +2681,6 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             segConf.setBatchingEnabled(false);
         } else if (segConf.isBatchingEnabled()) {
             segConf.setBatcherBuilder(new EntryBucketBatcherBuilder(segment.entryBucketSplits()));
-        }
-    }
-
-    /**
-     * Sync wrapper around {@link #getOrCreateSegmentProducerAsync}. Only safe to
-     * call from user threads (never from a netty IO thread) since it blocks until
-     * the segment producer is ready.
-     */
-    private org.apache.pulsar.client.api.Producer<T> getOrCreateSegmentProducer(long segmentId)
-            throws PulsarClientException {
-        try {
-            return getOrCreateSegmentProducerAsync(segmentId).get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new PulsarClientException("Interrupted while creating segment producer", e);
-        } catch (ExecutionException e) {
-            throw V5ExceptionMappings.toV5Exception(e);
         }
     }
 }

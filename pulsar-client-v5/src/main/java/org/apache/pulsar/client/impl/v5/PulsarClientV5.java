@@ -23,6 +23,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.v5.CheckpointConsumerBuilder;
 import org.apache.pulsar.client.api.v5.ProducerBuilder;
@@ -53,6 +55,10 @@ final class PulsarClientV5 implements PulsarClient {
      */
     private final Set<ScalableTopicProducer<?>> producers = ConcurrentHashMap.newKeySet();
 
+    /** The results that {@link #deliverToApplication} has submitted, and that haven't been delivered. */
+    private final Set<Runnable> pendingDeliveries = ConcurrentHashMap.newKeySet();
+    private volatile boolean closing;
+
     PulsarClientV5(PulsarClientImpl v4Client, String description, Duration transactionTimeout) {
         this.v4Client = v4Client;
         this.description = description;
@@ -66,8 +72,48 @@ final class PulsarClientV5 implements PulsarClient {
         return v4Client;
     }
 
-    void registerProducer(ScalableTopicProducer<?> producer) {
+    /** Returns false, and closes the producer, if this client is closing. */
+    boolean registerProducer(ScalableTopicProducer<?> producer) {
         producers.add(producer);
+        // Checked after adding it: either closing the client finds the producer, or this sees that it is closing.
+        if (closing) {
+            producer.closeAsync();
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Complete a future of the application on the thread for its callbacks, instead of the one that completes the
+     * result: that can be the thread of a connection, and a callback that waits for an answer would wait for itself.
+     */
+    <T> CompletableFuture<T> deliverToApplication(CompletableFuture<T> result) {
+        CompletableFuture<T> delivered = new CompletableFuture<>();
+        result.whenComplete((value, failure) -> {
+            Runnable delivery = new Runnable() {
+                @Override
+                public void run() {
+                    pendingDeliveries.remove(this);
+                    if (failure == null) {
+                        delivered.complete(value);
+                    } else {
+                        delivered.completeExceptionally(failure);
+                    }
+                }
+            };
+            // Before submitting it: shutting down the executor discards its queue, and closing delivers these.
+            pendingDeliveries.add(delivery);
+            if (closing) {
+                ForkJoinPool.commonPool().execute(delivery);
+                return;
+            }
+            try {
+                v4Client.externalExecutorProvider().getExecutor().execute(delivery);
+            } catch (RejectedExecutionException e) {
+                ForkJoinPool.commonPool().execute(delivery);
+            }
+        });
+        return delivered;
     }
 
     void deregisterProducer(ScalableTopicProducer<?> producer) {
@@ -76,6 +122,8 @@ final class PulsarClientV5 implements PulsarClient {
 
     /** Close the V5 producers, before the v4 client and its executors. Never fails. */
     private CompletableFuture<Void> closeProducersAsync() {
+        closing = true;
+        pendingDeliveries.forEach(ForkJoinPool.commonPool()::execute);
         return CompletableFuture.allOf(producers.stream()
                 .map(producer -> producer.closeAsync().exceptionally(__ -> null))
                 .toArray(CompletableFuture[]::new));

@@ -21,12 +21,15 @@ package org.apache.pulsar.client.api.v5;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.expectThrows;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.pulsar.client.api.v5.config.ConnectionPolicy;
 import org.apache.pulsar.client.api.v5.config.ProducerAccessMode;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.testng.annotations.Test;
@@ -126,6 +129,59 @@ public class V5ProducerAccessModeTest extends V5ClientBaseTest {
         Producer<String> second = secondFuture.get(10, java.util.concurrent.TimeUnit.SECONDS);
         MessageId id = second.newMessage().value("after-takeover").send();
         assertNotNull(id);
+    }
+
+    /** Closing needs an answer that arrives on the connection's thread. */
+    @Test
+    public void testExclusiveProducerCanBeClosedInTheCallbackOfItsCreation() throws Exception {
+        runInCallbackOfCreation((client, producer) -> producer.close());
+    }
+
+    /** The client has a single thread for callbacks: the result of the second creation must not need it. */
+    @Test
+    public void testExclusiveProducerCanBeCreatedInTheCallbackOfAnotherOne() throws Exception {
+        String other = newScalableTopic(2);
+        runInCallbackOfCreation((client, producer) -> {
+            client.newProducer(Schema.string())
+                    .topic(other)
+                    .accessMode(ProducerAccessMode.EXCLUSIVE)
+                    .create()
+                    .close();
+            producer.close();
+        });
+    }
+
+    private interface ProducerCallback {
+        void accept(PulsarClient client, Producer<String> producer) throws PulsarClientException;
+    }
+
+    private void runInCallbackOfCreation(ProducerCallback callback) throws Exception {
+        String topic = newScalableTopic(2);
+        Producer<String> first = v5Client.newProducer(Schema.string())
+                .topic(topic)
+                .accessMode(ProducerAccessMode.EXCLUSIVE)
+                .create();
+        Thread testThread = Thread.currentThread();
+        PulsarClient client = track(PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .connectionPolicy(ConnectionPolicy.builder().ioThreads(1).callbackThreads(1).build())
+                .build());
+        // The first producer holds up the creation until the callback is registered.
+        CompletableFuture<Void> done = client.newProducer(Schema.string())
+                .topic(topic)
+                .accessMode(ProducerAccessMode.WAIT_FOR_EXCLUSIVE)
+                .createAsync()
+                .thenAccept(producer -> {
+                    assertNotSame(Thread.currentThread(), testThread);
+                    try {
+                        callback.accept(client, producer);
+                    } catch (PulsarClientException e) {
+                        throw new CompletionException(e);
+                    }
+                });
+        assertFalse(done.isDone());
+        first.close();
+        done.get(20, TimeUnit.SECONDS);
     }
 
     @Test

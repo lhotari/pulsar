@@ -19,12 +19,7 @@
 package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
-import io.netty.channel.ChannelDuplexHandler;
-import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelPromise;
-import io.netty.util.ReferenceCountUtil;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -32,7 +27,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -45,7 +39,6 @@ import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.api.proto.BaseCommand;
-import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -189,8 +182,7 @@ public class V5ProducerDeduplicationAcrossMergeTest extends V5ProducerDeduplicat
             Awaitility.await().until(() -> heldFrames("out SEND") == 1);
 
             admin.scalableTopics().mergeSegments(topic, parents.get(0), parents.get(1));
-            // The producer closes a sealed segment's producer only after it applied the new layout.
-            Awaitility.await().until(() -> heldFrames("out CLOSE_PRODUCER") == 1);
+            Awaitility.await().until(() -> !((ScalableTopicProducer<Long>) producer).isActive(parents.get(0)));
             assertThat(sends.get(ids[2])).isNotDone();
             assertThat(topicB.getMsgInCounter()).isEqualTo(1);
 
@@ -271,81 +263,6 @@ public class V5ProducerDeduplicationAcrossMergeTest extends V5ProducerDeduplicat
             }
             producer.close();
             consumer.close();
-        }
-    }
-
-    private record Held(String kind, ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
-    }
-
-    /**
-     * Sits before the client's connection handler and holds back the frames it is told to. Outbound frames are
-     * what the handler writes, inbound frames what it is about to read.
-     */
-    private static final class FrameControl extends ChannelDuplexHandler {
-        final List<Held> held = new CopyOnWriteArrayList<>();
-        volatile Predicate<BaseCommand> holdOutbound = cmd -> false;
-        volatile Predicate<BaseCommand> holdInbound = cmd -> false;
-        private ChannelHandlerContext context;
-
-        @Override
-        public void handlerAdded(ChannelHandlerContext ctx) {
-            context = ctx;
-        }
-
-        @Override
-        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
-            ByteBuf buf = msg instanceof ByteBufPair pair ? pair.getFirst() : (ByteBuf) msg;
-            // total size, command size, command
-            BaseCommand cmd = parse(buf, buf.readerIndex() + 4);
-            boolean hold = holdOutbound.test(cmd);
-            if (hold) {
-                held.add(new Held("out " + cmd.getType(), ctx, msg, promise));
-            } else {
-                ctx.write(msg, promise);
-            }
-        }
-
-        @Override
-        public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-            // the frame decoder stripped the total size
-            BaseCommand cmd = parse((ByteBuf) msg, ((ByteBuf) msg).readerIndex());
-            boolean hold = holdInbound.test(cmd);
-            if (hold) {
-                held.add(new Held("in " + cmd.getType(), ctx, msg, null));
-            } else {
-                ctx.fireChannelRead(msg);
-            }
-        }
-
-        private static BaseCommand parse(ByteBuf buf, int commandSizeIndex) {
-            int size = buf.getInt(commandSizeIndex);
-            BaseCommand cmd = new BaseCommand();
-            cmd.parseFrom(buf.slice(commandSizeIndex + 4, size), size);
-            return cmd;
-        }
-
-        void release() throws Exception {
-            holdOutbound = cmd -> false;
-            holdInbound = cmd -> false;
-            context.executor().submit(() -> {
-                for (Held frame : held) {
-                    if (frame.promise() == null) {
-                        frame.ctx().fireChannelRead(frame.msg());
-                        frame.ctx().fireChannelReadComplete();
-                    } else {
-                        frame.ctx().write(frame.msg(), frame.promise());
-                        frame.ctx().flush();
-                    }
-                }
-                held.clear();
-            }).get(10, TimeUnit.SECONDS);
-        }
-
-        void discard() throws Exception {
-            context.executor().submit(() -> {
-                held.forEach(frame -> ReferenceCountUtil.release(frame.msg()));
-                held.clear();
-            }).get(10, TimeUnit.SECONDS);
         }
     }
 }

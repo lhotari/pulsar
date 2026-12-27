@@ -44,4 +44,5 @@ dependencies {
     compileOnly(libs.lombok)
     annotationProcessor(libs.lombok)
     testImplementation(libs.testng)
+    testImplementation(libs.log4j.core)
 }
