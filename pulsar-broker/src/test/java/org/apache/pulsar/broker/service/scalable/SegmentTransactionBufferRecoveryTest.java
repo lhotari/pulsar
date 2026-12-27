@@ -20,8 +20,11 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -33,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBufferProvider;
@@ -212,6 +216,114 @@ public class SegmentTransactionBufferRecoveryTest extends V5ClientBaseTest {
         }
         consume();
         Awaitility.await().untilAsserted(() -> assertThat(received).containsExactly("open"));
+    }
+
+    @Test(timeOut = 90_000)
+    public void plainMessagesBeforeAnOpenTransactionStayReadableAfterALoad() throws Exception {
+        int messages = 200;
+        String[] all = new String[messages + 1];
+        TxnMetadataStore counted = spy(txnStore());
+        getPulsar().setTransactionBufferProvider(origin -> origin.getName().equals(segment)
+                ? new MetadataTransactionBuffer((PersistentTopic) origin, counted)
+                : originalProvider.newTransactionBuffer(origin));
+        // The segment is loaded already, with the original provider
+        admin.namespaces().unload(getNamespace());
+        long started = System.nanoTime();
+        try (Producer<String> producer = client.newProducer(Schema.string()).topic(topic).create()) {
+            for (int i = 0; i < messages; i++) {
+                all[i] = "plain-" + i;
+                producer.newMessage().key("k").value(all[i]).send();
+            }
+        }
+        PersistentTopic loaded = (PersistentTopic) getTopicIfExists(segment).get().orElseThrow();
+        var last = loaded.getManagedLedger().getLastConfirmedEntry();
+        // Without another publish
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore().getSegmentWatermark(segment).get())
+                .hasValueSatisfying(stored -> assertThat(PositionFactory.create(stored.value().ledgerId(),
+                        stored.value().entryId())).isEqualTo(last)));
+        long seconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started);
+        verify(counted, atLeastOnce()).casSegmentWatermark(any(), any(), any());
+        verify(counted, atMost((int) seconds + 2)).casSegmentWatermark(any(), any(), any());
+
+        Transaction open = client.newTransaction();
+        all[messages] = "open";
+        publish("open", open);
+        admin.namespaces().unload(getNamespace());
+
+        consume();
+        assertOnlyUntilTheCommit(open, List.of(all).subList(0, messages), all);
+    }
+
+    @DataProvider
+    public Object[][] outcomes() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "outcomes", timeOut = 90_000)
+    public void aMessageAboveTheStoredWatermarkIsReadableOnceTheOpenTransactionEnds(boolean commit) throws Exception {
+        publishTwoAndStoreTheWatermarkOfTheFirst();
+        Transaction open = client.newTransaction();
+        publish("open", open);
+        admin.namespaces().unload(getNamespace());
+
+        consume();
+        assertReceived("while the transaction is open", "stored");
+        if (commit) {
+            open.commit();
+            assertReceived("after the commit", "stored", "above", "open");
+        } else {
+            open.abort();
+            assertReceived("after the abort", "stored", "above");
+        }
+    }
+
+    @Test(timeOut = 90_000)
+    public void aLoadStoresTheWatermarkForALaterOpenTransaction() throws Exception {
+        publishTwoAndStoreTheWatermarkOfTheFirst();
+        admin.namespaces().unload(getNamespace());
+        PersistentTopic loaded = (PersistentTopic) getTopicIfExists(segment).get(30, TimeUnit.SECONDS).orElseThrow();
+        // Without another publish
+        awaitWatermark(loaded.getManagedLedger().getLastConfirmedEntry());
+
+        Transaction open = client.newTransaction();
+        publish("open", open);
+        admin.namespaces().unload(getNamespace());
+        consume();
+        assertReceived("while the transaction is open", "stored", "above");
+        open.commit();
+        assertReceived("after the commit", "stored", "above", "open");
+    }
+
+    /** The segment's next transaction buffer stores one watermark only: its later writes don't get to the store. */
+    private void publishTwoAndStoreTheWatermarkOfTheFirst() throws Exception {
+        AtomicInteger generations = new AtomicInteger();
+        getPulsar().setTransactionBufferProvider(origin -> {
+            if (!origin.getName().equals(segment) || generations.incrementAndGet() > 1) {
+                return originalProvider.newTransactionBuffer(origin);
+            }
+            TxnMetadataStore store = spy(txnStore());
+            AtomicInteger writes = new AtomicInteger();
+            doAnswer(call -> writes.incrementAndGet() == 1 ? call.callRealMethod() : new CompletableFuture<>())
+                    .when(store).casSegmentWatermark(any(), any(), any());
+            return new MetadataTransactionBuffer((PersistentTopic) origin, store);
+        });
+        // The segment is loaded already, with the original provider
+        admin.namespaces().unload(getNamespace());
+        publish("stored", null);
+        PersistentTopic loaded = (PersistentTopic) getTopicIfExists(segment).get().orElseThrow();
+        awaitWatermark(loaded.getManagedLedger().getLastConfirmedEntry());
+        publish("above", null);
+    }
+
+    private void awaitWatermark(Position expected) {
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore().getSegmentWatermark(segment).get())
+                .hasValueSatisfying(stored -> assertThat(PositionFactory.create(stored.value().ledgerId(),
+                        stored.value().entryId())).isEqualTo(expected)));
+    }
+
+    private void assertReceived(String when, String... expected) {
+        Awaitility.await().atMost(Duration.ofSeconds(30)).during(Duration.ofSeconds(2)).untilAsserted(() ->
+                assertThat(received).as("received %s", when).containsExactly(expected));
     }
 
     private static CompletableFuture<Void> done() {

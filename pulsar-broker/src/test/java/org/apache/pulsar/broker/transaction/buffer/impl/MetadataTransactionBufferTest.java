@@ -45,6 +45,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -446,19 +447,153 @@ public class MetadataTransactionBufferTest {
     public void watermarkRecordDeletedUnderLiveBuffer_isCreatedAgain() throws Exception {
         // A versioned write of a record that is gone fails with BadVersion, like one against a newer version: the
         // buffer must then create the record again rather than keep writing against the version of the deleted one.
+        List<Runnable> scheduled = captureScheduledWatermarkWrites();
         MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
         tb.checkIfTBRecoverCompletely().get();
         publish(tb, 1);
         Awaitility.await().untilAsserted(() -> assertThat(txnStore.getSegmentWatermark(SEGMENT).get()).isPresent());
         txnStore.deleteSegmentWatermark(SEGMENT).get();
 
-        // The write after the delete finds the record gone, the next one creates it again
+        // The write after the delete finds the record gone, the next one creates it again without another publish
         publish(tb, 2);
-        publish(tb, 3);
+        for (int write = 0; write < 2; write++) {
+            Awaitility.await().untilAsserted(() -> assertThat(scheduled).hasSize(1));
+            scheduled.remove(0).run();
+        }
 
         Awaitility.await().untilAsserted(() -> assertThat(txnStore.getSegmentWatermark(SEGMENT).get())
                 .as("watermark record after it was deleted under the live buffer")
-                .hasValueSatisfying(v -> assertThat(v.value()).isEqualTo(new SegmentWatermark(10, 3))));
+                .hasValueSatisfying(v -> assertThat(v.value()).isEqualTo(new SegmentWatermark(10, 2))));
+    }
+
+    @Test
+    public void plainPublishes_storeTheWatermarkAtOnceAndThenOncePerInterval() throws Exception {
+        List<Runnable> scheduled = captureScheduledWatermarkWrites();
+        TxnMetadataStore spyStore = spy(txnStore);
+        CompletableFuture<Void> firstWrite = new CompletableFuture<>();
+        List<SegmentWatermark> writes = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            writes.add(inv.getArgument(1));
+            return writes.size() > 1 ? inv.callRealMethod() : firstWrite.thenCompose(__ ->
+                    txnStore.casSegmentWatermark(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2)));
+        }).when(spyStore).casSegmentWatermark(any(), any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+
+        for (int entry = 1; entry <= 1000; entry++) {
+            publish(tb, entry);
+        }
+        assertThat(writes).as("writes while the first is in progress").containsExactly(new SegmentWatermark(10, 1));
+        assertThat(scheduled).isEmpty();
+        firstWrite.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(scheduled).hasSize(1));
+        for (int entry = 1001; entry <= 2000; entry++) {
+            publish(tb, entry);
+        }
+        assertThat(scheduled).hasSize(1);
+        scheduled.remove(0).run();
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getSegmentWatermark(SEGMENT).get())
+                .hasValueSatisfying(v -> assertThat(v.value()).isEqualTo(new SegmentWatermark(10, 2000))));
+
+        assertThat(writes).containsExactly(new SegmentWatermark(10, 1), new SegmentWatermark(10, 2000));
+        // Nothing left to write, and nothing scheduled, until the next publish
+        Awaitility.await().during(Duration.ofMillis(200)).untilAsserted(() -> assertThat(scheduled).isEmpty());
+        publish(tb, 2001);
+        Awaitility.await().untilAsserted(() -> assertThat(scheduled).hasSize(1));
+        assertThat(writes).hasSize(2);
+    }
+
+    @Test
+    public void failedWatermarkWrite_isRepeatedOncePerIntervalUntilTheClose() throws Exception {
+        List<Runnable> scheduled = captureScheduledWatermarkWrites();
+        TxnMetadataStore spyStore = spy(txnStore);
+        AtomicInteger writes = new AtomicInteger();
+        doAnswer(inv -> {
+            writes.incrementAndGet();
+            return CompletableFuture.failedFuture(new MetadataStoreException("store is down"));
+        }).when(spyStore).casSegmentWatermark(any(), any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        tb.checkIfTBRecoverCompletely().get();
+
+        for (int entry = 1; entry <= 1000; entry++) {
+            publish(tb, entry);
+        }
+        assertThat(writes).hasValue(1);
+        assertThat(scheduled).hasSize(1);
+        scheduled.remove(0).run();
+        assertThat(writes).hasValue(2);
+        assertThat(scheduled).as("the next attempt, without a publish").hasSize(1);
+
+        tb.closeAsync().get();
+        scheduled.remove(0).run();
+        publish(tb, 1001);
+        assertThat(writes).as("writes after the close").hasValue(2);
+        assertThat(scheduled).isEmpty();
+    }
+
+    @Test
+    public void plainEntryPublishedBeforeTheOpenTxnsFirstEntry_isCoveredByTheNextWatermarkWrite() throws Exception {
+        // A plain entry lands while a txn's first append is in the ledger: it's readable, and has to be covered by the
+        // watermark, only once the position of that append is known. No publish without a txn follows.
+        List<Runnable> scheduled = captureScheduledWatermarkWrites();
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        publish(tb, 1);
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getSegmentWatermark(SEGMENT).get()).isPresent());
+
+        List<CompletableFuture<Position>> appends = new ArrayList<>();
+        appendAndAwaitSubmission(tb, txnId, appends, submitted);
+        publish(tb, 2);
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 1));
+        assertThat(scheduled).isEmpty();
+        confirm(submitted.get(0), 3);
+        appends.get(0).get();
+
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 2));
+        assertThat(scheduled).hasSize(1);
+        scheduled.remove(0).run();
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getSegmentWatermark(SEGMENT).get())
+                .hasValueSatisfying(v -> assertThat(v.value()).isEqualTo(new SegmentWatermark(10, 2))));
+    }
+
+    /** The watermark writes that the buffers created from now on schedule, for the test to run. */
+    @Test
+    public void loadWithPlainEntriesAboveTheWatermark_storesItWithoutAPublish() throws Exception {
+        List<Runnable> scheduled = captureScheduledWatermarkWrites();
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 3));
+        new MetadataTransactionBuffer(topic, txnStore).checkIfTBRecoverCompletely().get();
+        assertThat(scheduled).as("writes for a segment without a record").isEmpty();
+
+        txnStore.casSegmentWatermark(SEGMENT, new SegmentWatermark(10, 1), Optional.of(-1L)).get();
+        new MetadataTransactionBuffer(topic, txnStore).checkIfTBRecoverCompletely().get();
+        assertThat(scheduled).as("writes for the entries above the record").hasSize(1);
+        scheduled.remove(0).run();
+        Awaitility.await().untilAsserted(() ->
+                assertThat(storedWatermark()).isEqualTo(PositionFactory.create(10, 3)));
+
+        TxnID open = new TxnID(1, 1);
+        createOpenHeader(open);
+        txnStore.appendOp(TxnIds.toKey(open), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(10, 4));
+        MetadataTransactionBuffer loadedAgain = new MetadataTransactionBuffer(topic, txnStore);
+        loadedAgain.checkIfTBRecoverCompletely().get();
+        assertThat(loadedAgain.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 3));
+        assertThat(scheduled).as("writes with an open transaction").isEmpty();
+    }
+
+    private List<Runnable> captureScheduledWatermarkWrites() {
+        captureTopicCloses();
+        List<Runnable> scheduled = Collections.synchronizedList(new ArrayList<>());
+        ScheduledExecutorService executor = topic.getBrokerService().getPulsar().getExecutor();
+        when(executor.schedule(any(Runnable.class), eq(MetadataTransactionBuffer.WATERMARK_WRITE_INTERVAL_MS),
+                eq(TimeUnit.MILLISECONDS))).thenAnswer(inv -> {
+                    scheduled.add(inv.getArgument(0));
+                    return mock(ScheduledFuture.class);
+                });
+        return scheduled;
     }
 
     @Test
