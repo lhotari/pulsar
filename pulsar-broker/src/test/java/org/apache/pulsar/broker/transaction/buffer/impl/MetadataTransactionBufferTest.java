@@ -1862,6 +1862,171 @@ public class MetadataTransactionBufferTest {
         assertThat(tb.getCommittedTxnCount()).isZero();
     }
 
+    @DataProvider
+    public Object[][] outcomesByCheckOrEvent() {
+        return new Object[][]{{TxnState.ABORTED, true}, {TxnState.ABORTED, false},
+                {TxnState.COMMITTED, true}, {TxnState.COMMITTED, false}};
+    }
+
+    /**
+     * This owner found an op record of the previous one, which has applied the outcome since and has nothing left of
+     * the txn. The look for the outcome finds no record at all, and this owner accepts its first message meanwhile.
+     * It can't know the outcome then, and takes the txn for aborted, also if it was committed.
+     */
+    @Test(dataProvider = "outcomesByCheckOrEvent")
+    public void txnIsNotTakenForCommittedWhenAMessageIsAcceptedDuringTheRead(TxnState outcome, boolean check)
+            throws Exception {
+        TxnID txn = new TxnID(1, 1);
+        String key = TxnIds.toKey(txn);
+        createOpenHeader(txn);
+        txnStore.appendOp(key, new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        CompletableFuture<Void> reading = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        assertThat(tb.isTxnOngoing(txn)).isTrue();
+        // By the recovery, and once more right after it
+        verify(held, timeout(10_000).times(2)).getHeader(key);
+        end(txn, outcome);
+        deleteOpRecords(key);
+        txnStore.deleteHeader(key, txnStore.getHeader(key).get().orElseThrow().version()).get();
+        doAnswer(inv -> {
+            reading.complete(null);
+            return release.thenCompose(__ -> txnStore.getAbortedTxn(SEGMENT, key));
+        }).when(held).getAbortedTxn(SEGMENT, key);
+
+        if (check) {
+            tb.checkHoldingTxn();
+            tb.checkHoldingTxn();
+        } else {
+            // The end of another transaction on the segment
+            txnStore.publishSegmentEvent(SEGMENT, new TxnEvent("1-2", TxnState.COMMITTED)).get();
+        }
+        reading.get(10, TimeUnit.SECONDS);
+        Position accepted = tb.appendBufferToTxn(txn, 0, payload("a")).get();
+        when(ledger.getLastConfirmedEntry()).thenReturn(accepted);
+        release.complete(null);
+
+        Awaitility.await().during(Duration.ofMillis(300)).until(() -> tb.isTxnOngoing(txn));
+        assertThat(tb.getMaxReadPosition()).isLessThan(accepted);
+        Awaitility.await().untilAsserted(() -> {
+            tb.checkHoldingTxn();
+            assertThat(tb.isTxnOngoing(txn)).isFalse();
+        });
+        assertThat(tb.isTxnAborted(txn, accepted)).isTrue();
+        assertThat(tb.getCommittedTxnCount()).isZero();
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isPresent();
+    }
+
+    /** The look has ended, but its result waits for the outcome of another txn to be stored. */
+    @Test
+    public void txnIsNotTakenForCommittedWhenAMessageIsAcceptedBeforeTheResultIsApplied() throws Exception {
+        TxnID txn = new TxnID(1, 1);
+        String key = TxnIds.toKey(txn);
+        createOpenHeader(txn);
+        txnStore.appendOp(key, new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        TxnID other = new TxnID(1, 2);
+        createOpenHeader(other);
+        tb.appendBufferToTxn(other, 0, payload("b")).get();
+        CompletableFuture<Void> storing = new CompletableFuture<>();
+        CompletableFuture<Void> stored = new CompletableFuture<>();
+        doAnswer(inv -> {
+            storing.complete(null);
+            return stored.thenCompose(__ -> txnStore.putAbortedTxn(inv.getArgument(0), inv.getArgument(1),
+                    inv.getArgument(2), inv.getArgument(3)));
+        }).when(held).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        endAndPublishEvent(other, TxnState.ABORTED);
+        storing.get(10, TimeUnit.SECONDS);
+        // By the recovery, right after it, and at the end of the other txn
+        verify(held, timeout(10_000).times(3)).getHeader(key);
+
+        abortTxn(txn);
+        deleteOpRecords(key);
+        txnStore.deleteHeader(key, txnStore.getHeader(key).get().orElseThrow().version()).get();
+        CompletableFuture<Optional<?>> look = new CompletableFuture<>();
+        doReturn(look).when(held).getAbortedTxn(SEGMENT, key);
+        tb.checkHoldingTxn();
+        tb.checkHoldingTxn();
+        verify(held, timeout(10_000)).getAbortedTxn(SEGMENT, key);
+        // Its result is waiting once this returns
+        look.complete(Optional.empty());
+        Position accepted = tb.appendBufferToTxn(txn, 0, payload("a")).get();
+        when(ledger.getLastConfirmedEntry()).thenReturn(accepted);
+        stored.complete(null);
+
+        Awaitility.await().untilAsserted(() -> {
+            tb.checkHoldingTxn();
+            assertThat(tb.isTxnOngoing(txn)).isFalse();
+        });
+        assertThat(tb.isTxnAborted(txn, accepted)).isTrue();
+        assertThat(tb.getCommittedTxnCount()).isZero();
+    }
+
+    /** The previous owner's aborted record tells the outcome, and has to cover the message accepted meanwhile. */
+    @Test
+    public void abortFoundInTheAbortedRecordIsAppliedAlsoWhenAMessageIsAcceptedDuringTheRead() throws Exception {
+        TxnID txn = new TxnID(1, 1);
+        String key = TxnIds.toKey(txn);
+        createOpenHeader(txn);
+        txnStore.appendOp(key, new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        // By the recovery, and once more right after it
+        verify(held, timeout(10_000).times(2)).getHeader(key);
+        abortTxn(txn);
+        applyAsPreviousOwner(key, TxnState.ABORTED);
+        txnStore.deleteHeader(key, txnStore.getHeader(key).get().orElseThrow().version()).get();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(inv -> txnStore.getAbortedTxn(SEGMENT, key).thenCombine(release, (aborted, __) -> aborted))
+                .when(held).getAbortedTxn(SEGMENT, key);
+        clearInvocations(held);
+
+        tb.checkHoldingTxn();
+        tb.checkHoldingTxn();
+        verify(held, timeout(10_000)).getAbortedTxn(SEGMENT, key);
+        Position accepted = tb.appendBufferToTxn(txn, 0, payload("a")).get();
+        release.complete(null);
+
+        // Without another check
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnAborted(txn, accepted)).isTrue());
+        verify(held).getHeader(key);
+        Awaitility.await().untilAsserted(() -> assertThat(opRecords(key)).isEmpty());
+        AbortedTxnRecord record = txnStore.getAbortedTxn(SEGMENT, key).get().orElseThrow().value();
+        assertThat(PositionFactory.create(record.maxLedgerId(), record.maxEntryId())).isEqualTo(accepted);
+    }
+
+    /** The header tells the outcome, whatever this owner has written since the read began. */
+    @Test
+    public void commitFoundInTheHeaderIsAppliedAlsoWhenAMessageIsAcceptedDuringTheRead() throws Exception {
+        TxnID txn = new TxnID(1, 1);
+        String key = TxnIds.toKey(txn);
+        createOpenHeader(txn);
+        txnStore.appendOp(key, new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        // By the recovery, and once more right after it
+        verify(held, timeout(10_000).times(2)).getHeader(key);
+        commitTxn(txn);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(inv -> txnStore.getHeader(key).thenCombine(release, (header, __) -> header))
+                .when(held).getHeader(key);
+        clearInvocations(held);
+
+        tb.checkHoldingTxn();
+        tb.checkHoldingTxn();
+        verify(held).getHeader(key);
+        Position accepted = tb.appendBufferToTxn(txn, 0, payload("a")).get();
+        when(ledger.getLastConfirmedEntry()).thenReturn(accepted);
+        release.complete(null);
+
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getCommittedTxnCount()).isOne());
+        assertThat(tb.isTxnAborted(txn, accepted)).isFalse();
+        assertThat(tb.getMaxReadPosition()).isEqualTo(accepted);
+    }
+
     @Test(dataProvider = "outcomes")
     public void outcomeWithoutEventIsAppliedByTheSecondCheck(TxnState outcome) throws Exception {
         TxnMetadataStore spyStore = spy(txnStore);
