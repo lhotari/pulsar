@@ -25,8 +25,10 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -60,8 +62,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -159,6 +163,8 @@ public class ScalableTopicProducerOrderingTest {
     private final Map<String, Runnable> whileEncoding = new ConcurrentHashMap<>();
     /** Runs once, while the next message is built for a segment producer. */
     private Runnable whileBuilding;
+    /** Runs once when a message is handed to a segment producer, before that has it. */
+    private Runnable whileHandingOver;
     /** Runs once, when the last message was taken from the queue but its registration isn't checked yet. */
     private Runnable afterTaken;
     /** The number of messages that wait behind the one for {@link #afterTaken}. */
@@ -186,6 +192,7 @@ public class ScalableTopicProducerOrderingTest {
         closes.clear();
         whileEncoding.clear();
         whileBuilding = null;
+        whileHandingOver = null;
         afterTaken = null;
         waitingAfterTaken = 0;
         refused.clear();
@@ -1341,6 +1348,106 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(producer.closeAsync()).isCompleted();
     }
 
+    private enum HandOverStep { CHECK_REGISTRATION, BUILD, HAND_OVER }
+
+    /** A message in a transaction goes through the queue, the others are handed over directly. */
+    @DataProvider(name = "stepsOfAHandOver")
+    public static Object[][] stepsOfAHandOver() {
+        return new Object[][] {{HandOverStep.BUILD, false}, {HandOverStep.HAND_OVER, false},
+                {HandOverStep.CHECK_REGISTRATION, true}, {HandOverStep.BUILD, true}, {HandOverStep.HAND_OVER, true}};
+    }
+
+    /** Without a send timeout, nothing else would end the send. */
+    @Test(dataProvider = "stepsOfAHandOver")
+    public void anErrorBeforeAMessageIsHandedOverEndsItsSend(HandOverStep step, boolean transactional) {
+        create(L1, 0);
+        var test = new TestTransaction();
+        send(KEY_B, "a");
+        send(KEY_B, "b", test);
+        // Another thread can hand this one over, once its topic is registered.
+        awaitValues(2, "a", "b");
+        completeAll();
+        sent.clear();
+
+        Error error = new AssertionError("injected");
+        Runnable failing = () -> {
+            throw error;
+        };
+        switch (step) {
+            case CHECK_REGISTRATION -> afterTaken = failing;
+            case BUILD -> whileBuilding = failing;
+            case HAND_OVER -> whileHandingOver = failing;
+        }
+        var c = transactional ? send(KEY_B, "c", test) : send(KEY_B, "c");
+        Awaitility.await().pollInSameThread().untilAsserted(() -> {
+            dispatchExecutor.runAll();
+            assertThat(c).isDone();
+        });
+        assertThat(c).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
+                .havingCause().isInstanceOf(org.apache.pulsar.client.api.v5.PulsarClientException.class)
+                .withCause(error);
+        assertThat(memory.currentUsage()).isZero();
+
+        var d = send(KEY_B, "d");
+        awaitValues(2, "d");
+        completeAll();
+        assertThat(d).isCompleted();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
+    @Test
+    public void anErrorAfterAMessageIsHandedOverDoesNotFailItsSend() {
+        create(L1, 1000);
+        send(KEY_B, "a");
+        completeAll();
+        sent.clear();
+        producer.afterV4EnqueueHook = __ -> {
+            producer.afterV4EnqueueHook = null;
+            throw new AssertionError("injected");
+        };
+        var b = send(KEY_B, "b");
+        assertThat(b).isNotDone();
+        var c = send(KEY_B, "c");
+        assertThat(values(2)).containsExactly("b", "c");
+        completeAll();
+        assertThat(c).isCompleted();
+        fire(sendTimeouts.get(1));
+        assertTimedOut(b);
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
+    /** The segment is dropped while the message is built, and an error follows when a successor has the message. */
+    @Test
+    public void anErrorAfterASuccessorHasAMessageDoesNotFailItsSend() {
+        create(L0, 0);
+        send(KEY_A, "a");
+        completeAll();
+        sent.clear();
+        AtomicBoolean thrown = new AtomicBoolean();
+        whileBuilding = () -> {
+            applyLayout(L1, L0);
+            dispatchExecutor.afterExecute = () -> {
+                if (!values(1).isEmpty() && thrown.compareAndSet(false, true)) {
+                    throw new AssertionError("injected");
+                }
+            };
+        };
+        var b = send(KEY_A, "b");
+        assertThat(thrown).isTrue();
+        assertThat(b).isNotDone();
+        assertThat(values(0)).isEmpty();
+        assertThat(values(1)).containsExactly("b");
+
+        var c = send(KEY_A, "c");
+        assertThat(values(1)).containsExactly("b", "c");
+        completeAll();
+        assertThat(segmentOf(b)).isEqualTo(1);
+        assertThat(c).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
     @Test
     public void anErrorWhileAMessageIsBuiltLetsTheMessagesBehindItGo() {
         create(L1, 0);
@@ -2225,6 +2332,278 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(closes).containsExactly(0L);
     }
 
+    /** As the one before, but not the first message of the segment: it is handed over without a queue. */
+    @Test
+    public void aLaterMessageWhoseSegmentIsDroppedWhileItIsBuiltSkipsIt() {
+        create(L0);
+        send(KEY_A, "a");
+        completeAll();
+        whileBuilding = () -> applyLayout(L1, L0);
+        var b = send(KEY_A, "b");
+        assertThat(values(0)).containsExactly("a");
+        assertThat(values(1)).containsExactly("b");
+        completeAll();
+        assertThat(segmentOf(b)).isEqualTo(1);
+        assertThat(closes).containsExactly(0L);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aMessageThatTimesOutWhileItIsBuiltIsNotHandedOver() {
+        create(L1, 1000);
+        send(KEY_B, "a");
+        completeAll();
+        whileBuilding = () -> fire(sendTimeouts.get(1));
+        var b = send(KEY_B, "b");
+        assertTimedOut(b);
+        send(KEY_B, "c");
+        assertThat(values(2)).containsExactly("a", "c");
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void aMessageSentWhileAnotherIsBuiltComesAfterIt() {
+        create(L1);
+        send(KEY_B, "a");
+        whileBuilding = () -> {
+            send(KEY_B, "c");
+            assertThat(values(2)).containsExactly("a");
+            assertThat(producer.queuedDispatchCount()).isEqualTo(1);
+        };
+        send(KEY_B, "b");
+        assertThat(values(2)).containsExactly("a", "b", "c");
+        assertThat(producer.queuedDispatchCount()).isZero();
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void messagesOfSeveralThreadsKeepTheirOrderBehindOneThatIsBuilt() {
+        // Without a send timeout: the test's timer isn't made for several threads.
+        create(L1, 0);
+        send(KEY_B, "first");
+        int threads = 4;
+        int messages = 50;
+        whileBuilding = () -> {
+            List<CompletableFuture<Void>> senders = new ArrayList<>();
+            try (var executor = Executors.newFixedThreadPool(threads)) {
+                for (int i = 0; i < threads; i++) {
+                    int thread = i;
+                    senders.add(CompletableFuture.runAsync(() -> {
+                        for (int j = 0; j < messages; j++) {
+                            producer.sendInternalAsync(KEY_B, thread + "-" + j,
+                                    null, null, null, null, null, null, null);
+                        }
+                    }, executor));
+                }
+            }
+            assertThat(senders).allSatisfy(sender -> assertThat(sender).isCompleted());
+            assertThat(producer.queuedDispatchCount()).isEqualTo(threads * messages);
+        };
+        send(KEY_B, "second");
+        List<String> values = values(2);
+        assertThat(values).hasSize(2 + threads * messages).startsWith("first", "second");
+        for (int i = 0; i < threads; i++) {
+            String thread = i + "-";
+            assertThat(values.stream().filter(value -> value.startsWith(thread)))
+                    .containsExactlyElementsOf(IntStream.range(0, messages).mapToObj(j -> thread + j).toList());
+        }
+        completeAll();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /**
+     * "c" is on its way to the queue behind "b", which is handed over directly, when their segment is dropped. The
+     * segment comes back later.
+     */
+    @Test
+    public void aSegmentThatComesBackDoesNotInheritTheFailureOfAQueueStartedAfterItWasDropped() {
+        create(L0, 0);
+        send(KEY_A, "a");
+        completeAll();
+        whileBuilding = () -> {
+            producer.queuedDispatchHook = __ -> {
+                producer.queuedDispatchHook = null;
+                applyLayout(L1, L0);
+            };
+            send(KEY_A, "c");
+        };
+        send(KEY_A, "b");
+        assertThat(values(1)).containsExactly("b", "c");
+        completeAll();
+
+        applyLayout(L0, L1);
+        var d = send(KEY_A, "d");
+        assertThat(values(0)).containsExactly("a", "d");
+        completeAll();
+        assertThat(d).isCompleted();
+        assertThat(producer.inFlightSendCount()).isZero();
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
+    /** "b" times out while it is handed over. Its segment is dropped and comes back, with a new producer. */
+    @Test(dataProvider = "booleans")
+    public void aMessageOfASegmentThatIsBackGoesToItsNewProducer(boolean transactional) {
+        create(L0, 1000);
+        send(KEY_A, "a");
+        completeAll();
+        var test = new TestTransaction();
+        AtomicReference<CompletableFuture<?>> c = new AtomicReference<>();
+        whileBuilding = () -> {
+            fire(sendTimeouts.get(1));
+            applyLayout(L1, L0);
+            applyLayout(L0, L1);
+            assertThat(closes).containsExactly(0L);
+            c.set(transactional ? send(KEY_A, "c", test) : send(KEY_A, "c"));
+        };
+        var b = send(KEY_A, "b");
+        assertTimedOut(b);
+        awaitValues(0, "a", "c");
+        assertThat(refused).isEmpty();
+        assertThat(sent.get(1).producer()).isNotSameAs(sent.get(0).producer());
+        completeAll();
+        assertThat(c.get()).isCompleted();
+        if (transactional) {
+            assertThat(test.txn.async().commit()).succeedsWithin(10, TimeUnit.SECONDS);
+        }
+        assertThat(closes).containsExactly(0L);
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
+    /**
+     * As above, with an exclusive producer, which attaches to the segment by itself when it is back. That fails while
+     * "c" is about to follow "b".
+     */
+    @Test
+    public void aMessageOfASegmentThatIsBackIsSentIfTheAttachmentFailsMeanwhile() {
+        accessMode = ProducerAccessMode.Exclusive;
+        create(L0, 1000);
+        send(KEY_A, "a");
+        completeAll();
+        var creation = new CompletableFuture<Producer<String>>();
+        createSegment0With(() -> creation);
+        AtomicReference<CompletableFuture<?>> c = new AtomicReference<>();
+        whileBuilding = () -> {
+            fire(sendTimeouts.get(1));
+            applyLayout(L1, L0);
+            applyLayout(L0, L1);
+            c.set(send(KEY_A, "c"));
+            producer.currentProducerHook = () -> {
+                producer.currentProducerHook = null;
+                createSegment0With(() -> CompletableFuture.completedFuture(segmentProducer(0)));
+                creation.completeExceptionally(new ProducerBusyException("injected"));
+            };
+        };
+        assertTimedOut(send(KEY_A, "b"));
+        assertThat(creation).isCompletedExceptionally();
+        awaitValues(0, "a", "c");
+        completeAll();
+        assertThat(c.get()).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
+    /** If something goes wrong with the messages behind a hand-over, they fail, and the segment stays usable. */
+    @Test
+    public void anUnexpectedFailureFailsTheMessagesBehindAHandOver() {
+        create(L1, 0);
+        send(KEY_B, "a");
+        completeAll();
+        TransactionV5 txn = spy(new TestTransaction().txn);
+        AtomicReference<CompletableFuture<?>> c = new AtomicReference<>();
+        AtomicReference<CompletableFuture<?>> d = new AtomicReference<>();
+        whileBuilding = () -> {
+            c.set(producer.sendInternalAsync(KEY_B, "c", null, null, null, null, null, null, txn));
+            d.set(send(KEY_B, "d"));
+            doThrow(new IllegalStateException("injected")).when(txn).doneRegistration(any());
+        };
+        var b = send(KEY_B, "b");
+        for (var send : List.of(c.get(), d.get())) {
+            assertThat(send).failsWithin(0, TimeUnit.SECONDS).withThrowableThat().withStackTraceContaining("injected");
+        }
+        var e = send(KEY_B, "e");
+        assertThat(values(2)).containsExactly("a", "b", "e");
+        completeAll();
+        assertThat(b).isCompleted();
+        assertThat(e).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
+    @Test
+    public void aRegistrationThatCannotBeStartedFailsOnlyItsMessage() {
+        create(L1, 0);
+        send(KEY_B, "a");
+        completeAll();
+        TransactionV5 txn = spy(new TestTransaction().txn);
+        doThrow(new RejectedExecutionException("injected")).when(txn).registerTopic(any());
+        AtomicReference<CompletableFuture<?>> c = new AtomicReference<>();
+        AtomicReference<CompletableFuture<?>> d = new AtomicReference<>();
+        whileBuilding = () -> {
+            c.set(producer.sendInternalAsync(KEY_B, "c", null, null, null, null, null, null, txn));
+            d.set(send(KEY_B, "d"));
+        };
+        var b = send(KEY_B, "b");
+        assertThat(values(2)).containsExactly("a", "b", "d");
+        assertThat(c.get()).failsWithin(0, TimeUnit.SECONDS).withThrowableThat().havingCause()
+                .withCauseInstanceOf(RejectedExecutionException.class);
+        completeAll();
+        assertThat(b).isCompleted();
+        assertThat(d.get()).isCompleted();
+        assertThat(memory.currentUsage()).isZero();
+        assertThat(producer.closeAsync()).isCompleted();
+    }
+
+    /**
+     * The message has timed out and nothing is in flight to its segment, which is dropped, but its hand-over
+     * isn't over.
+     *
+     * @param back the segment comes back meanwhile and gets another message
+     */
+    @Test(dataProvider = "booleans")
+    public void closeWaitsForAHandOverThatOutlivesItsMessageAndItsSegment(boolean back) {
+        create(L0, 1000);
+        send(KEY_A, "a");
+        completeAll();
+        AtomicReference<CompletableFuture<Void>> closed = new AtomicReference<>();
+        whileBuilding = () -> {
+            fire(sendTimeouts.get(1));
+            applyLayout(L1, L0);
+            if (back) {
+                applyLayout(L0, L1);
+                send(KEY_A, "c");
+            }
+            assertThat(producer.inFlightSendCount()).isEqualTo(back ? 1 : 0);
+            closed.set(producer.closeAsync());
+            assertThat(closed.get()).isNotDone();
+        };
+        var b = send(KEY_A, "b");
+        assertTimedOut(b);
+        assertThat(closed.get()).isCompleted();
+        assertThat(values(0)).containsExactly("a");
+        assertThat(producer.inFlightSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void theClientCanBeClosedWhenTheProducerHasClosedAfterAHandOver() {
+        create(L1);
+        client.registerProducer(producer);
+        send(KEY_B, "a");
+        completeAll();
+        AtomicReference<CompletableFuture<Void>> clientClosed = new AtomicReference<>();
+        whileBuilding = () -> producer.closeAsync().thenRun(() -> clientClosed.set(client.closeAsync()));
+        var b = send(KEY_B, "b");
+        assertClosedFailure(b);
+        assertThat(clientClosed.get()).isCompleted();
+        assertThat(values(2)).containsExactly("a");
+        assertThat(memory.currentUsage()).isZero();
+    }
+
     /** The segment's refusal would make the commit fail. */
     @Test
     public void aTransactionCanBeCommittedWhenASegmentIsDroppedWhileItsMessageIsBuilt() {
@@ -2973,6 +3352,11 @@ public class ScalableTopicProducerOrderingTest {
                 return builder;
             });
             Answer<CompletableFuture<MessageId>> enqueue = invocation -> {
+                Runnable handingOver = whileHandingOver;
+                whileHandingOver = null;
+                if (handingOver != null) {
+                    handingOver.run();
+                }
                 CompletableFuture<MessageId> result = new CompletableFuture<>();
                 Throwable end = ended.get(producer);
                 if (end != null || closedSegments.contains(segmentId)) {
@@ -3143,14 +3527,20 @@ public class ScalableTopicProducerOrderingTest {
         private boolean running;
         volatile boolean paused;
         private volatile boolean shutdown;
+        /** Runs at the end of each call of {@link #execute} that isn't made by a task. */
+        private Runnable afterExecute;
 
         @Override
         public void execute(Runnable task) {
             if (shutdown) {
                 throw new RejectedExecutionException("shut down");
             }
+            boolean calledByTask = running;
             tasks.add(task);
             runAll();
+            if (afterExecute != null && !calledByTask) {
+                afterExecute.run();
+            }
         }
 
         void runAll() {
