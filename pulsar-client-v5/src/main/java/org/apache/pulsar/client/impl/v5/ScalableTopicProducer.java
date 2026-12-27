@@ -197,6 +197,15 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     private final ConcurrentHashMap<Long, SegmentProducerFuture<T>> segmentProducers = new ConcurrentHashMap<>();
 
     /**
+     * The segment producers that a layout has dropped, until they are closed: acknowledgements can still
+     * arrive for them. Added here before they are removed from {@link #segmentProducers}.
+     */
+    private final Set<SegmentProducerFuture<T>> closingSegmentProducers = ConcurrentHashMap.newKeySet();
+
+    /** The highest sequence ID published by the segment producers that a layout has dropped and that are closed. */
+    private final AtomicLong closedLastSequenceId = new AtomicLong(-1);
+
+    /**
      * Per-segment dispatch chain. Each head drains a removable ordered queue whose sole job
      * is to call {@code v4Producer.sendAsync(...)} (normally a fast, synchronous queue insert).
      * This serializes the v4-side dispatch in
@@ -376,7 +385,15 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         // that sets initialSequenceId(N) and immediately reads lastSequenceId() sees N.
         long max = producerConf.getInitialSequenceId() == null
                 ? -1L : producerConf.getInitialSequenceId();
-        for (var future : segmentProducers.values()) {
+        // In the order in which a dropped producer goes through them, so that it isn't missed.
+        max = Math.max(max, lastSequenceId(segmentProducers.values()));
+        max = Math.max(max, lastSequenceId(closingSegmentProducers));
+        return Math.max(max, closedLastSequenceId.get());
+    }
+
+    private long lastSequenceId(Collection<SegmentProducerFuture<T>> producers) {
+        long max = -1;
+        for (var future : producers) {
             // Best-effort: only consult producers that have finished initializing.
             if (future.isDone() && !future.isCompletedExceptionally()) {
                 max = Math.max(max, future.join().getLastSequenceId());
@@ -2229,9 +2246,12 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 log.info().attr("segmentId", entry.getKey())
                         .log("Closing producer for sealed segment");
                 var producerFuture = entry.getValue();
+                closingSegmentProducers.add(producerFuture);
                 producerFuture
                         .thenCompose(producerFuture::closeProducer)
                         .whenComplete((__, ex) -> {
+                            closedLastSequenceId.accumulateAndGet(lastSequenceId(List.of(producerFuture)), Math::max);
+                            closingSegmentProducers.remove(producerFuture);
                             // A producer whose creation failed, the segment having been sealed
                             // before it attached, has nothing to close.
                             if (ex != null && !producerFuture.isCompletedExceptionally()) {

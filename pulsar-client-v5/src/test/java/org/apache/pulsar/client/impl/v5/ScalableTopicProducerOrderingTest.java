@@ -116,6 +116,8 @@ public class ScalableTopicProducerOrderingTest {
     private final Set<Long> closedSegments = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> segmentIds = new HashMap<>();
     private final List<TestTimeout> sendTimeouts = new ArrayList<>();
+    /** What the segment producers' {@code getLastSequenceId} returns, -1 by default. */
+    private final Map<Long, Long> lastSequenceIds = new ConcurrentHashMap<>();
     private TestExecutor dispatchExecutor;
     private ExecutorService completionExecutor;
     private ExecutorProvider external;
@@ -145,6 +147,7 @@ public class ScalableTopicProducerOrderingTest {
         afterTaken = null;
         refused.clear();
         batching = false;
+        lastSequenceIds.clear();
         segmentCloseResult = CompletableFuture.completedFuture(null);
         for (var layout : List.of(L0, L1, L2, ALL_MERGED, MERGED, MERGED_THEN_SPLIT)) {
             for (var segment : layout.activeSegments()) {
@@ -563,6 +566,29 @@ public class ScalableTopicProducerOrderingTest {
         verify(v4).closeAsync();
         assertThat(a1).isCompletedExceptionally();
         assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
+    public void lastSequenceIdDoesNotFallBackWhenALayoutDropsItsSegment() {
+        segmentCloseResult = new CompletableFuture<>();
+        create(L0);
+        lastSequenceIds.put(0L, 41L);
+        send(KEY_A, "a");
+        assertThat(producer.lastSequenceId()).isEqualTo(41);
+
+        // Dropped, but not closed yet: an acknowledgement still arrives.
+        applyLayout(L1, L0);
+        assertThat(closedSegments).containsExactly(0L);
+        assertThat(producer.lastSequenceId()).isEqualTo(41);
+        lastSequenceIds.put(0L, 42L);
+        assertThat(producer.lastSequenceId()).isEqualTo(42);
+
+        segmentCloseResult.complete(null);
+        assertThat(producer.lastSequenceId()).isEqualTo(42);
+        lastSequenceIds.put(1L, 43L);
+        send(KEY_A, "b");
+        completeAll();
+        assertThat(producer.lastSequenceId()).isEqualTo(43);
     }
 
     @Test
@@ -1738,6 +1764,7 @@ public class ScalableTopicProducerOrderingTest {
             }
             return builder;
         });
+        when(producer.getLastSequenceId()).thenAnswer(__ -> lastSequenceIds.getOrDefault(segmentId, -1L));
         when(producer.closeAsync()).thenAnswer(__ -> {
             closedSegments.add(segmentId);
             return segmentCloseResult;
