@@ -1,0 +1,295 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pulsar.broker.transaction.pendingack.impl;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import com.google.common.util.concurrent.Uninterruptibles;
+import io.netty.util.concurrent.DefaultThreadFactory;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
+import org.apache.commons.lang3.tuple.MutablePair;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
+import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.apache.pulsar.transaction.common.exception.TransactionConflictException;
+import org.mockito.ArgumentCaptor;
+import org.testng.annotations.AfterMethod;
+import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
+import org.testng.annotations.Test;
+
+/**
+ * A record of an older version doesn't tell whether its ack was accepted, so the replay has to make the same decision
+ * as the version that wrote it, even where that decision was wrong. Otherwise an ack of another message in the same
+ * record can get lost. These tests also pass on the versions that write the record of an ack before they check it.
+ */
+@Test(groups = "broker")
+public class PendingAckReplayCompatibilityTest {
+
+    private static final Position BATCH = PositionFactory.create(3, 0);
+    private static final MutablePair<Position, Integer> Y = MutablePair.of(PositionFactory.create(3, 1), 1);
+    private static final TxnID TXN1 = new TxnID(0, 1);
+    private static final TxnID TXN2 = new TxnID(0, 2);
+    private static final TxnID TXN3 = new TxnID(0, 3);
+    private static final TxnID TXN4 = new TxnID(0, 4);
+
+    private PersistentSubscription subscription;
+    private ExecutorService pinnedExecutor;
+    private InMemoryPendingAckLog log;
+    private PendingAckHandleImpl handle;
+
+    @BeforeMethod
+    public void setUp() throws Exception {
+        pinnedExecutor = Executors.newSingleThreadExecutor(new DefaultThreadFactory("pending-ack-pinned"));
+        subscription = mock(PersistentSubscription.class, RETURNS_DEEP_STUBS);
+        when(subscription.getTopicName()).thenReturn("persistent://public/default/topic");
+        when(subscription.getName()).thenReturn("sub");
+        when(subscription.getLastCursorResetFuture()).thenReturn(null);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(2, -1));
+        when(subscription.acknowledgeMessageAsync(anyList(), any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        log = new InMemoryPendingAckLog();
+        TransactionPendingAckStoreProvider provider = mock(TransactionPendingAckStoreProvider.class);
+        when(provider.checkInitializedBefore(subscription)).thenReturn(CompletableFuture.completedFuture(true));
+        when(provider.newPendingAckStore(subscription)).thenReturn(CompletableFuture.completedFuture(log));
+        var pulsar = subscription.getTopic().getBrokerService().getPulsar();
+        when(pulsar.getTransactionExecutorProvider().getExecutor(any(PendingAckHandleImpl.class)))
+                .thenReturn(pinnedExecutor);
+        when(pulsar.getTransactionPendingAckStoreProvider()).thenReturn(provider);
+        load();
+    }
+
+    @AfterMethod(alwaysRun = true)
+    public void tearDown() throws Exception {
+        if (handle != null) {
+            handle.closeAsync().get(10, TimeUnit.SECONDS);
+        }
+        if (pinnedExecutor != null) {
+            pinnedExecutor.shutdownNow();
+        }
+    }
+
+    /** The last word of the ack set is trimmed, so the second ack of the last message isn't noticed. */
+    @Test
+    public void testLastMessageOfLargeBatchTwice() throws Exception {
+        accept(TXN1, part(65, -1));
+        accept(TXN1, part(65, -1), Y);
+
+        reload();
+
+        assertThat(commit(TXN1)).containsOnlyKeys(BATCH, Y.left);
+    }
+
+    @Test
+    public void testLastMessageOfLargeBatchThatTheCursorHas() throws Exception {
+        when(subscription.getCursor().getBatchPositionAckSet(BATCH)).thenReturn(new long[] {-1});
+        accept(TXN1, part(65, -1), Y);
+
+        reload();
+
+        assertThat(commit(TXN1)).containsOnlyKeys(BATCH, Y.left);
+    }
+
+    @Test
+    public void testAckOfBatchThatOtherTransactionsAcknowledgedCompletely() throws Exception {
+        accept(TXN1, part(2, 0b10));
+        accept(TXN2, part(2, 0b01));
+        accept(TXN3, part(2, 0b01), Y);
+
+        reload();
+
+        assertThat(commit(TXN3)).containsOnlyKeys(BATCH, Y.left);
+    }
+
+    @Test
+    public void testAbortOfSameMessageWithoutBatchSize() throws Exception {
+        accept(TXN1, part(2, 0b10));
+        accept(TXN2, part(0, 0b10));
+        abort(TXN2);
+        assertThat(pending()).containsEntry(BATCH, "[2]");
+        reject(TXN3, MutablePair.of(BATCH, 2));
+        abort(TXN3);
+
+        reload();
+
+        abort(TXN1);
+        reload();
+    }
+
+    @Test
+    public void testAckRejectedAfterAbortNextToAckWithoutBatchSize() throws Exception {
+        accept(TXN1, part(2, 0b10));
+        accept(TXN2, part(0, 0b01));
+        abort(TXN1);
+        reject(TXN3, part(2, 0b10), Y);
+        accept(TXN4, Y);
+        abort(TXN3);
+
+        reload();
+
+        assertThat(commit(TXN4)).containsOnlyKeys(Y.left);
+    }
+
+    @Test
+    public void testDisjointAcksWithoutBatchSizeOrWithZeroWords() throws Exception {
+        accept(TXN1, part(65, -2, 1));
+        accept(TXN2, part(0, -1), Y);
+        Position otherBatch = PositionFactory.create(3, 2);
+        accept(TXN1, MutablePair.of(AckSetStateUtil.createPositionWithAckSet(3, 2, new long[] {0b10, 0}), 2));
+        accept(TXN2, MutablePair.of(AckSetStateUtil.createPositionWithAckSet(3, 2, new long[] {0b01}), 2));
+
+        reload();
+
+        assertThat(commit(TXN2)).containsOnlyKeys(BATCH, Y.left, otherBatch);
+    }
+
+    /** The first one counts. New requests have no such record. */
+    @Test
+    public void testPartAndWholeMessageInOneRecord() throws Exception {
+        log.appendIndividualAck(TXN1, List.of(part(2, 0b10), MutablePair.of(BATCH, 2)));
+        log.appendIndividualAck(TXN2, List.of(part(2, 0b01), Y));
+        log.appendAbortMark(TXN1, AckType.Individual);
+
+        load();
+
+        assertThat(commit(TXN2)).containsEntry(BATCH, "[1]").containsOnlyKeys(BATCH, Y.left);
+    }
+
+    @DataProvider
+    public Object[][] conflictingAcks() {
+        var part = part(2, 0b10);
+        return new Object[][] {
+                {AckType.Individual, List.of(Y), List.of(Y)},
+                {AckType.Individual, List.of(part), List.of(Y, part)},
+                {AckType.Cumulative, List.of(Y), List.of(Y)}};
+    }
+
+    /**
+     * The abort of transaction 2 is requested right after its ack, which conflicts with transaction 1. The record of
+     * the ack must not come after the mark of the abort.
+     */
+    @Test(dataProvider = "conflictingAcks")
+    public void testConflictingAckIsNotRecordedAfterAbort(AckType ackType, List<MutablePair<Position, Integer>> acks,
+            List<MutablePair<Position, Integer>> conflictingAcks) throws Exception {
+        acknowledge(ackType, TXN1, acks).get(10, TimeUnit.SECONDS);
+        log.hold = true;
+        CompletableFuture<Void> abort1 = handle.abortTxn(TXN1, null, 0);
+        log.awaitHeld(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        pinnedExecutor.execute(() -> Uninterruptibles.awaitUninterruptibly(resume));
+
+        CompletableFuture<Void> ack2 = acknowledge(ackType, TXN2, conflictingAcks);
+        log.release();
+        CompletableFuture<Void> abort2 = handle.abortTxn(TXN2, null, 0);
+        resume.countDown();
+        abort1.get(10, TimeUnit.SECONDS);
+        abort2.get(10, TimeUnit.SECONDS);
+        assertThatThrownBy(() -> ack2.get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TransactionConflictException.class);
+
+        load();
+        acknowledge(ackType, TXN3, conflictingAcks).get(10, TimeUnit.SECONDS);
+    }
+
+    private CompletableFuture<Void> acknowledge(AckType ackType, TxnID txn,
+                                                List<MutablePair<Position, Integer>> acks) {
+        return ackType == AckType.Cumulative ? handle.cumulativeAcknowledgeMessage(txn, List.of(acks.get(0).left))
+                : handle.individualAcknowledgeMessage(txn, acks);
+    }
+
+    /** An ack in {@link #BATCH}. The bits of the acknowledged messages are 0. */
+    private static MutablePair<Position, Integer> part(int batchSize, long... ackSet) {
+        return MutablePair.of(AckSetStateUtil.createPositionWithAckSet(3, 0, ackSet), batchSize);
+    }
+
+    @SafeVarargs
+    private void accept(TxnID txn, MutablePair<Position, Integer>... acks) throws Exception {
+        handle.individualAcknowledgeMessage(txn, List.of(acks)).get(10, TimeUnit.SECONDS);
+    }
+
+    /** Adds the record of the rejected ack that older versions write. */
+    @SafeVarargs
+    private void reject(TxnID txn, MutablePair<Position, Integer>... acks) {
+        int records = log.records.size();
+        assertThatThrownBy(() -> handle.individualAcknowledgeMessage(txn, List.of(acks)).get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TransactionConflictException.class);
+        if (log.records.size() == records) {
+            log.appendIndividualAck(txn, List.of(acks));
+        }
+    }
+
+    private void abort(TxnID txn) throws Exception {
+        handle.abortTxn(txn, null, 0).get(10, TimeUnit.SECONDS);
+    }
+
+    /** Returns the acks that the commit passes to the cursor. */
+    private Map<Position, String> commit(TxnID txn) throws Exception {
+        handle.commitTxn(txn, Map.of(), 0).get(10, TimeUnit.SECONDS);
+        ArgumentCaptor<List<Position>> positions = ArgumentCaptor.captor();
+        verify(subscription).acknowledgeMessageAsync(positions.capture(), eq(AckType.Individual), any());
+        Map<Position, String> acks = new TreeMap<>();
+        positions.getValue().forEach(position -> acks.put(position, ackSet(position)));
+        return acks;
+    }
+
+    private Map<Position, String> pending() {
+        Map<Position, String> acks = new TreeMap<>();
+        handle.getIndividualAckPositions().forEach((position, ack) -> acks.put(position, ackSet(ack.left)));
+        return acks;
+    }
+
+    private static String ackSet(Position position) {
+        long[] ackSet = AckSetStateUtil.getAckSetArrayOrNull(position);
+        return ackSet == null ? "whole" : Arrays.toString(ackSet);
+    }
+
+    /** The replay must restore the same pending acks. */
+    private void reload() throws Exception {
+        Map<Position, String> before = pending();
+        load();
+        assertThat(pending()).isEqualTo(before);
+    }
+
+    private void load() throws Exception {
+        if (handle != null) {
+            handle.closeAsync().get(10, TimeUnit.SECONDS);
+        }
+        handle = new PendingAckHandleImpl(subscription);
+        handle.pendingAckHandleFuture().get(10, TimeUnit.SECONDS);
+    }
+}

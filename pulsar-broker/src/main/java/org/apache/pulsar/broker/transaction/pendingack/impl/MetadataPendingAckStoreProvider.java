@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.transaction.pendingack.impl;
 
 import java.util.concurrent.CompletableFuture;
+import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
@@ -33,9 +34,10 @@ public class MetadataPendingAckStoreProvider implements TransactionPendingAckSto
 
     @Override
     public CompletableFuture<PendingAckStore> newPendingAckStore(PersistentSubscription subscription) {
-        TxnMetadataStore txnStore = new TxnMetadataStore(
-                subscription.getTopic().getBrokerService().getPulsar().getLocalMetadataStore());
-        return CompletableFuture.completedFuture(new MetadataPendingAckStore(subscription, txnStore));
+        PulsarService pulsar = subscription.getTopic().getBrokerService().getPulsar();
+        TxnMetadataStore txnStore = new TxnMetadataStore(pulsar.getLocalMetadataStore());
+        return CompletableFuture.completedFuture(
+                new MetadataPendingAckStore(subscription, txnStore, pulsar.getTransactionTimer()));
     }
 
     @Override

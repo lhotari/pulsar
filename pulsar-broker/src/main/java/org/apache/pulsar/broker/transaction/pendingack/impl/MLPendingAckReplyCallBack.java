@@ -81,9 +81,8 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
 
     @Override
     public void replayFailed(Throwable t) {
-        synchronized (pendingAckHandle) {
-            pendingAckHandle.exceptionHandleFuture(t);
-        }
+        // Without the lock of the handle: this completes the futures of the handle and of the queued requests
+        pendingAckHandle.exceptionHandleFuture(t);
     }
 
     @Override
