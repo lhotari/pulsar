@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.transaction.buffer.impl;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -31,6 +32,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -117,6 +121,13 @@ import org.apache.pulsar.metadata.api.Stat;
 @CustomLog
 public class MetadataTransactionBuffer implements TransactionBuffer {
 
+    /**
+     * How often the txn that holds the readers back is checked, see {@link #checkHoldingTxn()}. Shorter than the check
+     * of the pending acks in {@code MetadataPendingAckStore}: a missed outcome hides all later messages here.
+     */
+    @VisibleForTesting
+    static final Duration HOLDING_TXN_CHECK_INTERVAL = Duration.ofSeconds(10);
+
     private final PersistentTopic topic;
     private final ManagedLedger ledger;
     private final TxnMetadataStore txnStore;
@@ -160,6 +171,13 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     /** Count of OPEN txns we discovered at recovery whose first position we don't know. */
     private int recoveryDiscoveredOpen;
+
+    /** The next {@link #checkHoldingTxn()}, or null if none is scheduled. Guarded by {@link #lock}. */
+    private ScheduledFuture<?> holdingTxnCheck;
+    /** Whether a {@link #checkHoldingTxn()} is reading headers. Guarded by {@link #lock}. */
+    private boolean holdingTxnCheckRunning;
+    /** The txn that held the readers back at the last {@link #checkHoldingTxn()}. Guarded by {@link #lock}. */
+    private TxnEntry holdingTxnAtLastCheck;
 
     /** Durable watermark, mirrored in memory. May be null on a fresh segment. */
     private SegmentWatermark watermark;
@@ -376,6 +394,9 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 }
                 recomputeMaxReadPositionLocked();
                 readable = maxReadPosition;
+                if (recoveryDiscoveredOpen > 0) {
+                    scheduleHoldingTxnCheckLocked();
+                }
             }
             if (!readable.equals(PositionFactory.EARLIEST)) {
                 maxReadPositionAdvanced(readable);
@@ -803,8 +824,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     return TxnState.ABORTED;
                 }
                 // Not a txn that has ended: nothing would remove it
-                if (state == TxnState.OPEN) {
-                    txns.putIfAbsent(txnIdKey, new TxnEntry(state));
+                if (state == TxnState.OPEN && txns.putIfAbsent(txnIdKey, new TxnEntry(state)) == null) {
+                    scheduleHoldingTxnCheckLocked();
                 }
             }
             return state;
@@ -1063,6 +1084,145 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         });
     }
 
+    // ---- Check of the txn that holds the readers back ---------------------
+
+    /** An open txn that {@link #maxReadPosition} stays below. */
+    private record HoldingTxn(String txnIdKey, TxnEntry entry) {
+    }
+
+    /** The check is scheduled while any txn is open, also one without an entry in the ledger: it can get one later. */
+    private void scheduleHoldingTxnCheckLocked() {
+        if (closed || holdingTxnCheck != null || holdingTxnCheckRunning) {
+            return;
+        }
+        ScheduledExecutorService executor = brokerExecutor();
+        if (executor == null) {
+            return;
+        }
+        try {
+            holdingTxnCheck = executor.schedule(Runnables.catchingAndLoggingThrowables(this::checkHoldingTxn),
+                    HOLDING_TXN_CHECK_INTERVAL.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            log.debug().attr("segment", segmentName).exception(e)
+                    .log("Not scheduling the check of the open transactions, because the broker is closing");
+        }
+    }
+
+    /**
+     * Reads the header of the txn that holds the readers back, if it already did at the last check. The event of its
+     * end can be missing for good: the TC writes it after the outcome, and can crash or fail in between. Without the
+     * event, no reader would get a later message of the segment, until another txn ends here or the TC's GC announces
+     * the outcome again. The open txns above don't matter before they hold the readers back themselves. If the txn has
+     * ended, the next one is checked too, until one is open.
+     */
+    @VisibleForTesting
+    void checkHoldingTxn() {
+        HoldingTxn holding;
+        synchronized (lock) {
+            holdingTxnCheck = null;
+            if (closed || !recovered || holdingTxnCheckRunning) {
+                return;
+            }
+            TxnEntry previous = holdingTxnAtLastCheck;
+            holding = holdingTxnLocked();
+            holdingTxnAtLastCheck = holding == null ? null : holding.entry();
+            if (holding == null || holding.entry() != previous) {
+                scheduleNextHoldingTxnCheckLocked();
+                return;
+            }
+            holdingTxnCheckRunning = true;
+        }
+        resolveHoldingTxn(holding);
+    }
+
+    /** The continuations run on an executor, so the stack doesn't grow with the number of txns that have ended. */
+    private void resolveHoldingTxn(HoldingTxn holding) {
+        ScheduledExecutorService brokerExecutor = brokerExecutor();
+        Executor executor = brokerExecutor != null ? brokerExecutor : ForkJoinPool.commonPool();
+        FutureUtil.supplySafely(() -> readStateOfOpenTxn(holding.txnIdKey())).thenCompose(state -> {
+            if (!state.isTerminal()) {
+                return CompletableFuture.completedFuture(false);
+            }
+            log.info().attr("segment", segmentName).attr("txnId", holding.txnIdKey()).attr("state", state)
+                    .log("Applying the outcome of a transaction whose event is missing or late");
+            return applyInMemory(holding, state).thenApply(__ -> true);
+        }).whenCompleteAsync((ended, err) -> {
+            if (err != null) {
+                log.warn().attr("segment", segmentName).attr("txnId", holding.txnIdKey()).exceptionMessage(err)
+                        .log("Checking an open transaction failed; the next check repeats it");
+            }
+            HoldingTxn next = null;
+            synchronized (lock) {
+                if (err == null && ended && !closed) {
+                    next = holdingTxnLocked();
+                    holdingTxnAtLastCheck = next == null ? null : next.entry();
+                }
+                if (next == null) {
+                    holdingTxnCheckRunning = false;
+                    scheduleNextHoldingTxnCheckLocked();
+                }
+            }
+            if (next != null) {
+                resolveHoldingTxn(next);
+            }
+        }, executor);
+    }
+
+    /** Completes once the outcome is applied in memory, without waiting until it is stored. */
+    private CompletableFuture<Void> applyInMemory(HoldingTxn holding, TxnState state) {
+        CompletableFuture<Void> applied = new CompletableFuture<>();
+        enqueueStateUpdate(() -> {
+            try {
+                return applyTerminalNow(holding.txnIdKey(), state, holding.entry());
+            } finally {
+                applied.complete(null);
+            }
+        }, err -> logFailedApply(holding.txnIdKey(), err));
+        return applied;
+    }
+
+    private void scheduleNextHoldingTxnCheckLocked() {
+        for (TxnEntry entry : txns.values()) {
+            if (entry.state == TxnState.OPEN) {
+                scheduleHoldingTxnCheckLocked();
+                return;
+            }
+        }
+    }
+
+    /**
+     * One of the txns that {@link #recomputeMaxReadPositionLocked} stays below, or null. If there are several, the one
+     * of the last check, so that it is the same one at two checks.
+     */
+    private HoldingTxn holdingTxnLocked() {
+        HoldingTxn holding = null;
+        Position lowest = null;
+        for (Map.Entry<String, TxnEntry> e : txns.entrySet()) {
+            TxnEntry entry = e.getValue();
+            if (entry.state != TxnState.OPEN) {
+                continue;
+            }
+            Position limit = null;
+            if (recoveryDiscoveredOpen > 0) {
+                // Each of these holds the readers back, whatever the positions of the other txns are
+                if (!entry.recoveryDiscovered) {
+                    continue;
+                }
+            } else {
+                limit = entry.readLimit(ledger);
+                if (limit == null) {
+                    continue;
+                }
+            }
+            int order = holding == null ? -1 : limit == null ? 0 : limit.compareTo(lowest);
+            if (order < 0 || order == 0 && entry == holdingTxnAtLastCheck) {
+                holding = new HoldingTxn(e.getKey(), entry);
+                lowest = limit;
+            }
+        }
+        return holding;
+    }
+
     /**
      * Enqueue the durable side-effects for a txn that has been observed terminal: write the
      * aborted record (if any), advance the persisted watermark, delete the {@code /txn/op}
@@ -1289,7 +1449,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     // ---- maxReadPosition ---------------------------------------------------
 
-    /** Returns maxReadPosition if it moved forward, for {@link #maxReadPositionAdvanced}, and null otherwise. */
+    /**
+     * Returns maxReadPosition if it moved forward, for {@link #maxReadPositionAdvanced}, and null otherwise.
+     * {@link #holdingTxnLocked} and {@link TxnEntry#readLimit} have to follow the same rules.
+     */
     private Position recomputeMaxReadPositionLocked() {
         Position next;
         if (!recovered || recoveryDiscoveredOpen > 0) {
@@ -1410,6 +1573,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         closed = true;
         if (abortedGcTask != null) {
             abortedGcTask.cancel(false);
+        }
+        synchronized (lock) {
+            if (holdingTxnCheck != null) {
+                holdingTxnCheck.cancel(false);
+                holdingTxnCheck = null;
+            }
         }
         closeSubscriptionQuietly();
         return CompletableFuture.completedFuture(null);
@@ -1645,6 +1814,19 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
         TxnEntry(TxnState state) {
             this.state = state;
+        }
+
+        /**
+         * The highest position that readers can get to while the txn is open, or null if it has no entry in the ledger:
+         * a later one will be above the last confirmed entry of then.
+         */
+        Position readLimit(ManagedLedger ledger) {
+            if (lastConfirmedBefore != null) {
+                // It may have an entry at an unknown position, above the last one confirmed before its first append.
+                // Not held at the current maxReadPosition: with a steady flow of new txns there may always be one.
+                return lastConfirmedBefore;
+            }
+            return firstPosition != null ? ledger.getPreviousPosition(firstPosition) : null;
         }
 
         void appendHandedOver(Position lastConfirmed) {

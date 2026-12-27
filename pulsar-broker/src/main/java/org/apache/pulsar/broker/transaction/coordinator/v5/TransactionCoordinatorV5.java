@@ -25,16 +25,20 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarService;
@@ -109,6 +113,10 @@ import org.apache.pulsar.transaction.coordinator.exceptions.CoordinatorException
  */
 @CustomLog
 public class TransactionCoordinatorV5 {
+
+    /** How often a sweep repeats the abort of an expired transaction that failed. */
+    private static final int TIMEOUT_ABORT_RETRIES = 3;
+    private static final Duration TIMEOUT_ABORT_RETRY_DELAY = Duration.ofSeconds(1);
 
     private final PulsarService pulsar;
     private final TxnMetadataStore txnStore;
@@ -596,8 +604,8 @@ public class TransactionCoordinatorV5 {
     /**
      * Abort transactions whose deadline has passed. Scans the by-deadline index up to "now" and
      * drives each through {@link #endTransaction} with {@code ABORT}, which re-reads and CAS-guards
-     * the header — so a txn the client commits in the same window is left alone (the CAS loses and
-     * the resulting InvalidTxnStatus / BadVersion is treated as a benign race).
+     * the header — so a txn the client commits in the same window is left alone: the CAS loses, and
+     * {@link #abortExpired}, which repeats a failed abort, then finds it committed.
      */
     CompletableFuture<Void> sweepTimeouts() {
         return ifElectedSweeper(() -> {
@@ -622,19 +630,50 @@ public class TransactionCoordinatorV5 {
                 }
             }).thenCompose(__ -> {
                 List<CompletableFuture<Void>> aborts = new ArrayList<>(expired.size());
+                Queue<TxnID> failed = new ConcurrentLinkedQueue<>();
+                AtomicReference<Throwable> firstFailure = new AtomicReference<>();
                 for (TxnID txnId : expired) {
-                    aborts.add(endTransaction(txnId, TxnAction.ABORT_VALUE)
-                            .exceptionally(ex -> {
-                                // Benign: the client may have committed/aborted it between the scan
-                                // and our CAS, or another sweeper got there first.
-                                log.debug().attr("txnId", txnId).exception(ex)
-                                        .log("Timeout-sweep abort skipped");
-                                return null;
-                            }));
+                    aborts.add(abortExpired(txnId, TIMEOUT_ABORT_RETRIES).exceptionally(ex -> {
+                        failed.add(txnId);
+                        firstFailure.compareAndSet(null, ex);
+                        return null;
+                    }));
                 }
-                return FutureUtil.waitForAll(aborts);
+                return FutureUtil.waitForAll(aborts).thenRun(() -> {
+                    if (!failed.isEmpty() && !closed) {
+                        log.warn().attr("failed", failed.size()).attr("expired", expired.size())
+                                .attr("txnId", failed.peek()).exception(firstFailure.get())
+                                .log("Aborting expired transactions failed. Those whose outcome was stored already are"
+                                        + " announced to their participants again by the GC sweep");
+                    }
+                });
             });
         });
+    }
+
+    /**
+     * Abort one expired transaction, again if that fails: the header may have been changed already, and the next sweep
+     * doesn't find the transaction then. {@link #endTransaction} announces an outcome again that is stored already.
+     */
+    private CompletableFuture<Void> abortExpired(TxnID txnId, int retries) {
+        return FutureUtil.supplySafely(() -> endTransaction(txnId, TxnAction.ABORT_VALUE))
+                .exceptionallyCompose(ex -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (cause instanceof CoordinatorException.InvalidTxnStatusException
+                            || cause instanceof CoordinatorException.TransactionNotFoundException) {
+                        // Benign: the client has committed it since the scan, or it is gone
+                        log.debug().attr("txnId", txnId).exception(cause).log("Timeout-sweep abort skipped");
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    if (retries == 0 || closed) {
+                        return FutureUtil.failedFuture(cause);
+                    }
+                    // Not on the sweep executor, whose thread waits for the sweep to end
+                    return CompletableFuture.supplyAsync(() -> abortExpired(txnId, retries - 1),
+                                    CompletableFuture.delayedExecutor(TIMEOUT_ABORT_RETRY_DELAY.toMillis(),
+                                            TimeUnit.MILLISECONDS))
+                            .thenCompose(Function.identity());
+                });
     }
 
     /**
