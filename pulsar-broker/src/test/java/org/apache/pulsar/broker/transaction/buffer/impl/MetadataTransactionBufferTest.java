@@ -39,15 +39,18 @@ import io.netty.buffer.Unpooled;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -70,6 +73,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
 import org.apache.pulsar.broker.transaction.metadata.TxnPaths;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
+import org.apache.pulsar.broker.transaction.metadata.Versioned;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStore;
@@ -81,6 +85,7 @@ import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -488,6 +493,497 @@ public class MetadataTransactionBufferTest {
         assertThat(tb.getOngoingTxnCount()).isOne();
         // An OPEN recovery-discovered txn is not in the aborted set.
         assertThat(tb.isTxnAborted(openTxn, PositionFactory.create(5, 0))).isFalse();
+    }
+
+    @DataProvider
+    public Object[][] recoveredTxns() {
+        return new Object[][] {{TxnState.COMMITTED, true}, {TxnState.COMMITTED, false}, {TxnState.ABORTED, true},
+                {TxnState.ABORTED, false}};
+    }
+
+    @Test(dataProvider = "recoveredTxns")
+    public void recoveryWithoutWatermark_storesNoneBeforeTheOpenTxnEnds(TxnState otherOutcome,
+                                                                        boolean openTxnFoundLast) throws Exception {
+        // Recovery finds an open txn and a terminal one whose op record is left, and no watermark, in either order.
+        // Applying the outcome of the terminal one must not store a watermark that covers the open txn's data.
+        TxnID openTxn = new TxnID(1, 1);
+        TxnID otherTxn = new TxnID(1, 2);
+        for (TxnID txn : new TxnID[] {openTxn, otherTxn}) {
+            createOpenHeader(txn);
+            txnStore.appendOp(TxnIds.toKey(txn), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        }
+        if (otherOutcome == TxnState.COMMITTED) {
+            commitTxn(otherTxn);
+        } else {
+            abortTxn(otherTxn);
+        }
+        TxnMetadataStore spyStore = spy(txnStore);
+        CompletableFuture<Optional<Versioned<TxnHeader>>> openHeader = new CompletableFuture<>();
+        CompletableFuture<Optional<Versioned<TxnHeader>>> otherHeader = new CompletableFuture<>();
+        doReturn(openHeader).when(spyStore).getHeader(TxnIds.toKey(openTxn));
+        doReturn(otherHeader).when(spyStore).getHeader(TxnIds.toKey(otherTxn));
+
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        // With the recovery waiting for both headers, completing one processes it before this continues
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(openHeader.getNumberOfDependents()).isPositive();
+            assertThat(otherHeader.getNumberOfDependents()).isPositive();
+        });
+        if (openTxnFoundLast) {
+            otherHeader.complete(txnStore.getHeader(TxnIds.toKey(otherTxn)).get());
+        } else {
+            openHeader.complete(txnStore.getHeader(TxnIds.toKey(openTxn)).get());
+        }
+        assertThat(tb.checkIfTBRecoverCompletely()).isNotDone();
+        assertThat(tb.getMaxReadPosition()).as("during the recovery").isEqualTo(PositionFactory.EARLIEST);
+        if (openTxnFoundLast) {
+            openHeader.complete(txnStore.getHeader(TxnIds.toKey(openTxn)).get());
+        } else {
+            otherHeader.complete(txnStore.getHeader(TxnIds.toKey(otherTxn)).get());
+        }
+        tb.checkIfTBRecoverCompletely().get();
+
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.EARLIEST);
+        assertThat(tb.isTxnAborted(otherTxn, PositionFactory.create(10, 0)))
+                .isEqualTo(otherOutcome == TxnState.ABORTED);
+        // The outcome of the other txn is applied, and a plain publish doesn't store a watermark either
+        publish(tb, 1);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isEqualTo(1));
+        verify(spyStore, never()).casSegmentWatermark(any(), any(), any());
+
+        // The next load finds the same
+        MetadataTransactionBuffer reloaded = new MetadataTransactionBuffer(topic, txnStore);
+        reloaded.checkIfTBRecoverCompletely().get();
+        assertThat(reloaded.getMaxReadPosition()).isEqualTo(PositionFactory.EARLIEST);
+        commitTxn(openTxn);
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TxnIds.toKey(openTxn), TxnState.COMMITTED)).get();
+        Awaitility.await().untilAsserted(() ->
+                assertThat(reloaded.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 1)));
+        Awaitility.await().untilAsserted(() -> assertThat(txnStore.getSegmentWatermark(SEGMENT).get())
+                .hasValueSatisfying(v -> assertThat(v.value()).isEqualTo(new SegmentWatermark(10, 1))));
+    }
+
+    @DataProvider
+    public Object[][] outcomes() {
+        return new Object[][] {{TxnState.COMMITTED}, {TxnState.ABORTED}};
+    }
+
+    @Test(dataProvider = "outcomes")
+    public void outcomeDeliveredDuringTheRecovery_isAppliedWithoutAPublish(TxnState outcome) throws Exception {
+        TxnID openTxn = new TxnID(1, 1);
+        TxnID endingTxn = new TxnID(1, 2);
+        for (TxnID txn : new TxnID[] {openTxn, endingTxn}) {
+            createOpenHeader(txn);
+            txnStore.appendOp(TxnIds.toKey(txn), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        }
+        TxnMetadataStore spyStore = spy(txnStore);
+        AtomicInteger events = new AtomicInteger();
+        doAnswer(inv -> {
+            Consumer<String> listener = inv.getArgument(1);
+            return txnStore.subscribeSegmentEvents(inv.getArgument(0), path -> {
+                listener.accept(path);
+                events.incrementAndGet();
+            });
+        }).when(spyStore).subscribeSegmentEvents(any(), any());
+        CompletableFuture<Optional<Versioned<TxnHeader>>> held = new CompletableFuture<>();
+        doReturn(held).doCallRealMethod().when(spyStore).getHeader(TxnIds.toKey(openTxn));
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+        // The recovery finds the ending transaction open
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isOne());
+
+        endAndPublishEvent(endingTxn, outcome);
+        Awaitility.await().untilAsserted(() -> assertThat(events).hasValue(1));
+        assertThat(tb.getOngoingTxnCount()).as("open transactions during the recovery").isOne();
+        held.complete(txnStore.getHeader(TxnIds.toKey(openTxn)).get());
+        tb.checkIfTBRecoverCompletely().get();
+
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isEqualTo(1));
+        assertThat(tb.isTxnAborted(endingTxn, PositionFactory.create(10, 0))).isEqualTo(outcome == TxnState.ABORTED);
+        assertThat(tb.getMaxReadPosition()).as("with one transaction still open").isEqualTo(PositionFactory.EARLIEST);
+        endAndPublishEvent(openTxn, outcome);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 0)));
+    }
+
+    @Test
+    public void nothingIsReadableUntilTheRecoveredStateIsComplete() throws Exception {
+        txnStore.casSegmentWatermark(SEGMENT, new SegmentWatermark(5, 0), Optional.of(-1L)).get();
+        TxnMetadataStore spyStore = spy(txnStore);
+        CompletableFuture<Void> scanned = new CompletableFuture<>();
+        doReturn(scanned).when(spyStore).scanAbortedTxns(any(), any(), any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, spyStore);
+
+        // The watermark has been read once the scan starts
+        verify(spyStore, timeout(10_000)).scanAbortedTxns(any(), any(), any(), any());
+        assertThat(tb.getMaxReadPosition()).as("during the recovery").isEqualTo(PositionFactory.EARLIEST);
+        verify(topic, never()).updateLastDispatchablePosition(any());
+        scanned.complete(null);
+        tb.checkIfTBRecoverCompletely().get();
+
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 0));
+        // What the topic found below the earlier limit doesn't stay
+        verify(topic).updateLastDispatchablePosition(null);
+    }
+
+    @Test(timeOut = 60_000)
+    public void theTopicIsNotCalledWithTheLockHeld() throws Exception {
+        // The topic takes its monitor, and reads the buffer's max read position with the monitor held. A buffer that
+        // calls the topic with its own lock held deadlocks with that, so another thread has to get the position here.
+        AtomicReference<MetadataTransactionBuffer> buffer = new AtomicReference<>();
+        List<String> calls = Collections.synchronizedList(new ArrayList<>());
+        List<String> blocked = Collections.synchronizedList(new ArrayList<>());
+        Consumer<String> readFromAnotherThread = call -> {
+            calls.add(call);
+            try {
+                CompletableFuture.supplyAsync(() -> buffer.get().getMaxReadPosition()).get(5, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                blocked.add(call);
+            }
+        };
+        when(topic.getMaxReadPositionCallBack()).thenReturn((from, to) -> readFromAnotherThread.accept("callback"));
+        TxnID recovered = new TxnID(1, 1);
+        createOpenHeader(recovered);
+        txnStore.appendOp(TxnIds.toKey(recovered), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        buffer.set(tb);
+        tb.checkIfTBRecoverCompletely().get();
+        doAnswer(inv -> {
+            readFromAnotherThread.accept(inv.getArgument(0) == null ? "reset" : "publish");
+            return null;
+        }).when(topic).updateLastDispatchablePosition(any());
+
+        // No state update is in progress, so the outcome is applied by the thread that enqueues it
+        endAndPublishEvent(recovered, TxnState.COMMITTED);
+        Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
+                assertThat(calls).containsExactly("callback", "reset"));
+        Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
+                assertThat(writeOpsOnSegment()).isZero());
+        publish(tb, 1);
+
+        assertThat(calls).containsExactly("callback", "reset", "callback", "publish");
+        assertThat(blocked).as("calls of the topic with the buffer's lock held").isEmpty();
+    }
+
+    @DataProvider
+    public Object[][] queuedAndRejectedAppends() {
+        return new Object[][] {{true, true}, {true, false}, {false, true}, {false, false}};
+    }
+
+    @Test(dataProvider = "queuedAndRejectedAppends", timeOut = 60_000)
+    public void appendsFailedByTheRejectionOfAnother_areReportedOnceInOrderWithoutTheLockHeld(
+            boolean queuedAreTxn, boolean rejectedIsTxn) throws Exception {
+        // When the ledger's executor rejects an append, the ledger fails the ones queued before it in the thread that
+        // submits the rejected one, which holds the buffer's lock. The publisher's callback takes the topic's monitor.
+        TxnID txn = new TxnID(1, 1);
+        createOpenHeader(txn);
+        List<String> reported = Collections.synchronizedList(new ArrayList<>());
+        List<String> blocked = Collections.synchronizedList(new ArrayList<>());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        Consumer<String> report = append -> {
+            reported.add(append);
+            try {
+                CompletableFuture.supplyAsync(tb::getMaxReadPosition).get(5, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                blocked.add(append);
+            }
+        };
+        int queuedAppends = 2;
+        List<AsyncCallbacks.AddEntryCallback> queued = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> queueOrReject(queued, queuedAppends, inv.getArgument(1)))
+                .when(ledger).asyncAddEntry(any(ByteBuf.class), any(), any());
+        doAnswer(inv -> queueOrReject(queued, queuedAppends, inv.getArgument(2)))
+                .when(ledger).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
+
+        for (int i = 1; i <= queuedAppends; i++) {
+            String name = "queued " + i;
+            if (queuedAreTxn) {
+                tb.appendBufferToTxn(txn, i, payload(name)).whenComplete((__, ___) -> report.accept(name));
+            } else {
+                addPlainEntry(tb, name, report);
+            }
+            int submitted = i;
+            Awaitility.await().untilAsserted(() -> assertThat(queued).hasSize(submitted));
+        }
+        if (rejectedIsTxn) {
+            assertThat(tb.appendBufferToTxn(txn, 3, payload("rejected"))
+                    .whenComplete((__, ___) -> report.accept("rejected"))).failsWithin(Duration.ofSeconds(20));
+        } else {
+            assertThatThrownBy(() -> addPlainEntry(tb, "rejected", report))
+                    .isInstanceOf(RejectedExecutionException.class);
+        }
+
+        // A plain publish that is rejected itself is reported by the exception only
+        assertThat(reported).containsExactlyElementsOf(rejectedIsTxn
+                ? List.of("queued 1", "queued 2", "rejected") : List.of("queued 1", "queued 2"));
+        assertThat(blocked).as("reported with the buffer's lock held").isEmpty();
+    }
+
+    private static Void queueOrReject(List<AsyncCallbacks.AddEntryCallback> queued, int limit,
+                                      AsyncCallbacks.AddEntryCallback callback) {
+        if (queued.size() < limit) {
+            queued.add(callback);
+            return null;
+        }
+        RejectedExecutionException rejection = new RejectedExecutionException("injected");
+        queued.forEach(append -> append.addFailed(new ManagedLedgerException("rejected", rejection), null));
+        throw rejection;
+    }
+
+    private void addPlainEntry(MetadataTransactionBuffer tb, String entry, Consumer<String> report) {
+        tb.addEntryInPublishOrder(ledger, payload(entry), 1, new AsyncCallbacks.AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                report.accept(entry);
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                report.accept(entry);
+            }
+        }, null);
+    }
+
+    @Test(timeOut = 60_000)
+    public void watermarkStaysBelowAnOpenTxnWhoseAppendIsStillReturning() throws Exception {
+        // While the append of the open txn's first entry is still in the call, a later txn's entry and a plain one go
+        // to the ledger behind it, and the txn that recovery found ends.
+        TxnID recovered = new TxnID(1, 1);
+        TxnID open = new TxnID(1, 2);
+        TxnID later = new TxnID(1, 3);
+        for (TxnID txn : new TxnID[] {recovered, open, later}) {
+            createOpenHeader(txn);
+        }
+        txnStore.appendOp(TxnIds.toKey(recovered), new TxnOp(TxnOpKind.WRITE, SEGMENT, null, 0L, 0L, null)).get();
+        // Completed when they return, for the append to go to the ledger within the call
+        TxnMetadataStore inline = spy(txnStore);
+        doAnswer(inv -> CompletableFuture.completedFuture(((CompletableFuture<?>) inv.callRealMethod()).get()))
+                .when(inline).getHeader(any());
+        doAnswer(inv -> CompletableFuture.completedFuture(((CompletableFuture<?>) inv.callRealMethod()).get()))
+                .when(inline).appendOp(any(), any());
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, inline);
+        tb.checkIfTBRecoverCompletely().get();
+
+        ByteBuf plain = payload("plain");
+        AtomicBoolean first = new AtomicBoolean(true);
+        AtomicReference<CompletableFuture<Position>> laterAppend = new AtomicReference<>();
+        doAnswer(inv -> {
+            AsyncCallbacks.AddEntryCallback callback = inv.getArgument(1);
+            if (first.getAndSet(false)) {
+                laterAppend.set(tb.appendBufferToTxn(later, 0, payload("later")));
+                addPlainEntry(tb, plain);
+            }
+            Position position = PositionFactory.create(10, nextEntryId.getAndIncrement());
+            when(ledger.getLastConfirmedEntry()).thenReturn(position);
+            callback.addComplete(position, inv.getArgument(0), inv.getArgument(2));
+            return null;
+        }).when(ledger).asyncAddEntry(any(ByteBuf.class), any(), any());
+        AtomicReference<Position> readableMeanwhile = new AtomicReference<>();
+        doAnswer(inv -> {
+            // Handed over last, without the buffer's lock
+            endAndPublishEvent(recovered, TxnState.COMMITTED);
+            Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(recovered)).isZero());
+            readableMeanwhile.set(tb.getMaxReadPosition());
+            return null;
+        }).when(ledger).asyncAddEntry(eq(plain), anyInt(), any(), any());
+
+        Position openPosition = tb.appendBufferToTxn(open, 0, payload("open")).get();
+
+        assertThat(laterAppend.get().get()).isGreaterThan(openPosition);
+        assertThat(readableMeanwhile.get()).as("readable while the append returns").isLessThan(openPosition);
+        assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getPreviousPosition(openPosition));
+        assertThat(txnStore.getSegmentWatermark(SEGMENT).get()).as("stored watermark").hasValueSatisfying(v ->
+                assertThat(PositionFactory.create(v.value().ledgerId(), v.value().entryId()))
+                        .isLessThan(openPosition));
+    }
+
+    @Test
+    public void overlappingTxns_keepTheLimitBelowTheirFirstEntriesWithoutStoppingIt() throws Exception {
+        // With a steady flow of new transactions, one of them is always waiting for its first entry
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        publish(tb, 1);
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 1));
+
+        int txns = 5;
+        List<CompletableFuture<Position>> appends = new ArrayList<>();
+        for (int i = 0; i < txns; i++) {
+            createOpenHeader(new TxnID(1, i));
+        }
+        appendAndAwaitSubmission(tb, new TxnID(1, 0), appends, submitted);
+        for (int i = 0; i < txns - 1; i++) {
+            // Submitted before the entry of the previous append is confirmed
+            appendAndAwaitSubmission(tb, new TxnID(1, i + 1), appends, submitted);
+            Position belowEntry = PositionFactory.create(10, i + 1);
+            confirm(submitted.get(i), i + 2);
+            appends.get(i).get();
+            assertThat(tb.getMaxReadPosition()).as("below the entry of transaction %s", i).isEqualTo(belowEntry);
+
+            endAndPublishEvent(new TxnID(1, i), TxnState.COMMITTED);
+            Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isOne());
+            assertThat(tb.getMaxReadPosition()).as("after transaction %s, with the next append in the ledger", i)
+                    .isEqualTo(belowEntry);
+        }
+        Position last = PositionFactory.create(10, txns + 1);
+        confirm(submitted.get(txns - 1), last.getEntryId());
+        appends.get(txns - 1).get();
+        endAndPublishEvent(new TxnID(1, txns - 1), TxnState.COMMITTED);
+        awaitLimitAndStoredWatermark(tb, last);
+    }
+
+    @Test
+    public void openTxnWithoutAnEntry_doesntHoldTheLimit() throws Exception {
+        CompletableFuture<Void> opRecordHeld = new CompletableFuture<>();
+        TxnID txn = new TxnID(1, 1);
+        createOpenHeader(txn);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, holdingFirstOpRecordWrite(opRecordHeld));
+        tb.checkIfTBRecoverCompletely().get();
+        doThrow(new RejectedExecutionException("injected"))
+                .when(ledger).asyncAddEntry(any(ByteBuf.class), any(), any());
+
+        // Its append hasn't come to the ledger, and may never do
+        CompletableFuture<Position> rejected = tb.appendBufferToTxn(txn, 0, payload("a"));
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isOne());
+        publish(tb, 2);
+        assertThat(tb.getMaxReadPosition()).as("before the append is in the ledger")
+                .isEqualTo(PositionFactory.create(10, 2));
+
+        opRecordHeld.complete(null);
+        assertThat(rejected).failsWithin(Duration.ofSeconds(20));
+        publish(tb, 3);
+        assertThat(tb.getOngoingTxnCount()).isOne();
+        assertThat(tb.getMaxReadPosition()).as("after the ledger refused the append")
+                .isEqualTo(PositionFactory.create(10, 3));
+
+        // The next append holds it, where it is by then
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        appendAndAwaitSubmission(tb, txn, new ArrayList<>(), submitted);
+        publish(tb, 4);
+        assertThat(tb.getMaxReadPosition()).as("with an append in the ledger")
+                .isEqualTo(PositionFactory.create(10, 3));
+    }
+
+    @Test(dataProvider = "outcomes")
+    public void failedFirstAppend_holdsTheLimitUntilTheTxnEnds(TxnState outcome) throws Exception {
+        // The ledger may hold the entry of an append that it failed: a recovery of the ledger finds it
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        TxnID txn = new TxnID(1, 1);
+        TxnID other = new TxnID(1, 2);
+        createOpenHeader(txn);
+        createOpenHeader(other);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        publish(tb, 1);
+        Position beforeAppend = PositionFactory.create(10, 1);
+        List<CompletableFuture<Position>> appends = new ArrayList<>();
+        appendAndAwaitSubmission(tb, txn, appends, submitted);
+        appendAndAwaitSubmission(tb, txn, appends, submitted);
+        appendAndAwaitSubmission(tb, txn, appends, submitted);
+        appendAndAwaitSubmission(tb, other, appends, submitted);
+
+        submitted.get(0).addFailed(new ManagedLedgerException.ManagedLedgerTerminatedException("injected"), null);
+        assertThat(appends.get(0)).isCompletedExceptionally();
+        // 10:2 is the entry of the failed append
+        publish(tb, 3);
+        assertThat(tb.getMaxReadPosition()).as("after the append failed").isEqualTo(beforeAppend);
+
+        confirm(submitted.get(1), 4);
+        confirm(submitted.get(2), 5);
+        confirm(submitted.get(3), 6);
+        appends.get(3).get();
+        endAndPublishEvent(other, TxnState.COMMITTED);
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getOngoingTxnCount()).isOne());
+        assertThat(tb.getMaxReadPosition()).as("after later appends succeeded").isEqualTo(beforeAppend);
+        assertThat(storedWatermark()).as("stored watermark").isEqualTo(beforeAppend);
+
+        endAndPublishEvent(txn, outcome);
+        awaitLimitAndStoredWatermark(tb, PositionFactory.create(10, 6));
+    }
+
+    @Test
+    public void severalAppendsOfATxnInTheLedger_holdTheLimitBelowTheFirst() throws Exception {
+        List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
+        TxnID txn = new TxnID(1, 1);
+        createOpenHeader(txn);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+        publish(tb, 1);
+        List<CompletableFuture<Position>> appends = new ArrayList<>();
+        appendAndAwaitSubmission(tb, txn, appends, submitted);
+        appendAndAwaitSubmission(tb, txn, appends, submitted);
+        // A plain entry that went to the ledger before them
+        publish(tb, 2);
+        assertThat(tb.getMaxReadPosition()).as("before the first is confirmed")
+                .isEqualTo(PositionFactory.create(10, 1));
+
+        confirm(submitted.get(0), 3);
+        assertThat(tb.getMaxReadPosition()).as("with one in the ledger").isEqualTo(PositionFactory.create(10, 2));
+        submitted.get(1).addFailed(new ManagedLedgerException("injected"), null);
+        publish(tb, 5);
+        assertThat(tb.getMaxReadPosition()).as("after the second failed").isEqualTo(PositionFactory.create(10, 2));
+
+        endAndPublishEvent(txn, TxnState.COMMITTED);
+        awaitLimitAndStoredWatermark(tb, PositionFactory.create(10, 5));
+    }
+
+    private void awaitLimitAndStoredWatermark(MetadataTransactionBuffer tb, Position expected) {
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(tb.getOngoingTxnCount()).isZero();
+            assertThat(tb.getMaxReadPosition()).isEqualTo(expected);
+            assertThat(storedWatermark()).as("stored watermark").isEqualTo(expected);
+        });
+    }
+
+    private Position storedWatermark() throws Exception {
+        SegmentWatermark stored = txnStore.getSegmentWatermark(SEGMENT).get().orElseThrow().value();
+        return PositionFactory.create(stored.ledgerId(), stored.entryId());
+    }
+
+    /** The ledger's appends of transactions from now on complete only when the test completes them. */
+    private List<AsyncCallbacks.AddEntryCallback> holdLedgerAppends() {
+        List<AsyncCallbacks.AddEntryCallback> submitted = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            submitted.add(inv.getArgument(1));
+            return null;
+        }).when(ledger).asyncAddEntry(any(ByteBuf.class), any(), any());
+        return submitted;
+    }
+
+    private void appendAndAwaitSubmission(MetadataTransactionBuffer tb, TxnID txn,
+                                          List<CompletableFuture<Position>> appends,
+                                          List<AsyncCallbacks.AddEntryCallback> submitted) {
+        int before = submitted.size();
+        appends.add(tb.appendBufferToTxn(txn, 0, payload("a")));
+        Awaitility.await().untilAsserted(() -> assertThat(submitted).hasSize(before + 1));
+    }
+
+    private void confirm(AsyncCallbacks.AddEntryCallback append, long entryId) {
+        Position position = PositionFactory.create(10, entryId);
+        when(ledger.getLastConfirmedEntry()).thenReturn(position);
+        append.addComplete(position, null, null);
+    }
+
+    private void endAndPublishEvent(TxnID txn, TxnState outcome) throws Exception {
+        if (outcome == TxnState.COMMITTED) {
+            commitTxn(txn);
+        } else {
+            abortTxn(txn);
+        }
+        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(TxnIds.toKey(txn), outcome)).get();
+    }
+
+    private long writeOpsOf(TxnID txn) throws Exception {
+        List<GetResult> ops = Collections.synchronizedList(new ArrayList<>());
+        txnStore.listWritesBySegment(SEGMENT, ScanConsumer.collectInto(ops)).get();
+        return ops.stream().filter(op -> TxnIds.toKey(txn).equals(TxnPaths.txnIdFromOpPath(op.getStat().getPath())))
+                .count();
+    }
+
+    private int writeOpsOnSegment() throws Exception {
+        List<GetResult> ops = Collections.synchronizedList(new ArrayList<>());
+        txnStore.listWritesBySegment(SEGMENT, ScanConsumer.collectInto(ops)).get();
+        return ops.size();
     }
 
     @Test
