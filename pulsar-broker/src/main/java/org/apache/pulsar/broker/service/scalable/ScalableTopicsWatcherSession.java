@@ -309,7 +309,8 @@ public class ScalableTopicsWatcherSession implements ScalableTopicResources.Name
                             return;
                         }
                         boolean wasInSet = currentSet.contains(topicName);
-                        boolean shouldBeInSet = optMd.isPresent() && matchesFilters(optMd.get());
+                        boolean shouldBeInSet = optMd.isPresent() && !optMd.get().isDeleted()
+                                && matchesFilters(optMd.get());
                         if (!wasInSet && shouldBeInSet) {
                             currentSet.add(topicName);
                             enqueueAdded(topicName);

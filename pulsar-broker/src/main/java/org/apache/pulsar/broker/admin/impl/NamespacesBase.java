@@ -468,8 +468,8 @@ public abstract class NamespacesBase extends AdminResource {
 
     /**
      * Delete the scalable topics through the scalable-topic delete, which also deletes their segment topics and
-     * their schema. Then delete the segment topics still in the namespace: the scalable-topic delete makes a single
-     * attempt at each of its segment topics, and one left behind keeps the namespace from being deleted.
+     * their schema. If a segment topic can't be deleted, this fails, and deleting the namespace again retries it.
+     * Then delete the segment topics that no scalable topic has, as they keep the namespace from being deleted.
      */
     private CompletableFuture<Void> internalDeleteScalableTopicsAsync(List<String> scalableTopics) {
         return deleteWithAdminAsync(scalableTopics,

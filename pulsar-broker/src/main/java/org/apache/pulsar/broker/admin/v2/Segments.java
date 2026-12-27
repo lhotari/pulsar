@@ -42,10 +42,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
-import org.apache.pulsar.broker.service.Topic;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.web.RestException;
@@ -517,14 +519,18 @@ public class Segments extends AdminResource {
         validateSuperUserAccessAsync()
                 .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
                 .thenCompose(__ -> validateTopicOwnershipAsync(segmentTopic, authoritative))
-                .thenCompose(__ -> pulsar().getBrokerService().getTopicIfExists(segmentTopic.toString()))
-                .thenCompose(optTopic -> {
-                    if (optTopic.isEmpty()) {
-                        return CompletableFuture.completedFuture(null);
-                    }
-                    Topic t = optTopic.get();
-                    return (force ? t.deleteForcefully() : t.delete()).thenApply(__ -> null);
-                })
+                .thenCompose(__ -> pulsar().getBrokerService().getTopicIfExists(segmentTopic.toString())
+                        .handle((optTopic, ex) -> {
+                            if (ex != null) {
+                                // By its name, without loading it, as for a regular topic that isn't loaded
+                                return force
+                                        ? deleteUnloadedSegment(segmentTopic, 10)
+                                        : CompletableFuture.<Void>failedFuture(ex);
+                            }
+                            return optTopic.map(t -> force ? t.deleteForcefully() : t.delete())
+                                    .orElseGet(() -> CompletableFuture.completedFuture(null));
+                        })
+                        .thenCompose(Function.identity()))
                 .thenCompose(__ -> deleteSegmentTxnState(segmentTopic))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
@@ -539,6 +545,19 @@ public class Segments extends AdminResource {
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
+    }
+
+    /**
+     * Deletes the segment by its name. A failed load is reported before the broker removes it from its cache, and
+     * until then the delete is refused, so that is retried for a moment.
+     */
+    private CompletableFuture<Void> deleteUnloadedSegment(TopicName segmentTopic, int retries) {
+        return pulsar().getBrokerService().deleteTopic(segmentTopic.toString(), true).exceptionallyCompose(ex ->
+                retries > 0 && FutureUtil.unwrapCompletionException(ex) instanceof ServiceUnitNotReadyException
+                        ? CompletableFuture.runAsync(() -> { }, CompletableFuture.delayedExecutor(100,
+                                        TimeUnit.MILLISECONDS, pulsar().getExecutor()))
+                                .thenCompose(__ -> deleteUnloadedSegment(segmentTopic, retries - 1))
+                        : CompletableFuture.failedFuture(ex));
     }
 
     /**
@@ -593,6 +612,7 @@ public class Segments extends AdminResource {
         // stale layout that still has the segment active would leave its state behind for good
         return resources.getScalableTopicMetadataAsync(SegmentTopicName.getParentTopicName(segmentTopic), true)
                 .thenApply(optMd -> optMd
+                        .filter(md -> !md.isDeleted())
                         .map(md -> md.getSegments().get(SegmentTopicName.getSegmentId(segmentTopic)))
                         .map(seg -> seg.isActive())
                         .orElse(false));

@@ -147,6 +147,21 @@ public class ScalableTopicsWatcherSessionDeleteRaceTest {
     }
 
     @Test
+    public void topicMarkedAsDeletedIsRemovedBeforeItsRecordIs() throws Exception {
+        TopicName tn = newTopic();
+        session.start().get();
+        assertThat(clientView).as("initial snapshot").containsExactly(tn.toString());
+
+        resources.markScalableTopicDeletedAsync(tn).get();
+        awaitHandled(NotificationType.Modified, resources.topicPath(tn));
+
+        Awaitility.await().untilAsserted(() -> {
+            flushDiffs();
+            assertThat(clientView).as("topics once the delete has begun").isEmpty();
+        });
+    }
+
+    @Test
     public void recordUpdatedRightBeforeTheDeleteDoesNotKeepTheTopic() throws Exception {
         TopicName tn = newTopic();
         session.start().get();
