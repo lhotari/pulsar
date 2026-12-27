@@ -204,7 +204,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     private Position maxReadPosition = PositionFactory.EARLIEST;
 
     /**
-     * Serialised chain for watermark-persist + op-record-cleanup. Each apply enqueues itself on the
+     * Serialised chain for watermark-persist + op-record-cleanup. Storing an outcome is enqueued on the
      * tail (see {@link #enqueueStateUpdate}) so we never have two in-flight watermark CASes racing.
      */
     private CompletableFuture<Void> stateTail = CompletableFuture.completedFuture(null);
@@ -420,10 +420,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 maxReadPositionAdvanced(readable);
                 resetLastDispatchablePosition();
             }
-            // Terminal txns with leftover /txn/op records still need their outcome materialised and the
+            // Terminal txns with leftover /txn/op records still need their outcome stored and the
             // records cleaned up. That stores the watermark, so it can only start now that all open txns
             // are known.
-            terminalTxns.forEach((txnIdKey, state) -> enqueueApplyTerminal(txnIdKey, state, null));
+            terminalTxns.forEach((txnIdKey, state) -> applyOutcome(txnIdKey, state, null));
         })
         .whenComplete((__, err) -> {
             if (err != null) {
@@ -555,11 +555,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 recoveryDiscoveredOpen++;
             } else if (state == TxnState.ABORTED) {
                 // Hydrate the aborted set now, under the lock, so isTxnAborted is correct the
-                // instant recoveryFuture completes. The terminal apply that would otherwise add
-                // this txn runs later on stateTail (after recovery completes), leaving a window
-                // in which the txn's data — which isn't watermark-pinned, since ABORTED entries
-                // don't set recoveryDiscovered — would read as visible. add() is idempotent with
-                // applyTerminalNow's aborted-set update.
+                // instant recovery ends. The outcomes are applied only after the topic got to know
+                // the first maxReadPosition, leaving a window in which the txn's data — which isn't
+                // watermark-pinned, since ABORTED entries don't set recoveryDiscovered — would read
+                // as visible. add() is idempotent with
+                // applyOutcome's aborted-set update.
                 addAbortToStoreLocked(txnIdKey, 0);
             }
             txns.put(txnIdKey, entry);
@@ -658,7 +658,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     entry.endChecked = false;
                 }
             } else if (read.state().isTerminal()) {
-                enqueueApplyTerminal(txnIdKey, read.state(), read);
+                applyOutcome(txnIdKey, read.state(), read);
             }
         });
     }
@@ -918,7 +918,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             synchronized (lock) {
                 if (abortsToStore.containsKey(txnIdKey)) {
                     // Applied since the header was read, but not stored yet. With a new entry, the abort would be
-                    // stored without the appends that it waits for, see applyTerminalNow.
+                    // stored without the appends that it waits for, see applyOutcome.
                     return TxnState.ABORTED;
                 }
                 // Not a txn that has ended: nothing would remove it
@@ -935,7 +935,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * the ones before it. The outcome is applied with the positions known by then, so an entry
      * appended afterwards would escape it: an aborted txn's would sit above its aborted record, and be
      * read as committed once the record is pruned because the ledger trimmed past it. The txn is
-     * checked, and the entry handed over, under the lock {@link #applyTerminalNow} reads the positions
+     * checked, and the entry handed over, under the lock {@link #applyOutcome} reads the positions
      * under, so no outcome is applied in between. The txn can have another entry by then, from a header that was read
      * before the end. The op record of this append isn't among those of that entry, so the append is refused too.
      */
@@ -1105,7 +1105,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     /**
      * An append ended: tracks its position, or null when it failed. The txn can have been resolved since. An abort is
-     * stored once the last append ended (see {@link #applyTerminalNow}).
+     * stored once the last append ended (see {@link #applyOutcome}).
      */
     private void ledgerAppendCompleted(TxnAppend append, Position position, Throwable failure) {
         Position advancedTo;
@@ -1131,8 +1131,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             advancedTo = recomputeMaxReadPositionLocked();
         }
         if (advancedTo != null) {
-            maxReadPositionAdvanced(advancedTo);
-            resetLastDispatchablePosition();
+            readersCanAdvance(advancedTo);
         }
         if (appendsDone != null) {
             appendsDone.complete(null);
@@ -1154,33 +1153,62 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     // ---- Reconcile (event-driven) -----------------------------------------
 
+    /**
+     * Reads the headers of the open txns. The header of a txn isn't read again while a read of it is in progress, but
+     * once more afterwards: that read can have come before the end that this event is about. So the number of reads
+     * in progress is limited by the number of open txns, also while the metadata store is slow.
+     */
     private void triggerReconcile() {
         if (closed || !recoveryFuture.isDone() || recoveryFuture.isCompletedExceptionally()) {
             return;
         }
-        Map<String, TxnEntry> snapshot;
+        Map<String, TxnEntry> toRead = new HashMap<>();
         synchronized (lock) {
-            snapshot = new HashMap<>();
             for (Map.Entry<String, TxnEntry> e : txns.entrySet()) {
+                TxnEntry entry = e.getValue();
                 // Without a stored op record, a missing header would be taken for an applied commit, see
                 // readStateOfOpenTxn. Such a txn is checked once its first op record is stored.
-                if (e.getValue().state == TxnState.OPEN && e.getValue().opStored) {
-                    snapshot.put(e.getKey(), e.getValue());
+                if (entry.state != TxnState.OPEN || !entry.opStored) {
+                    continue;
+                }
+                if (entry.readForEvent) {
+                    entry.eventDuringRead = true;
+                } else {
+                    entry.readForEvent = true;
+                    toRead.put(e.getKey(), entry);
                 }
             }
         }
-        if (snapshot.isEmpty()) {
+        readStatesForEvent(toRead);
+    }
+
+    private void readStatesForEvent(Map<String, TxnEntry> toRead) {
+        if (toRead.isEmpty()) {
             return;
         }
-        List<CompletableFuture<Void>> reads = new ArrayList<>(snapshot.size());
-        snapshot.forEach((txnIdKey, entry) -> reads.add(readStateOfOpenTxn(txnIdKey, entry).thenAccept(read -> {
-            if (read.state().isTerminal()) {
-                enqueueApplyTerminal(txnIdKey, read.state(), read);
-            }
-        })));
+        List<CompletableFuture<Void>> reads = new ArrayList<>(toRead.size());
+        toRead.forEach((txnIdKey, entry) -> reads.add(readStateForEvent(txnIdKey, entry)));
         FutureUtil.waitForAll(reads).whenComplete((__, err) -> {
             if (err != null) {
                 log.warn().attr("segment", segmentName).exception(err).log("Reconcile encountered error");
+            }
+        });
+    }
+
+    private CompletableFuture<Void> readStateForEvent(String txnIdKey, TxnEntry entry) {
+        return FutureUtil.supplySafely(() -> readStateOfOpenTxn(txnIdKey, entry)).thenAccept(read -> {
+            if (read.state().isTerminal()) {
+                applyOutcome(txnIdKey, read.state(), read);
+            }
+        }).whenComplete((__, err) -> {
+            boolean again;
+            synchronized (lock) {
+                again = entry.eventDuringRead && entry.state == TxnState.OPEN && !closed;
+                entry.eventDuringRead = false;
+                entry.readForEvent = again;
+            }
+            if (again) {
+                readStatesForEvent(Map.of(txnIdKey, entry));
             }
         });
     }
@@ -1240,18 +1268,17 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     private void resolveHoldingTxn(HoldingTxn holding) {
         ScheduledExecutorService brokerExecutor = brokerExecutor();
         Executor executor = brokerExecutor != null ? brokerExecutor : ForkJoinPool.commonPool();
-        FutureUtil.supplySafely(() -> readStateOfOpenTxn(holding.txnIdKey(), holding.entry())).thenCompose(read -> {
+        FutureUtil.supplySafely(() -> readStateOfOpenTxn(holding.txnIdKey(), holding.entry())).thenApply(read -> {
             if (!read.state().isTerminal()) {
-                return CompletableFuture.completedFuture(false);
+                return false;
             }
             log.info().attr("segment", segmentName).attr("txnId", holding.txnIdKey()).attr("state", read.state())
                     .log("Applying the outcome of a transaction whose event is missing or late");
-            return applyInMemory(holding, read).thenApply(__ -> {
-                synchronized (lock) {
-                    // Still open if the read was outdated: the next check repeats it
-                    return holding.entry().state.isTerminal();
-                }
-            });
+            applyOutcome(holding.txnIdKey(), read.state(), read);
+            synchronized (lock) {
+                // Still open if the read was outdated: the next check repeats it
+                return holding.entry().state.isTerminal();
+            }
         }).whenCompleteAsync((ended, err) -> {
             if (err != null) {
                 log.warn().attr("segment", segmentName).attr("txnId", holding.txnIdKey()).exceptionMessage(err)
@@ -1272,19 +1299,6 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 resolveHoldingTxn(next);
             }
         }, executor);
-    }
-
-    /** Completes once the outcome is applied in memory, without waiting until it is stored. */
-    private CompletableFuture<Void> applyInMemory(HoldingTxn holding, StateOfOpenTxn read) {
-        CompletableFuture<Void> applied = new CompletableFuture<>();
-        enqueueStateUpdate(() -> {
-            try {
-                return applyTerminalNow(holding.txnIdKey(), read.state(), read);
-            } finally {
-                applied.complete(null);
-            }
-        }, err -> logFailedApply(holding.txnIdKey(), err));
-        return applied;
     }
 
     private void scheduleNextHoldingTxnCheckLocked() {
@@ -1329,20 +1343,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         return holding;
     }
 
-    /**
-     * Enqueue the durable side-effects for a txn that has been observed terminal: write the
-     * aborted record (if any), advance the persisted watermark, delete the {@code /txn/op}
-     * records. Serialised through {@link #stateTail} so concurrent applies don't race the
-     * watermark CAS.
-     *
-     * @param read how the outcome was found, see {@link #applyTerminalNow}
-     */
-    private void enqueueApplyTerminal(String txnIdKey, TxnState newState, StateOfOpenTxn read) {
-        enqueueStateUpdate(() -> applyTerminalNow(txnIdKey, newState, read),
-                err -> logFailedApply(txnIdKey, err));
-    }
-
-    private void logFailedApply(String txnIdKey, Throwable err) {
+    private void logFailedStore(String txnIdKey, Throwable err) {
         log.warn().attr("segment", segmentName).attr("txnId", txnIdKey).exception(err)
                 .log("Storing the outcome of a transaction failed; the next load of the segment retries it");
     }
@@ -1365,15 +1366,19 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     }
 
     /**
-     * Apply the outcome in memory, then store it. An abort is stored only once the txn's appends handed to the ledger
-     * ended: the aborted record must not be pruned before the last of their entries is trimmed. Until then the txn's op
-     * records stay, so that recovery finds the abort after a crash. {@link #stateTail} doesn't wait for the appends.
+     * Applies the outcome in memory at once, and stores it after the state updates enqueued before (see
+     * {@link #stateTail}). It isn't applied by them: until it is, each event reads the header again, and readers
+     * don't get the messages. Not to be called with {@link #lock} held.
+     *
+     * <p>An abort is stored only once the txn's appends handed to the ledger ended: the aborted record must not be
+     * pruned before the last of their entries is trimmed. Until then the txn's op records stay, so that recovery finds
+     * the abort after a crash. {@link #stateTail} doesn't wait for the appends.
      *
      * @param read if not null, nothing is applied unless its entry is still the one of the txn, and the read isn't
      *             outdated. Another entry doesn't know the positions of the first one: storing an abort for it would
      *             delete the op records too early.
      */
-    private CompletableFuture<Void> applyTerminalNow(String txnIdKey, TxnState newState, StateOfOpenTxn read) {
+    private void applyOutcome(String txnIdKey, TxnState newState, StateOfOpenTxn read) {
         // Snapshot the entry under the lock — we need its positions / recovery flag to decide
         // what to persist.
         boolean alreadyTerminal;
@@ -1383,7 +1388,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         synchronized (lock) {
             entry = txns.get(txnIdKey);
             if (entry == null || read != null && entry != read.entry()) {
-                return CompletableFuture.completedFuture(null);
+                return;
             }
             if (read != null && read.isOutdated()) {
                 if (!entry.commitDropped) {
@@ -1392,7 +1397,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                             .log("Treating a transaction as aborted without having found its outcome, because another"
                                     + " message of it was accepted during the look for the outcome");
                 }
-                return CompletableFuture.completedFuture(null);
+                return;
             }
             alreadyTerminal = entry.state.isTerminal();
             // Mark in-memory now so subsequent appendBufferToTxn for this txn fail with TxnConflict.
@@ -1426,15 +1431,31 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             }
         }
         if (advancedTo != null) {
-            maxReadPositionAdvanced(advancedTo);
-            resetLastDispatchablePosition();
+            readersCanAdvance(advancedTo);
         }
         if (appendsDone != null) {
-            appendsDone.thenRun(() -> enqueueStateUpdate(() -> storeOutcome(txnIdKey, newState, entry),
-                    err -> logFailedApply(txnIdKey, err)));
-            return CompletableFuture.completedFuture(null);
+            appendsDone.thenRun(() -> enqueueStoreOutcome(txnIdKey, newState, entry));
+        } else {
+            enqueueStoreOutcome(txnIdKey, newState, entry);
         }
-        return storeOutcome(txnIdKey, newState, entry);
+    }
+
+    /**
+     * Tells the topic that maxReadPosition moved, also over entries that were hidden. A failure there doesn't keep the
+     * caller from storing an outcome. Not to be called with {@link #lock} held.
+     */
+    private void readersCanAdvance(Position advancedTo) {
+        try {
+            maxReadPositionAdvanced(advancedTo);
+            resetLastDispatchablePosition();
+        } catch (RuntimeException e) {
+            log.warn().attr("segment", segmentName).attr("position", advancedTo).exception(e)
+                    .log("Telling the topic about a new max read position failed");
+        }
+    }
+
+    private void enqueueStoreOutcome(String txnIdKey, TxnState newState, TxnEntry entry) {
+        enqueueStateUpdate(() -> storeOutcome(txnIdKey, newState, entry), err -> logFailedStore(txnIdKey, err));
     }
 
     private void addAbortToStoreLocked(String txnIdKey, int applies) {
@@ -1926,6 +1947,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         boolean commitDropped;
         /** Whether the header was read again after an op record was written (see {@link #checkEndAfterFirstOp}). */
         boolean endChecked;
+        /** Whether the header is being read because of an event (see {@link #triggerReconcile}). */
+        boolean readForEvent;
+        /** Whether another event came during that read. */
+        boolean eventDuringRead;
         /** Earliest position the TB itself has seen on this segment for this txn. */
         Position firstPosition;
         /** Appends handed to the ledger that haven't completed or failed. */

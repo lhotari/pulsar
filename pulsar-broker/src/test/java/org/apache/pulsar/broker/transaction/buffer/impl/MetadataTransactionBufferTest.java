@@ -98,6 +98,7 @@ import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.awaitility.Awaitility;
+import org.mockito.invocation.InvocationOnMock;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -830,7 +831,7 @@ public class MetadataTransactionBufferTest {
         List<AsyncCallbacks.AddEntryCallback> submitted = holdLedgerAppends();
         appendAndAwaitSubmission(tb, txnId, new ArrayList<>(), submitted);
         verify(spyStore, timeout(10_000).times(2)).getHeader(key);
-        // Two reconciles read the header while the txn is open here
+        // A reconcile and the check of the holding txn read the header while the txn is open here
         List<CompletableFuture<Void>> reads = Collections.synchronizedList(new ArrayList<>());
         doAnswer(inv -> {
             CompletableFuture<Void> release = new CompletableFuture<>();
@@ -839,7 +840,8 @@ public class MetadataTransactionBufferTest {
         }).when(spyStore).getHeader(key);
         endAndPublishEvent(txnId, TxnState.ABORTED);
         Awaitility.await().untilAsserted(() -> assertThat(reads).hasSize(1));
-        txnStore.publishSegmentEvent(SEGMENT, new TxnEvent(key, TxnState.ABORTED)).get();
+        tb.checkHoldingTxn();
+        tb.checkHoldingTxn();
         Awaitility.await().untilAsserted(() -> assertThat(reads).hasSize(2));
         doAnswer(inv -> txnStore.getHeader(key)).when(spyStore).getHeader(key);
         // The first apply waits for the entry. The second one comes after it, and after a refused append.
@@ -1937,9 +1939,9 @@ public class MetadataTransactionBufferTest {
         assertThat(txnStore.getAbortedTxn(SEGMENT, key).get()).isPresent();
     }
 
-    /** The look has ended, but its result waits for the outcome of another txn to be stored. */
+    /** The result of the look is applied while the outcome of another txn is being stored: no message fits between. */
     @Test
-    public void txnIsNotTakenForCommittedWhenAMessageIsAcceptedBeforeTheResultIsApplied() throws Exception {
+    public void messageIsRefusedOnceTheLookHasEndedWhileAnotherOutcomeIsBeingStored() throws Exception {
         TxnID txn = new TxnID(1, 1);
         String key = TxnIds.toKey(txn);
         createOpenHeader(txn);
@@ -1969,18 +1971,208 @@ public class MetadataTransactionBufferTest {
         tb.checkHoldingTxn();
         tb.checkHoldingTxn();
         verify(held, timeout(10_000)).getAbortedTxn(SEGMENT, key);
-        // Its result is waiting once this returns
         look.complete(Optional.empty());
-        Position accepted = tb.appendBufferToTxn(txn, 0, payload("a")).get();
-        when(ledger.getLastConfirmedEntry()).thenReturn(accepted);
-        stored.complete(null);
 
-        Awaitility.await().untilAsserted(() -> {
-            tb.checkHoldingTxn();
-            assertThat(tb.isTxnOngoing(txn)).isFalse();
-        });
-        assertThat(tb.isTxnAborted(txn, accepted)).isTrue();
-        assertThat(tb.getCommittedTxnCount()).isZero();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnOngoing(txn)).isFalse());
+        assertThat(stored).as("storing the other outcome").isNotDone();
+        assertThatThrownBy(() -> tb.appendBufferToTxn(txn, 0, payload("a")).get())
+                .hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        stored.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOnSegment()).isZero());
+    }
+
+    /** The metadata store doesn't answer the write of the first outcome. */
+    @Test
+    public void outcomesAreVisibleWhileAnEarlierOneIsBeingStored() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 4);
+        CompletableFuture<Void> release = holdAbortedRecords(held);
+        endAndPublishEvent(txns.get(0), TxnState.ABORTED);
+        verify(held, timeout(10_000)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+
+        endAndPublishEvent(txns.get(1), TxnState.COMMITTED);
+        endAndPublishEvent(txns.get(2), TxnState.ABORTED);
+
+        Position lastHidden = ledger.getPreviousPosition(positionOf(txns.get(3)));
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getMaxReadPosition()).isEqualTo(lastHidden));
+        assertThat(tb.isTxnAborted(txns.get(1), positionOf(txns.get(1)))).isFalse();
+        assertThat(tb.isTxnAborted(txns.get(2), positionOf(txns.get(2)))).isTrue();
+        assertThatThrownBy(() -> tb.appendBufferToTxn(txns.get(1), 0, payload("late")).get())
+                .hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        assertThat(txnStore.getAbortedTxn(SEGMENT, TxnIds.toKey(txns.get(2))).get()).isEmpty();
+        assertThat(writeOpsOfTxns(txns)).as("nothing deleted").isEqualTo(4);
+
+        release.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOfTxns(txns)).isEqualTo(1));
+        assertThat(txnStore.getAbortedTxn(SEGMENT, TxnIds.toKey(txns.get(2))).get()).isPresent();
+    }
+
+    @Test
+    public void eventsDoNotReadATxnAgainWhileItsOutcomeWaitsToBeStored() throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        Runnable event = captureSegmentEvents(held);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 3);
+        awaitReadsOfFirstAppends(held, txns);
+        String waiting = TxnIds.toKey(txns.get(1));
+        String open = TxnIds.toKey(txns.get(2));
+        CompletableFuture<Void> release = holdAbortedRecords(held);
+        end(txns.get(0), TxnState.ABORTED);
+        event.run();
+        verify(held, timeout(10_000)).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        end(txns.get(1), TxnState.COMMITTED);
+        event.run();
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnOngoing(txns.get(1))).isFalse());
+        clearInvocations(held);
+
+        for (int i = 0; i < 50; i++) {
+            event.run();
+        }
+
+        verify(held, timeout(10_000).atLeastOnce()).getHeader(open);
+        verify(held, never()).getHeader(waiting);
+        release.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOfTxns(txns)).isEqualTo(1));
+        assertThat(tb.getCommittedTxnCount()).isOne();
+    }
+
+    @DataProvider
+    public Object[][] failedRead() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** The end of a txn can come after the header was read, so an event during the read needs another one. */
+    @Test(dataProvider = "failedRead")
+    public void eventsDuringTheReadOfAHeaderCauseOneMoreRead(boolean failed) throws Exception {
+        TxnMetadataStore held = spy(txnStore);
+        Runnable event = captureSegmentEvents(held);
+        MetadataTransactionBuffer tb = newBuffer(held);
+        List<TxnID> txns = appendedTxns(tb, 2);
+        awaitReadsOfFirstAppends(held, txns);
+        List<CompletableFuture<Optional<Versioned<TxnHeader>>>> reads =
+                Collections.synchronizedList(new ArrayList<>());
+        doAnswer(inv -> {
+            CompletableFuture<Optional<Versioned<TxnHeader>>> read = new CompletableFuture<>();
+            reads.add(read);
+            return read;
+        }).when(held).getHeader(any());
+        Optional<Versioned<TxnHeader>> open = txnStore.getHeader(TxnIds.toKey(txns.get(0))).get();
+
+        for (int i = 0; i < 50; i++) {
+            event.run();
+        }
+        assertThat(reads).as("one of each open transaction").hasSize(2);
+
+        doCallRealMethod().when(held).getHeader(any());
+        for (TxnID txn : txns) {
+            end(txn, TxnState.COMMITTED);
+        }
+        clearInvocations(held);
+        for (CompletableFuture<Optional<Versioned<TxnHeader>>> read : List.copyOf(reads)) {
+            if (failed) {
+                read.completeExceptionally(new MetadataStoreException("not connected"));
+            } else {
+                read.complete(open);
+            }
+        }
+
+        Awaitility.await().untilAsserted(() -> assertThat(tb.getCommittedTxnCount()).isEqualTo(2));
+        for (TxnID txn : txns) {
+            verify(held, times(1)).getHeader(TxnIds.toKey(txn));
+        }
+    }
+
+    /** The state of the read in progress is cleared, also when the read fails and no event came meanwhile. */
+    @Test
+    public void nextEventReadsTheHeaderAgainAfterAFailedRead() throws Exception {
+        TxnMetadataStore failing = spy(txnStore);
+        Runnable event = captureSegmentEvents(failing);
+        MetadataTransactionBuffer tb = newBuffer(failing);
+        TxnID txn = appendedTxns(tb, 1).get(0);
+        awaitReadsOfFirstAppends(failing, List.of(txn));
+        end(txn, TxnState.COMMITTED);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("not connected")))
+                .when(failing).getHeader(any());
+        event.run();
+        assertThat(tb.isTxnOngoing(txn)).isTrue();
+        doThrow(new IllegalStateException("closed")).when(failing).getHeader(any());
+        event.run();
+        assertThat(tb.isTxnOngoing(txn)).isTrue();
+
+        doCallRealMethod().when(failing).getHeader(any());
+        event.run();
+
+        Awaitility.await().untilAsserted(() -> assertThat(tb.isTxnOngoing(txn)).isFalse());
+    }
+
+    @Test
+    public void outcomeIsStoredWhenTheTopicFailsToTakeTheNewPosition() throws Exception {
+        MetadataTransactionBuffer tb = newBuffer(txnStore);
+        TxnID txn = appendedTxns(tb, 1).get(0);
+        doThrow(new IllegalStateException("topic")).when(topic).updateLastDispatchablePosition(any());
+
+        endAndPublishEvent(txn, TxnState.ABORTED);
+
+        Awaitility.await().untilAsserted(() -> assertThat(writeOpsOf(txn)).isZero());
+        verify(topic, timeout(10_000).atLeastOnce()).updateLastDispatchablePosition(any());
+        assertThat(txnStore.getAbortedTxn(SEGMENT, TxnIds.toKey(txn)).get()).isPresent();
+    }
+
+    /** Opens the txns (1, 1) to (1, n), each with one entry at the position of {@link #positionOf}. */
+    private List<TxnID> appendedTxns(MetadataTransactionBuffer tb, int count) throws Exception {
+        List<TxnID> txns = new ArrayList<>();
+        for (int i = 1; i <= count; i++) {
+            TxnID txn = new TxnID(1, i);
+            createOpenHeader(txn);
+            assertThat(tb.appendBufferToTxn(txn, 0, payload("txn")).get()).isEqualTo(positionOf(txn));
+            txns.add(txn);
+        }
+        return txns;
+    }
+
+    /** The header is read before the first append of a txn, and once more after its op record was written. */
+    private static void awaitReadsOfFirstAppends(TxnMetadataStore spied, List<TxnID> txns) {
+        for (TxnID txn : txns) {
+            verify(spied, timeout(10_000).times(2)).getHeader(TxnIds.toKey(txn));
+        }
+    }
+
+    private static Position positionOf(TxnID txn) {
+        return PositionFactory.create(10, txn.getLeastSigBits());
+    }
+
+    private static CompletableFuture<Void> holdAbortedRecords(TxnMetadataStore spied) {
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(inv -> release.thenCompose(__ -> callRealMethod(inv)))
+                .when(spied).putAbortedTxn(any(), any(), anyLong(), anyLong());
+        return release;
+    }
+
+    private static CompletableFuture<?> callRealMethod(InvocationOnMock inv) {
+        try {
+            return (CompletableFuture<?>) inv.callRealMethod();
+        } catch (Throwable e) {
+            return FutureUtil.failedFuture(e);
+        }
+    }
+
+    /** Returns what delivers an event to the buffer that is created next with the store. */
+    private static Runnable captureSegmentEvents(TxnMetadataStore spied) throws Exception {
+        AtomicReference<Consumer<String>> listener = new AtomicReference<>();
+        doAnswer(inv -> {
+            listener.set(inv.getArgument(1));
+            return inv.callRealMethod();
+        }).when(spied).subscribeSegmentEvents(any(), any());
+        return () -> listener.get().accept("event");
+    }
+
+    private long writeOpsOfTxns(List<TxnID> txns) throws Exception {
+        long count = 0;
+        for (TxnID txn : txns) {
+            count += writeOpsOf(txn);
+        }
+        return count;
     }
 
     /** The previous owner's aborted record tells the outcome, and has to cover the message accepted meanwhile. */
