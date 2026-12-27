@@ -24,6 +24,7 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -95,6 +96,14 @@ public class TxnAckGeneration {
         return created;
     }
 
+    /**
+     * Whether an ack from before the load still counts. From the start of a reset until its end none does, since it
+     * isn't known on which side of the reset the cursor would get the ack.
+     */
+    public synchronized boolean isCurrent(String generation) {
+        return generation != null && resets.isEmpty() && generation.equals(getStored());
+    }
+
     /** Doesn't start the reset yet, see {@link Reset}. */
     public Reset newReset() {
         return new Reset();
@@ -117,8 +126,10 @@ public class TxnAckGeneration {
          * don't count after a reload, and their messages are delivered again.
          *
          * @param timeout for the metadata store to answer, since not all of them limit that themselves
+         * @param applying where the acks from before the load are checked with {@link #isCurrent} and given to the
+         *                 cursor. The reset waits for such a task that is running already.
          */
-        public CompletableFuture<Void> start(Duration timeout) {
+        public CompletableFuture<Void> start(Duration timeout, Executor applying) {
             CompletableFuture<String> previous;
             synchronized (TxnAckGeneration.this) {
                 resets.add(this);
@@ -127,8 +138,9 @@ public class TxnAckGeneration {
             // Also if the cursor has none yet: a previous owner of the topic could still store the first one. The
             // cursor's reset alone wouldn't prevent that.
             // A first one that is still being stored must not lose against the new one: its ack would take that over.
-            return previous.handle((__, e) -> newGeneration())
-                    .thenCompose(generation -> store(generation, this, MAX_WRITES))
+            return previous.handle((__, e) -> null)
+                    .thenRunAsync(() -> { }, applying)
+                    .thenCompose(__ -> store(newGeneration(), this, MAX_WRITES))
                     .thenAccept(this::stored)
                     // On a future of its own, so that a late success still gets to stored()
                     .copy().orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS);

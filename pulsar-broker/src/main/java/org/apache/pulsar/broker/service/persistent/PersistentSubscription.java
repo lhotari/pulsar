@@ -34,6 +34,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1301,8 +1302,10 @@ public class PersistentSubscription extends AbstractSubscription {
                 || !config.isTransactionCoordinatorEnabled() && !txnAckGeneration.isStored()) {
             return CompletableFuture.completedFuture(null);
         }
+        Executor applying = pendingAckHandle instanceof PendingAckHandleImpl handle
+                ? handle.getInternalPinnedExecutor() : Runnable::run;
         return FutureUtil.supplySafely(() -> reset.start(
-                Duration.ofSeconds(config.getMetadataStoreOperationTimeoutSeconds()))).exceptionally(e -> {
+                Duration.ofSeconds(config.getMetadataStoreOperationTimeoutSeconds()), applying)).exceptionally(e -> {
             Throwable cause = FutureUtil.unwrapCompletionException(e);
             throw new CompletionException(new BrokerServiceException("The cursor of subscription " + subName
                     + " hasn't been reset, because the reset couldn't be saved for the transactional acks: " + cause,
