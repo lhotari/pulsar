@@ -114,8 +114,9 @@ import org.apache.pulsar.metadata.api.Stat;
  * taken over, and apply the outcome of a txn first. It doesn't know the entries of the new owner, so the position in
  * its aborted record can be too low. The op records of the new owner have to stay until the new owner, or the one
  * after it, has stored the outcome: a buffer deletes only the op records that it has written or found in its recovery.
- * One case is left: if the segment is taken over after this buffer's ledger was opened and before its recovery has read
- * the op records, those of the new owner can be among them.
+ * The segment can also be taken over after this buffer's ledger was opened and before its recovery has read the op
+ * records. Those of the new owner could then be among them, so the recovery fails (see
+ * {@link #checkLedgerNotTakenOver}).
  *
  * <p><b>TC ordering contract.</b> There is a TOCTOU window between the header authorization read
  * and the {@code /txn/op} write: the TC may flip the header (commit or abort) in between. The op
@@ -317,6 +318,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             return;
         }
         subscription = handle;
+        boolean sealed = ledger.isTerminated();
 
         // 1. Load durable watermark.
         CompletableFuture<Void> watermarkLoad = txnStore.getSegmentWatermark(segmentName)
@@ -360,9 +362,13 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     }
                 }));
 
+        // Nobody can append to a segment that is sealed already
+        CompletableFuture<Void> ownerCheck = opsLoad.thenCompose(__ -> writeOpsByTxn.isEmpty() || sealed
+                ? CompletableFuture.completedFuture(null) : checkLedgerNotTakenOver());
+
         // 3. For each discovered txn, fetch its header and seed the in-memory state.
         Map<String, TxnState> terminalTxns = new ConcurrentHashMap<>();
-        CompletableFuture<Void> headersLoad = opsLoad.thenCompose(__ -> {
+        CompletableFuture<Void> headersLoad = ownerCheck.thenCompose(__ -> {
             List<CompletableFuture<Void>> reads = new ArrayList<>();
             writeOpsByTxn.forEach((txnIdKey, opRecords) -> reads.add(readStateUnlessApplied(txnIdKey)
                     .thenAccept(state -> state.ifPresent(s ->
@@ -431,6 +437,31 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             // Drain any events that fired between subscribe and now.
             triggerReconcile();
         });
+    }
+
+    /**
+     * Fails if another broker has opened the ledger since this one did. Opening it stores the list of ledgers before
+     * the new owner can write an op record. So if the metadata still has the version that this ledger knows, no op
+     * record read before this is one of a new owner.
+     *
+     * <p>Storing the unchanged properties compares the version, and excludes the ledger's own updates meanwhile. On a
+     * conflict it fences the ledger. The recovery has to fail with that exception: by it, the broker knows that it has
+     * to look its ownership up again before it loads the segment once more.
+     */
+    private CompletableFuture<Void> checkLedgerNotTakenOver() {
+        CompletableFuture<Void> checked = new CompletableFuture<>();
+        ledger.asyncSetProperties(Map.of(), new AsyncCallbacks.UpdatePropertiesCallback() {
+            @Override
+            public void updatePropertiesComplete(Map<String, String> properties, Object ctx) {
+                checked.complete(null);
+            }
+
+            @Override
+            public void updatePropertiesFailed(ManagedLedgerException exception, Object ctx) {
+                checked.completeExceptionally(exception);
+            }
+        }, null);
+        return checked;
     }
 
     /**
