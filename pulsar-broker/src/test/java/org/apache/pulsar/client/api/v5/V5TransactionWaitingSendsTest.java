@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -38,10 +39,12 @@ import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
- * Transactional sends that wait in the client until they can be handed to a segment's producer.
+ * Transactional sends that wait in the client: until their segment is registered with the transaction, or until
+ * they can be handed to a segment's producer.
  */
 public class V5TransactionWaitingSendsTest extends MockedPulsarServiceBaseTest {
 
@@ -82,6 +85,60 @@ public class V5TransactionWaitingSendsTest extends MockedPulsarServiceBaseTest {
         super.internalCleanup();
     }
 
+    @DataProvider
+    private Object[][] keys() {
+        // Only the order of the messages of a key is guaranteed.
+        return new Object[][] {{"key"}, {null}};
+    }
+
+    /** The first transactional send to a segment waits until the segment is registered with the transaction. */
+    @Test(dataProvider = "keys")
+    public void testPlainMessageDoesNotOvertakeTheFirstTransactionalMessageToASegment(String key) throws Exception {
+        String topic = newTopic(1);
+        @Cleanup
+        Producer<String> producer = newProducer(topic);
+        producer.newMessage().value("warm-up").send();
+        Transaction txn = v5Client.newTransaction();
+
+        var txnMessage = producer.async().newMessage().transaction(txn).value("txn");
+        var plainMessage = producer.async().newMessage().value("plain");
+        if (key != null) {
+            txnMessage.key(key);
+            plainMessage.key(key);
+        }
+        var txnSend = txnMessage.send();
+        var plainSend = plainMessage.send();
+        MessageId txnId = txnSend.get(10, TimeUnit.SECONDS);
+        MessageId plainId = plainSend.get(10, TimeUnit.SECONDS);
+        txn.commit();
+        assertThat(txnId).isLessThan(plainId);
+    }
+
+    /** The same with sequence IDs of the application and deduplication: here the overtaken message is lost. */
+    @Test
+    public void testOvertakenTransactionalMessageIsNotDroppedAsADuplicate() throws Exception {
+        admin.namespaces().setDeduplicationStatus(myNamespace, true);
+        String topic = newTopic(1);
+        @Cleanup
+        Producer<String> producer = newProducer(topic);
+        @Cleanup
+        StreamConsumer<String> consumer = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+        producer.newMessage().sequenceId(1).value("1").send();
+        Transaction txn = v5Client.newTransaction();
+
+        var txnSend = producer.async().newMessage().sequenceId(7).transaction(txn).value("7").send();
+        var plainSend = producer.async().newMessage().sequenceId(8).value("8").send();
+        txnSend.get(10, TimeUnit.SECONDS);
+        plainSend.get(10, TimeUnit.SECONDS);
+        txn.commit();
+
+        assertThat(receive(consumer, 3)).containsExactly("1", "7", "8");
+    }
+
     /**
      * A send that this client has not handed to a segment's producer yet, here because the producer is still being
      * created, belongs to the transaction all the same.
@@ -106,12 +163,22 @@ public class V5TransactionWaitingSendsTest extends MockedPulsarServiceBaseTest {
         txn.commit();
         assertThat(waiting).succeedsWithin(Duration.ofSeconds(10));
 
+        assertThat(receive(consumer, 2)).containsExactlyInAnyOrder("first", "second");
+    }
+
+    /** The next {@code count} messages, or less if they take too long, and any that follow them. */
+    private static List<String> receive(StreamConsumer<String> consumer, int count) throws Exception {
         List<String> received = new ArrayList<>();
-        for (Message<String> msg = consumer.receive(Duration.ofSeconds(10)); msg != null;
-                msg = consumer.receive(Duration.ofSeconds(2))) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (true) {
+            Duration timeout = received.size() < count
+                    ? Duration.ofNanos(Math.max(1_000_000, deadline - System.nanoTime())) : Duration.ofSeconds(1);
+            Message<String> msg = consumer.receive(timeout);
+            if (msg == null) {
+                return received;
+            }
             received.add(msg.value());
         }
-        assertThat(received).containsExactlyInAnyOrder("first", "second");
     }
 
     private String newTopic(int segments) throws Exception {

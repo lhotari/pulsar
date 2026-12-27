@@ -25,7 +25,10 @@ import static org.mockito.Mockito.when;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -40,6 +43,8 @@ final class TestTransaction {
     /** The coordinator's answers to the next commit and abort. */
     volatile CompletableFuture<Void> commitResult = CompletableFuture.completedFuture(null);
     volatile CompletableFuture<Void> abortResult = CompletableFuture.completedFuture(null);
+    /** The coordinator's answers to the registration of topics; it answers for the others right away. */
+    final Map<String, CompletableFuture<Void>> registrations = new ConcurrentHashMap<>();
     final TransactionV5 txn;
     private final AtomicBoolean timeoutCancelled = new AtomicBoolean();
     private TimerTask timeout;
@@ -60,8 +65,10 @@ final class TestTransaction {
         });
         when(coordinator.newTransactionAsync(anyLong(), any()))
                 .thenReturn(CompletableFuture.completedFuture(new TxnID(1, 2)));
-        when(coordinator.addPublishPartitionToTxnAsync(any(), any()))
-                .thenReturn(CompletableFuture.completedFuture(null));
+        when(coordinator.addPublishPartitionToTxnAsync(any(), any())).thenAnswer(invocation -> {
+            List<String> topics = invocation.getArgument(1);
+            return registrations.getOrDefault(topics.get(0), CompletableFuture.completedFuture(null));
+        });
         when(coordinator.commitAsync(any())).thenAnswer(__ -> commitResult);
         when(coordinator.abortAsync(any())).thenAnswer(__ -> abortResult);
         txn = new TransactionV5((TransactionImpl) new TransactionBuilderImpl(client, coordinator).build().join());
