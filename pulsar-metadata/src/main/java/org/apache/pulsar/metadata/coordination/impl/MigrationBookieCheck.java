@@ -71,9 +71,8 @@ class MigrationBookieCheck {
             brokers: set metadataServiceUri=metadata-store:<metadataStoreUrl of the brokers> for bookies and \
             autorecovery, with ';' instead of ',' between the servers and without /ledgers at the end, remove \
             bookkeeperMetadataServiceUri and bookkeeper_metadataServiceUri from the brokers, and restart them. Do \
-            this only if /ledgers/LAYOUT names a HierarchicalLedgerManagerFactory. It doesn't cover function packages \
-            and package management that are stored in BookKeeper: they still use ZooKeeper, and lose packages after \
-            the migration.""";
+            this only if /ledgers/LAYOUT names a HierarchicalLedgerManagerFactory. A cluster that stores function \
+            packages or packages of the package management in BookKeeper can't be migrated.""";
 
     private final MetadataStore sourceStore;
     private final AsyncOxiaClient oxiaClient;

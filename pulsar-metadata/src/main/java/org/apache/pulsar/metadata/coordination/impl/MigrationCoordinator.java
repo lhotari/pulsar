@@ -276,6 +276,8 @@ public class MigrationCoordinator implements AutoCloseable {
                         + " source metadata store, such as brokers and bookies, before another attempt.");
             }
 
+            // Before the bookies, since their operators would otherwise prepare them for nothing
+            new MigrationDistributedLogCheck(sourceStore).checkBeforeStart(startDeadlineNanos);
             checkBookies(expectedVersion.get());
 
             // Check the target between the read of the state and the write on its version. Another attempt that writes
