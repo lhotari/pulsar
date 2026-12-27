@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -33,13 +34,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
+import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.Producer;
 import org.apache.pulsar.client.api.v5.PulsarClient;
 import org.apache.pulsar.client.api.v5.V5ClientBaseTest;
 import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.config.MemorySize;
+import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.HashRange;
@@ -206,6 +210,117 @@ public class V5ProducerSegmentGoneTest extends V5ClientBaseTest {
                 org.apache.pulsar.client.api.Schema.BYTES);
         assertThat(creation).failsWithin(20, TimeUnit.SECONDS).withThrowableThat().havingCause()
                 .isExactlyInstanceOf(TopicTerminatedException.class);
+    }
+
+    @DataProvider
+    public static Object[][] producerConfigurations() {
+        return new Object[][]{{"producer", 100L}, {"producer", null}, {null, 100L}, {null, null}};
+    }
+
+    /**
+     * An earlier layout that arrives out of order closes the producer of a live segment. The one created again must
+     * not use the same sequence IDs: the segment would drop its messages as duplicates, while the sends succeed.
+     */
+    @Test(dataProvider = "producerConfigurations")
+    public void anEarlierLayoutDoesNotLoseMessages(String name, Long initialSequenceId) throws Exception {
+        admin.namespaces().setDeduplicationStatus(getNamespace(), true);
+        String topic = newScalableTopic(1);
+        PulsarClient client = newClient();
+        var consumer = track(v5Client.newQueueConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe());
+        var builder = client.newProducer(Schema.string()).topic(topic);
+        if (name != null) {
+            builder.producerName(name);
+        }
+        if (initialSequenceId != null) {
+            builder.initialSequenceId(initialSequenceId);
+        }
+        var producer = (ScalableTopicProducer<String>) track(builder.create());
+        long parent = singleActiveSegmentId(topic);
+        ClientSegmentLayout before = currentLayout(client, topic);
+        admin.scalableTopics().splitSegment(topic, parent);
+        ClientSegmentLayout after = currentLayout(client, topic);
+        assertThat(after.epoch()).isGreaterThan(before.epoch());
+
+        Set<String> values = new TreeSet<>();
+        Awaitility.await().until(() -> {
+            String value = "before " + values.size();
+            values.add(value);
+            return ((MessageIdV5) producer.newMessage().key("key").value(value).send()).segmentId() != parent;
+        });
+        producer.onLayoutChange(before, after);
+        producer.onLayoutChange(after, before);
+        int created = producer.segmentProducersCreated.get();
+        for (int i = 0; i < 3; i++) {
+            values.add("after " + i);
+            producer.newMessage().key("key").value("after " + i).send();
+        }
+        assertThat(producer.segmentProducersCreated.get()).as("created again").isGreaterThan(created);
+
+        Set<String> received = new TreeSet<>();
+        Message<String> msg;
+        while ((msg = consumer.receive(Duration.ofSeconds(received.size() < values.size() ? 10 : 1))) != null) {
+            received.add(msg.value());
+            consumer.acknowledge(msg.id());
+        }
+        assertThat(received).isEqualTo(values);
+    }
+
+    @DataProvider
+    public static Object[][] usedSequenceIds() {
+        // The broker's last sequence ID is 102.
+        return new Object[][]{{null, 101}, {100L, 103}, {102L, 103}, {200L, 201}};
+    }
+
+    /** A producer that is created again goes on above what was used and what the broker knows, a new one doesn't. */
+    @Test(dataProvider = "usedSequenceIds")
+    public void aProducerCreatedAgainGoesOnAboveAllUsedSequenceIds(Long used, long expected) throws Exception {
+        admin.namespaces().setDeduplicationStatus(getNamespace(), true);
+        String topic = newScalableTopic(1);
+        var v4Client = ((PulsarClientV5) newClient()).v4Client();
+        var conf = new ProducerConfigurationData();
+        conf.setTopicName(segmentTopic(topic, singleActiveSegmentId(topic)));
+        conf.setProducerName("producer");
+        conf.setInitialSequenceId(100L);
+        try (var first = v4Client.createSegmentProducerAsync(conf, org.apache.pulsar.client.api.Schema.BYTES).get()) {
+            first.send(new byte[1]);
+            first.send(new byte[1]);
+            assertThat(first.getLastSequenceId()).isEqualTo(102);
+        }
+        conf.setResumeAfterSequenceId(used);
+        try (var again = v4Client.createSegmentProducerAsync(conf, org.apache.pulsar.client.api.Schema.BYTES).get()) {
+            again.send(new byte[1]);
+            assertThat(((ProducerImpl<?>) again).getLastUsedSequenceId()).isEqualTo(expected);
+        }
+    }
+
+    /** Its first layout has a lower epoch than the last one of the deleted topic, and the same segment ID. */
+    @Test
+    public void aProducerGoesOnWhenItsTopicIsDeletedAndCreatedAgain() throws Exception {
+        String topic = newScalableTopic(1);
+        PulsarClient client = newClient();
+        ScalableTopicProducer<byte[]> producer = newProducer(client, topic);
+        long parent = singleActiveSegmentId(topic);
+        producer.newMessage().value(new byte[1]).send();
+        admin.scalableTopics().splitSegment(topic, parent);
+        Awaitility.await().until(() -> ((MessageIdV5) producer.newMessage().value(new byte[1]).send())
+                .segmentId() != parent);
+
+        admin.scalableTopics().deleteScalableTopic(topic, true);
+        admin.scalableTopics().createScalableTopic(topic, 1);
+        Awaitility.await().ignoreExceptions().untilAsserted(() ->
+                assertThat(producer.async().newMessage().value(new byte[1]).send())
+                        .succeedsWithin(5, TimeUnit.SECONDS)
+                        .satisfies(id -> assertThat(((MessageIdV5) id).segmentId()).isEqualTo(parent)));
+    }
+
+    private static ClientSegmentLayout currentLayout(PulsarClient client, String topic) throws Exception {
+        try (DagWatchClient watch = new DagWatchClient(((PulsarClientV5) client).v4Client(), TopicName.get(topic))) {
+            return watch.start().get(10, TimeUnit.SECONDS);
+        }
     }
 
     @Test

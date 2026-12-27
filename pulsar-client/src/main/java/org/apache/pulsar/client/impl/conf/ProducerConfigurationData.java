@@ -145,6 +145,17 @@ public class ProducerConfigurationData implements Serializable, Cloneable {
     @JsonIgnore
     private boolean memoryLimitAdmittedUpstream;
 
+    /**
+     * The highest sequence ID that an earlier producer with the same name has used on the topic, or null. The new
+     * producer assigns only IDs above it, above {@link #initialSequenceId} and above the last one that the broker
+     * knows when the producer is created.
+     *
+     * <p>Set by the V5 client when it creates the producer of a segment again. Internal, not
+     * application-configurable.
+     */
+    @JsonIgnore
+    private Long resumeAfterSequenceId;
+
     @Schema(
             name = "messageRoutingMode",
             description = "Message routing logic for producers on [partitioned topics]"
