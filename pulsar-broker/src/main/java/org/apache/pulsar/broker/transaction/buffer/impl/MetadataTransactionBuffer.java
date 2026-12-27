@@ -453,11 +453,35 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * The state of a txn that is open in this buffer. A previous owner that hasn't noticed the takeover can still
      * apply the outcome, and without op records the coordinator then doesn't announce it here.
      */
-    private CompletableFuture<TxnState> readStateOfOpenTxn(String txnIdKey) {
+    private CompletableFuture<StateOfOpenTxn> readStateOfOpenTxn(String txnIdKey, TxnEntry entry) {
+        int opRecordsBefore;
+        synchronized (lock) {
+            opRecordsBefore = entry.opRecords.size();
+        }
         return readStateUnlessApplied(txnIdKey).thenCompose(state -> state.isPresent()
-                ? CompletableFuture.completedFuture(state.get())
-                : txnStore.getAbortedTxn(segmentName, txnIdKey).thenApply(aborted ->
-                        aborted.isPresent() ? TxnState.ABORTED : TxnState.COMMITTED));
+                ? CompletableFuture.completedFuture(new StateOfOpenTxn(entry, state.get(), false, opRecordsBefore))
+                : txnStore.getAbortedTxn(segmentName, txnIdKey).thenApply(aborted -> aborted.isPresent()
+                        ? new StateOfOpenTxn(entry, TxnState.ABORTED, false, opRecordsBefore)
+                        : new StateOfOpenTxn(entry, TxnState.COMMITTED, true, opRecordsBefore)));
+    }
+
+    /**
+     * What {@link #readStateOfOpenTxn} found.
+     *
+     * @param nothingFound the txn is taken for committed because no record of it was found
+     * @param opRecordsBefore the number of the entry's op records before the read. It only grows while the txn is open
+     */
+    private record StateOfOpenTxn(TxnEntry entry, TxnState state, boolean nothingFound, int opRecordsBefore) {
+
+        /**
+         * Whether this buffer has written an op record of the txn since the read began: it has accepted another
+         * message then, and the txn can be an aborted one. The next read finds that op record without a header, and
+         * takes the txn for aborted. That is a choice, since nothing tells the outcome any more: a client goes on
+         * with a txn that timed out rather than with one that it has committed. Called under {@link #lock}.
+         */
+        boolean isOutdated() {
+            return nothingFound && entry.opRecords.size() != opRecordsBefore;
+        }
     }
 
     private CompletableFuture<Boolean> hasWriteOps(String txnIdKey) {
@@ -595,15 +619,15 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             }
             entry.endChecked = true;
         }
-        readStateOfOpenTxn(txnIdKey).whenComplete((state, err) -> {
+        readStateOfOpenTxn(txnIdKey, entry).whenComplete((read, err) -> {
             if (err != null) {
                 log.warn().attr("segment", segmentName).attr("txnId", txnIdKey).exception(err)
                         .log("Checking whether a transaction ended failed; its next append retries it");
                 synchronized (lock) {
                     entry.endChecked = false;
                 }
-            } else if (state.isTerminal()) {
-                enqueueApplyTerminal(txnIdKey, state, entry);
+            } else if (read.state().isTerminal()) {
+                enqueueApplyTerminal(txnIdKey, read.state(), read);
             }
         });
     }
@@ -1118,9 +1142,9 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             return;
         }
         List<CompletableFuture<Void>> reads = new ArrayList<>(snapshot.size());
-        snapshot.forEach((txnIdKey, entry) -> reads.add(readStateOfOpenTxn(txnIdKey).thenAccept(newState -> {
-            if (newState.isTerminal()) {
-                enqueueApplyTerminal(txnIdKey, newState, entry);
+        snapshot.forEach((txnIdKey, entry) -> reads.add(readStateOfOpenTxn(txnIdKey, entry).thenAccept(read -> {
+            if (read.state().isTerminal()) {
+                enqueueApplyTerminal(txnIdKey, read.state(), read);
             }
         })));
         FutureUtil.waitForAll(reads).whenComplete((__, err) -> {
@@ -1185,13 +1209,18 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     private void resolveHoldingTxn(HoldingTxn holding) {
         ScheduledExecutorService brokerExecutor = brokerExecutor();
         Executor executor = brokerExecutor != null ? brokerExecutor : ForkJoinPool.commonPool();
-        FutureUtil.supplySafely(() -> readStateOfOpenTxn(holding.txnIdKey())).thenCompose(state -> {
-            if (!state.isTerminal()) {
+        FutureUtil.supplySafely(() -> readStateOfOpenTxn(holding.txnIdKey(), holding.entry())).thenCompose(read -> {
+            if (!read.state().isTerminal()) {
                 return CompletableFuture.completedFuture(false);
             }
-            log.info().attr("segment", segmentName).attr("txnId", holding.txnIdKey()).attr("state", state)
+            log.info().attr("segment", segmentName).attr("txnId", holding.txnIdKey()).attr("state", read.state())
                     .log("Applying the outcome of a transaction whose event is missing or late");
-            return applyInMemory(holding, state).thenApply(__ -> true);
+            return applyInMemory(holding, read).thenApply(__ -> {
+                synchronized (lock) {
+                    // Still open if the read was outdated: the next check repeats it
+                    return holding.entry().state.isTerminal();
+                }
+            });
         }).whenCompleteAsync((ended, err) -> {
             if (err != null) {
                 log.warn().attr("segment", segmentName).attr("txnId", holding.txnIdKey()).exceptionMessage(err)
@@ -1215,11 +1244,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     }
 
     /** Completes once the outcome is applied in memory, without waiting until it is stored. */
-    private CompletableFuture<Void> applyInMemory(HoldingTxn holding, TxnState state) {
+    private CompletableFuture<Void> applyInMemory(HoldingTxn holding, StateOfOpenTxn read) {
         CompletableFuture<Void> applied = new CompletableFuture<>();
         enqueueStateUpdate(() -> {
             try {
-                return applyTerminalNow(holding.txnIdKey(), state, holding.entry());
+                return applyTerminalNow(holding.txnIdKey(), read.state(), read);
             } finally {
                 applied.complete(null);
             }
@@ -1275,10 +1304,10 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * records. Serialised through {@link #stateTail} so concurrent applies don't race the
      * watermark CAS.
      *
-     * @param expected the entry that the outcome was looked up for, see {@link #applyTerminalNow}
+     * @param read how the outcome was found, see {@link #applyTerminalNow}
      */
-    private void enqueueApplyTerminal(String txnIdKey, TxnState newState, TxnEntry expected) {
-        enqueueStateUpdate(() -> applyTerminalNow(txnIdKey, newState, expected),
+    private void enqueueApplyTerminal(String txnIdKey, TxnState newState, StateOfOpenTxn read) {
+        enqueueStateUpdate(() -> applyTerminalNow(txnIdKey, newState, read),
                 err -> logFailedApply(txnIdKey, err));
     }
 
@@ -1309,11 +1338,11 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * ended: the aborted record must not be pruned before the last of their entries is trimmed. Until then the txn's op
      * records stay, so that recovery finds the abort after a crash. {@link #stateTail} doesn't wait for the appends.
      *
-     * @param expected if not null, nothing is applied unless it is still the entry of the txn. Another entry
-     *                 doesn't know the positions of the first one: storing an abort for it would delete the op
-     *                 records too early.
+     * @param read if not null, nothing is applied unless its entry is still the one of the txn, and the read isn't
+     *             outdated. Another entry doesn't know the positions of the first one: storing an abort for it would
+     *             delete the op records too early.
      */
-    private CompletableFuture<Void> applyTerminalNow(String txnIdKey, TxnState newState, TxnEntry expected) {
+    private CompletableFuture<Void> applyTerminalNow(String txnIdKey, TxnState newState, StateOfOpenTxn read) {
         // Snapshot the entry under the lock — we need its positions / recovery flag to decide
         // what to persist.
         boolean alreadyTerminal;
@@ -1322,7 +1351,16 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         CompletableFuture<Void> appendsDone = null;
         synchronized (lock) {
             entry = txns.get(txnIdKey);
-            if (entry == null || expected != null && entry != expected) {
+            if (entry == null || read != null && entry != read.entry()) {
+                return CompletableFuture.completedFuture(null);
+            }
+            if (read != null && read.isOutdated()) {
+                if (!entry.commitDropped) {
+                    entry.commitDropped = true;
+                    log.warn().attr("segment", segmentName).attr("txnId", txnIdKey)
+                            .log("Treating a transaction as aborted without having found its outcome, because another"
+                                    + " message of it was accepted during the look for the outcome");
+                }
                 return CompletableFuture.completedFuture(null);
             }
             alreadyTerminal = entry.state.isTerminal();
@@ -1853,6 +1891,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         final List<OpRecord> opRecords = new ArrayList<>();
         /** Whether an op record of the txn is known to be stored on this segment. */
         boolean opStored;
+        /** Whether a commit was dropped and logged, see {@link StateOfOpenTxn#isOutdated}. */
+        boolean commitDropped;
         /** Whether the header was read again after an op record was written (see {@link #checkEndAfterFirstOp}). */
         boolean endChecked;
         /** Earliest position the TB itself has seen on this segment for this txn. */
