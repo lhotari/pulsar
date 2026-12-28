@@ -155,6 +155,7 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
                 policy.maxPublishDelay().toNanos() / 1000, TimeUnit.MICROSECONDS);
         conf.setBatchingMaxMessages(policy.maxMessages());
         conf.setBatchingMaxBytes((int) policy.maxSize().bytes());
+        conf.setBatchingAlignFlushes(policy.alignFlushes());
         return this;
     }
 

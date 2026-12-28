@@ -204,7 +204,12 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     private ScheduledFuture<?> batchFlushTask;
     // The time, in nanos, of the last batch send. This field ensures that we don't deliver batches via the
     // batchFlushTask before the batchingMaxPublishDelayMicros duration has passed.
+    // When the producer aligns its flushes, it is the grid point of a send by the batchFlushTask.
     private long lastBatchSendNanoTime;
+    // Read once, so that a later change of the builder doesn't switch this producer
+    private final boolean alignBatchFlushes;
+    // Only used when the producer aligns its flushes: any value of lastBatchSendNanoTime can be a grid point
+    private boolean batchSendAttempted;
 
     private Optional<Long> topicEpoch = Optional.empty();
     private final AtomicInteger previousExceptionCount = new AtomicInteger();
@@ -232,6 +237,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         CompletableFuture<Producer<T>> producerCreatedFuture, int partitionIndex, Schema<T> schema,
                         ProducerInterceptors interceptors, Optional<String> overrideProducerName) {
         super(client, topic, conf, producerCreatedFuture, schema, interceptors);
+        this.alignBatchFlushes = conf.isBatchingAlignFlushes();
         this.producerId = client.newProducerId();
         this.persistentTopic = TopicName.get(topic).isPersistent();
         this.producerName = conf.getProducerName();
@@ -2665,7 +2671,13 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                                 .log("No pending messages to resend");
                     if (changeToReadyState()) {
                         completeCreation();
-                        scheduleBatchFlushTask(0);
+                        if (!alignBatchFlushes) {
+                            scheduleBatchFlushTask(0);
+                        } else if (isBatchMessagingEnabled() && !batchMessageContainer.isEmpty()) {
+                            // Only if none is pending: a callback of the creation can have sent, or a timer from
+                            // before the reconnect, also the retry of a failed batch, still runs
+                            maybeScheduleBatchFlushTask();
+                        }
                         return;
                     } else {
                         // Producer was closed while reconnecting, close the connection to make sure the broker
@@ -2994,16 +3006,50 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         if (this.batchFlushTask != null || getState() != State.Ready) {
             return;
         }
-        scheduleBatchFlushTask(conf.getBatchingMaxPublishDelayMicros());
+        ClientCnx cnx = cnx();
+        if (alignsBatchFlushes(cnx)) {
+            scheduleBatchFlushTask(cnx, BatchFlushGrid.nanosUntilNextPoint(nanoTime(), cnx.batchFlushOriginNanos(),
+                    batchingMaxPublishDelayNanos()), TimeUnit.NANOSECONDS);
+        } else {
+            scheduleBatchFlushTask(cnx, conf.getBatchingMaxPublishDelayMicros(), TimeUnit.MICROSECONDS);
+        }
     }
 
     // must acquire semaphore before calling
     private void scheduleBatchFlushTask(long batchingDelayMicros) {
-        ClientCnx cnx = cnx();
+        scheduleBatchFlushTask(cnx(), batchingDelayMicros, TimeUnit.MICROSECONDS);
+    }
+
+    private void scheduleBatchFlushTask(ClientCnx cnx, long delay, TimeUnit unit) {
         if (cnx != null && isBatchMessagingEnabled()) {
             this.batchFlushTask = cnx.ctx().executor().schedule(catchingAndLoggingThrowables(this::batchFlushTask),
-                    batchingDelayMicros, TimeUnit.MICROSECONDS);
+                    delay, unit);
         }
+    }
+
+    private boolean alignsBatchFlushes(ClientCnx cnx) {
+        return alignBatchFlushes && cnx != null && conf.getBatchingMaxPublishDelayMicros() > 0;
+    }
+
+    private long batchingMaxPublishDelayNanos() {
+        return TimeUnit.MICROSECONDS.toNanos(conf.getBatchingMaxPublishDelayMicros());
+    }
+
+    /**
+     * The time to record for a send by the {@link #batchFlushTask}. With aligned flushes it is the last grid point and
+     * not the current time. The task runs a little after its point, so the next one, at the next point, would otherwise
+     * find that less than the delay has passed, and wait again.
+     */
+    private long batchFlushTaskSendNanoTime() {
+        ClientCnx cnx = cnx();
+        return alignsBatchFlushes(cnx)
+                ? BatchFlushGrid.lastPoint(nanoTime(), cnx.batchFlushOriginNanos(), batchingMaxPublishDelayNanos())
+                : nanoTime();
+    }
+
+    @VisibleForTesting
+    long nanoTime() {
+        return System.nanoTime();
     }
 
     private synchronized void batchFlushTask() {
@@ -3015,12 +3061,15 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         }
         // If a batch was sent more recently than the BatchingMaxPublishDelayMicros, schedule another flush to run just
         // at BatchingMaxPublishDelayMicros after the last send.
-        long microsSinceLastSend = TimeUnit.NANOSECONDS.toMicros(System.nanoTime() - lastBatchSendNanoTime);
-        if (microsSinceLastSend < conf.getBatchingMaxPublishDelayMicros()) {
+        // With aligned flushes, a producer that hasn't sent yet has nothing to wait for: a message that is in the batch
+        // has already waited until the grid point.
+        long microsSinceLastSend = TimeUnit.NANOSECONDS.toMicros(nanoTime() - lastBatchSendNanoTime);
+        if ((!alignBatchFlushes || batchSendAttempted)
+                && microsSinceLastSend < conf.getBatchingMaxPublishDelayMicros()) {
             scheduleBatchFlushTask(conf.getBatchingMaxPublishDelayMicros() - microsSinceLastSend);
-        } else if (lastBatchSendNanoTime == 0) {
+        } else if (!alignBatchFlushes && lastBatchSendNanoTime == 0) {
             // The first time a producer sends a message, the lastBatchSendNanoTime is 0.
-            lastBatchSendNanoTime = System.nanoTime();
+            lastBatchSendNanoTime = nanoTime();
             scheduleBatchFlushTask(conf.getBatchingMaxPublishDelayMicros());
         } else {
             final boolean alreadyDeferring = deferringFailedSends;
@@ -3041,7 +3090,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                     .log("Batching the messages from the batch container with messages");
         if (!batchMessageContainer.isEmpty()) {
             try {
-                lastBatchSendNanoTime = System.nanoTime();
+                // Only the batchFlushTask asks for the next flush
+                lastBatchSendNanoTime = shouldScheduleNextBatchFlush ? batchFlushTaskSendNanoTime() : nanoTime();
+                batchSendAttempted = true;
                 List<OpSendMsg> opSendMsgs;
                 if (batchMessageContainer.isMultiBatches()) {
                     opSendMsgs = batchMessageContainer.createOpSendMsgs();

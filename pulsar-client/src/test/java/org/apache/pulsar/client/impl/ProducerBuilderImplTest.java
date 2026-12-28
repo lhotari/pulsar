@@ -161,6 +161,15 @@ public class ProducerBuilderImplTest {
         assertFalse(producerBuilderImpl.getConf().isMaxPendingMessagesAcrossPartitionsConfigured());
     }
 
+    @Test
+    public void testBatchingAlignFlushes() {
+        producerBuilderImpl = new ProducerBuilderImpl<>(client, Schema.BYTES);
+        assertFalse(producerBuilderImpl.getConf().isBatchingAlignFlushes());
+        producerBuilderImpl.loadConf(Map.of("batchingAlignFlushes", true));
+        assertTrue(producerBuilderImpl.getConf().isBatchingAlignFlushes());
+        assertTrue(producerBuilderImpl.getConf().clone().isBatchingAlignFlushes());
+    }
+
     /**
      * A null limit in the map resets it to 0 and still counts as configured, so with memory limiting
      * disabled the producer keeps no limit instead of getting the defaults for unset limits.

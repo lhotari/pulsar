@@ -189,6 +189,20 @@ public class ProducerConfigurationData implements Serializable, Cloneable {
     private int batchingPartitionSwitchFrequencyByPublishDelay = 10;
 
     @Schema(
+            name = "batchingAlignFlushes",
+            description = "Whether the producer flushes its batches at the same moments as the other producers on its"
+                    + " connection that enable this setting and use the same batchingMaxPublishDelayMicros. The batches"
+                    + " then share network writes, which saves CPU mainly in the client, when many producers"
+                    + " send few messages each."
+                    + " The publish delay stays the longest wait while the producer is ready to publish, but messages"
+                    + " often wait less, so batches can be smaller."
+                    + " This makes it a disadvantage for a producer that is alone on its connection, and for a single"
+                    + " partitioned producer that switches partitions in round-robin order. After a batch that couldn't"
+                    + " be built, messages can wait longer, until the batch is tried again. Default: false."
+    )
+    private boolean batchingAlignFlushes = false;
+
+    @Schema(
             name = "batchingMaxMessages",
             description = "The maximum number of messages permitted in a batch."
     )
