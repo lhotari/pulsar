@@ -524,7 +524,7 @@ public class OwnershipCache {
             // acquiring the lock would wait for the session to be reestablished
             return FutureUtil.failedFuture(sessionLostException(bundle));
         }
-        if (!refreshSelfOwnerInfo()) {
+        if (pulsar.isServingStopped() || !refreshSelfOwnerInfo()) {
             return FutureUtil.failedFuture(
                     new RuntimeException("Namespace service is not ready for acquiring ownership"));
         }
@@ -539,6 +539,10 @@ public class OwnershipCache {
             // may start after the session was lost
             if (pulsar.isMetadataSessionLost()) {
                 return FutureUtil.failedFuture(sessionLostException(bundle));
+            }
+            if (pulsar.isServingStopped()) {
+                return FutureUtil.failedFuture(
+                        new RuntimeException("Namespace service is not ready for acquiring ownership"));
             }
             // Concurrent lookups of the bundle with different options (e.g. an HTTP and a binary lookup) aren't
             // merged, so another acquisition may already have published the generation that get() returns. Only the

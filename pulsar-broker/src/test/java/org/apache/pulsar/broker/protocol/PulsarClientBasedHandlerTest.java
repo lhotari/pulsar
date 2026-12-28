@@ -36,7 +36,7 @@ import org.testng.annotations.Test;
 public class PulsarClientBasedHandlerTest {
 
     private static final String clusterName = "cluster";
-    private static final int shutdownTimeoutMs = 100;
+    private static final int shutdownTimeoutMs = 2000;
     private final LocalBookkeeperEnsemble bk = new LocalBookkeeperEnsemble(2, 0);
     private File tempDirectory;
     private PulsarService pulsar;

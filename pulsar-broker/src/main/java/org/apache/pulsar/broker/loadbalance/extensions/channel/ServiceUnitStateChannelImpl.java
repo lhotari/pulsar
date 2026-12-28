@@ -1135,7 +1135,8 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
     }
 
     private void handleAssignEvent(String serviceUnit, ServiceUnitStateData data) {
-        if (isTargetBroker(data.dstBroker())) {
+        // A broker that has given up its registration leaves the bundle to the leader, which assigns it again
+        if (isTargetBroker(data.dstBroker()) && !pulsar.isServingStopped()) {
             ServiceUnitStateData next = new ServiceUnitStateData(
                     Owned, data.dstBroker(), data.sourceBroker(), getNextVersionId(data));
             stateChangeListeners.notifyOnCompletion(pubAsync(serviceUnit, next), serviceUnit, data)

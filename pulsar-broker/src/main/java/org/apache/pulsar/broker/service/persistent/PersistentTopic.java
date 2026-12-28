@@ -737,7 +737,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         if (!isMarkerMessage) {
             pendingNonMarkerWriteOps.incrementAndGet();
         }
-        if (isFenced) {
+        if (isFenced || brokerService.pulsar().isServingStopped()) {
             publishContext.completed(new TopicFencedException("fenced"), -1, -1);
             decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
@@ -5864,7 +5864,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             pendingNonMarkerWriteOps.incrementAndGet();
         }
 
-        if (isFenced) {
+        if (isFenced || brokerService.pulsar().isServingStopped()) {
             publishContext.completed(new TopicFencedException("fenced"), -1, -1);
             decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;

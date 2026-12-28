@@ -280,7 +280,7 @@ public class LoadManagerClientTest extends SharedPulsarBaseTest {
     }
 
     @Test(dataProvider = "stateTableViews", timeOut = 60_000)
-    public void testClientRemainsOpenWhenShutdownFailsBeforeUnloading(String stateTableViewClass) throws Exception {
+    public void testClientClosesWhenShutdownStepBeforeUnloadingFails(String stateTableViewClass) throws Exception {
         try (PulsarTestContext context = newContextBuilder(stateTableViewClass)
                 .configCustomizer(config -> {
                     config.setTopicLevelPoliciesEnabled(true);
@@ -291,29 +291,10 @@ public class LoadManagerClientTest extends SharedPulsarBaseTest {
             Awaitility.await().atMost(10, TimeUnit.SECONDS)
                     .until(() -> loadManager.getRole() == ExtensibleLoadManagerImpl.Role.Leader);
             PulsarClient client = ExtensibleLoadManagerImpl.get(broker).getClient();
-            LoadDataStore<BrokerLoadData> store = loadManager.getBrokerLoadDataStore();
-            String key = getNamespace();
-            store.pushAsync(key, new BrokerLoadData()).get(10, TimeUnit.SECONDS);
-            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> store.get(key).isPresent());
 
             assertThatThrownBy(() -> broker.closeAsync().get(15, TimeUnit.SECONDS))
                     .hasRootCauseMessage("Injected topic policies service close failure");
-            assertThat(broker.isRunning()).isTrue();
-            assertThat(loadManager.running()).isTrue();
-
-            // The failed close hook runs before unloading, so reporting must continue on the same client.
-            String nextKey = key + "-after-close-failure";
-            store.pushAsync(nextKey, new BrokerLoadData()).get(10, TimeUnit.SECONDS);
-            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> store.get(nextKey).isPresent());
-            assertThat(client.isClosed()).isFalse();
-            assertThat(loadManager.getClient()).isSameAs(client);
-
-            store.init();
-            String restartedKey = key + "-after-store-restart";
-            store.pushAsync(restartedKey, new BrokerLoadData()).get(10, TimeUnit.SECONDS);
-            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> store.get(restartedKey).isPresent());
-
-            broker.closeAsync().get(15, TimeUnit.SECONDS);
+            assertThat(broker.isRunning()).isFalse();
             assertThat(client.isClosed()).isTrue();
             assertThat(loadManager.running()).isFalse();
             assertThat(loadManager.getClient()).isNull();

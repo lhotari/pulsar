@@ -76,6 +76,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -84,6 +85,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
@@ -415,7 +417,8 @@ public class BrokerService implements Closeable {
 
     private PulsarChannelInitializer.Factory pulsarChannelInitFactory = PulsarChannelInitializer.DEFAULT_FACTORY;
 
-    private final List<Channel> listenChannels = new ArrayList<>(2);
+    // the shutdown can close them while the broker is still starting
+    private final List<Channel> listenChannels = new CopyOnWriteArrayList<>();
     private final ChannelGroup acceptedConnections =
             new DefaultChannelGroup("broker-connections", GlobalEventExecutor.INSTANCE, true);
     // PIP-478: the channel initializers that own a PulsarTlsFactory (new-SPI TLS path); closed on shutdown.
@@ -1344,7 +1347,7 @@ public class BrokerService implements Closeable {
      * Closes the listen channels, so that no more connections are accepted, then the accepted connections, and waits
      * until their pipelines have handled the close.
      */
-    private CompletableFuture<Void> closeListenersAndConnections() {
+    public CompletableFuture<Void> closeListenersAndConnections() {
         log.info("Closing listeners and connections...");
         List<CompletableFuture<Void>> listenersClosed = new ArrayList<>(listenChannels.size());
         listenChannels.forEach(ch -> listenersClosed.add(closeChannel(ch)));
@@ -1446,6 +1449,7 @@ public class BrokerService implements Closeable {
         if (unloaded) {
             return;
         }
+        boolean allUnloaded = false;
         // unloading a bundle waits for the topic futures cached for it, including the ones of the topic loads that
         // wait for a permit, which could otherwise only complete when the topic load times out
         rejectPendingTopicLoads();
@@ -1474,15 +1478,24 @@ public class BrokerService implements Closeable {
                     pulsar.getNamespaceService() != null ? pulsar.getNamespaceService().getOwnedServiceUnits() : null;
             if (serviceUnits != null) {
                 RateLimiter rateLimiter = maxConcurrentUnload > 0 ? RateLimiter.create(maxConcurrentUnload) : null;
+                AtomicInteger skippedBundles = new AtomicInteger();
                 serviceUnits.forEach(su -> {
                     if (su != null) {
                         try {
-                            if (rateLimiter != null) {
-                                rateLimiter.acquire(1);
+                            if (rateLimiter != null && !rateLimiter.tryAcquire(1,
+                                    pulsar.getRemainingServiceCloseNanos(), TimeUnit.NANOSECONDS)) {
+                                skippedBundles.incrementAndGet();
+                                return;
                             }
-                            long timeout = pulsar.getConfiguration().getNamespaceBundleUnloadingTimeoutMs();
-                            pulsar.getNamespaceService().unloadNamespaceBundle(su, timeout, MILLISECONDS,
-                                    closeWithoutWaitingClientDisconnect).get(timeout, MILLISECONDS);
+                            long remaining = pulsar.getRemainingServiceCloseNanos();
+                            if (remaining <= 0) {
+                                skippedBundles.incrementAndGet();
+                                return;
+                            }
+                            long timeout = Math.min(remaining, MILLISECONDS.toNanos(
+                                    pulsar.getConfiguration().getNamespaceBundleUnloadingTimeoutMs()));
+                            pulsar.getNamespaceService().unloadNamespaceBundle(su, timeout, TimeUnit.NANOSECONDS,
+                                    closeWithoutWaitingClientDisconnect).get(timeout, TimeUnit.NANOSECONDS);
                         } catch (Exception e) {
                             if (e instanceof ExecutionException
                                     && e.getCause() instanceof ServiceUnitNotReadyException) {
@@ -1503,6 +1516,13 @@ public class BrokerService implements Closeable {
                         .attr("size", serviceUnits.size())
                         .attr("closeTopicsTimeSeconds", closeTopicsTimeSeconds)
                         .log("Unloading namespace-bundles completed in seconds");
+                if (skippedBundles.get() > 0) {
+                    log.warn()
+                            .attr("skipped", skippedBundles)
+                            .attr("size", serviceUnits.size())
+                            .log("The time for the shutdown was too short to unload all namespace-bundles");
+                }
+                allUnloaded = skippedBundles.get() == 0;
             }
         } catch (Exception e) {
             log.error()
@@ -1510,6 +1530,10 @@ public class BrokerService implements Closeable {
                     .exception(e)
                     .log("Failed to disable broker from loadbalancer list");
         } finally {
+            if (!allUnloaded) {
+                // the ownership of the other bundles is released later, without closing their topics
+                pulsar.stopServing();
+            }
             unloaded = true;
         }
     }
@@ -1665,6 +1689,9 @@ public class BrokerService implements Closeable {
         if (!pulsar.getConfiguration().isScalableTopicsEnabled()
                 && (topicName.isScalable() || topicName.isSegment())) {
             return FutureUtil.failedFuture(new NotAllowedException("Scalable topics are disabled on this broker"));
+        }
+        if (pulsar.isServingStopped()) {
+            return FutureUtil.failedFuture(new ServiceUnitNotReadyException("The broker is shutting down"));
         }
         try {
             // If topic future exists in the cache returned directly regardless of whether it fails or timeout.

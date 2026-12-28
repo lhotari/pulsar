@@ -36,6 +36,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import org.apache.bookkeeper.common.component.ComponentStarter;
 import org.apache.bookkeeper.common.component.LifecycleComponent;
@@ -127,6 +128,8 @@ public class PulsarBrokerStarter {
     }
 
     protected static class BrokerStarter implements Callable<Integer> {
+        // only set by main(): whoever else uses this class doesn't expect it to end the process
+        private boolean haltAtShutdownDeadline;
         private ServiceConfiguration brokerConfig;
         private PulsarService pulsarService;
         private LifecycleComponent bookieServer;
@@ -257,6 +260,12 @@ public class PulsarBrokerStarter {
                 autoRecoveryMain = null;
             }
 
+            // Not with a functions worker or a bookie in the process: they need their own time to shut down
+            if (haltAtShutdownDeadline && functionsWorkerService == null && bookieServer == null
+                    && autoRecoveryMain == null) {
+                haltAtShutdownDeadline(pulsarService);
+            }
+
             if (bookieStatsProvider != null) {
                 bookieStatsProvider.start(bookieConfig);
                 log.info("started bookieStatsProvider.");
@@ -281,7 +290,7 @@ public class PulsarBrokerStarter {
                 try {
                     pulsarService.close();
                 } catch (PulsarServerException e) {
-                    throw new RuntimeException();
+                    throw new RuntimeException(e);
                 }
             }
 
@@ -300,11 +309,17 @@ public class PulsarBrokerStarter {
                 log.info("Shut down functions worker service successfully.");
             }
 
-            if (pulsarService != null) {
-                pulsarService.close();
-                log.info("Shut down broker service successfully.");
+            try {
+                if (pulsarService != null) {
+                    pulsarService.close();
+                    log.info("Shut down broker service successfully.");
+                }
+            } finally {
+                shutdownBookie();
             }
+        }
 
+        private void shutdownBookie() throws Exception {
             try {
                 if (bookieServer != null) {
                     bookieServer.close();
@@ -329,6 +344,30 @@ public class PulsarBrokerStarter {
         }
     }
 
+    /**
+     * Ends the process when the time for the broker's shutdown is over, whatever still keeps it running then: a thread
+     * that isn't a daemon, or a shutdown hook that doesn't end.
+     */
+    @VisibleForTesting
+    static void haltAtShutdownDeadline(PulsarService pulsarService) {
+        pulsarService.getShutdownStartedFuture().thenAccept(deadlineNanos -> {
+            if (deadlineNanos.isEmpty()) {
+                return;
+            }
+            Thread thread = new Thread(() -> {
+                try {
+                    TimeUnit.NANOSECONDS.sleep(deadlineNanos.getAsLong() - System.nanoTime());
+                } catch (InterruptedException e) {
+                    return;
+                }
+                // without logging, which can be what is blocked
+                Runtime.getRuntime().halt(1);
+            }, "pulsar-shutdown-deadline");
+            thread.setDaemon(true);
+            thread.start();
+        });
+    }
+
     @SuppressWarnings("deprecation")
     public static void main(String[] args) throws Exception {
         DateFormat dateFormat = new SimpleDateFormat(
@@ -341,6 +380,7 @@ public class PulsarBrokerStarter {
         });
 
         BrokerStarter starter = new BrokerStarter();
+        starter.haltAtShutdownDeadline = true;
         Runtime.getRuntime().addShutdownHook(
             new Thread(() -> {
                 try {
@@ -377,7 +417,13 @@ public class PulsarBrokerStarter {
             log.error().exception(t).log("Failed to start pulsar service.");
             ShutdownUtil.triggerImmediateForcefulShutdown();
         } finally {
-            starter.join();
+            try {
+                starter.join();
+            } catch (RuntimeException e) {
+                // The broker didn't close properly, so threads can be left that would keep the process running
+                log.error().exception(e).log("The broker service was not shut down properly. Exiting.");
+                System.exit(1);
+            }
         }
     }
 }

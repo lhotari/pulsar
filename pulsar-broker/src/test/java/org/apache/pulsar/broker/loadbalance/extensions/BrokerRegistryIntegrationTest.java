@@ -130,7 +130,7 @@ public class BrokerRegistryIntegrationTest {
         config.setDefaultNumberOfNamespaceBundles(16);
         config.setLoadManagerClassName(ExtensibleLoadManagerImpl.class.getName());
         config.setLoadBalancerDebugModeEnabled(true);
-        config.setBrokerShutdownTimeoutMs(100);
+        config.setBrokerShutdownTimeoutMs(30000);
         return config;
     }
 }

@@ -1374,6 +1374,9 @@ public class NamespaceService implements AutoCloseable {
     }
 
     public CompletableFuture<Boolean> isServiceUnitOwnedAsync(ServiceUnitId suName) {
+        if (pulsar.isServingStopped()) {
+            return CompletableFuture.completedFuture(false);
+        }
         if (suName instanceof TopicName) {
             return isTopicOwnedAsync((TopicName) suName);
         }
