@@ -178,6 +178,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 application.checkRestarts();
                 application.checkJoin();
                 application.markWarmupRounds(coordinationDirectory(), runId);
+                application.followBrokerRestarts();
                 if (application.receivedEveryMessage()) {
                     if (backlogCheckSeconds != null) {
                         completedInTime &= System.nanoTime() - deadline < 0;
@@ -372,6 +373,11 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         // that any arrived before it
         private final AtomicLong earlyDeliveries = new AtomicLong();
         private final AtomicLong maxEarlyMillis = new AtomicLong();
+        // With behaviors.brokerRestarts; null without them
+        private final SourceGaps sourceGaps;
+        // The broker's stop to wait for, or whose recovery to wait for
+        private int brokerRestart;
+        private boolean brokerStopped;
         // When a late application's last pod was open; 0 before that, and for one that joined at the start
         private volatile long openedEpochMs;
         // With applications.deliveryGapMillis; null without it
@@ -406,6 +412,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             pods = new ArrayList<>(scenario.podsPerApplication());
             Integer deliveryGapMillis = scenario.applications().deliveryGapMillis();
             gaps = deliveryGapMillis != null ? new DeliveryGaps(deliveryGapMillis) : null;
+            sourceGaps = scenario.behaviors().brokerRestarts() != null
+                    ? new SourceGaps(scenario.catchUpSources()) : null;
             IotScenario.PodCrash crash = scenario.behaviors().podCrash();
             crashReceipts = crash != null && !crash.reconnect() ? new ReceiptGate() : null;
             restarts = new PodRestartLog(scenario.scheduledRestartRounds()
@@ -594,6 +602,25 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
         }
 
+        /** Learns from the launcher that a broker stopped, and tells it when every source delivers again. */
+        void followBrokerRestarts() throws IOException {
+            if (sourceGaps == null) {
+                return;
+            }
+            if (!brokerStopped) {
+                long stopped = BrokerRestartMarkers.stoppedEpochMs(coordinationDirectory, runId, brokerRestart);
+                if (stopped > 0) {
+                    sourceGaps.stopped(stopped);
+                    brokerStopped = true;
+                }
+            } else if (sourceGaps.recoveredEpochMs() > 0) {
+                BrokerRestartMarkers.markRecovered(coordinationDirectory, runId, brokerRestart, index,
+                        sourceGaps.recoveredEpochMs());
+                brokerRestart++;
+                brokerStopped = false;
+            }
+        }
+
         // Whether every pod is open, of an application that joins later
         private boolean opened() {
             return !joinsLater() || openedEpochMs != 0;
@@ -748,6 +775,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             tracker.writeViolationSamples(output.resolve("ordering-violations.txt"));
             tracker.writeRepublishedSamples(output.resolve("republished-duplicates.txt"));
             restarts.write(output.resolve(PodRestartLog.FILE_NAME));
+            if (sourceGaps != null) {
+                sourceGaps.write(output.resolve(SourceGaps.FILE_NAME));
+            }
             DeliveryGaps.Result gapsResult = gaps != null ? gaps.result() : null;
             if (gaps != null) {
                 gapsResult.write(output);
@@ -1050,15 +1080,19 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private void recordReceipt(Message<byte[]> message, TelemetryMessage.Decoded decoded, long receivedEpochMs,
                                    int podIndex) {
             long latencyMillis = receivedEpochMs - deliveryDue(message, receivedEpochMs);
-            if (tracker.received(decoded.deviceId(), decoded.sequence(), message.getMessageId(), decoded.sentNanos(),
-                    message.getTopicName(), Thread.currentThread().getName(), message.getRedeliveryCount(),
-                    receivedEpochMs)) {
+            boolean first = tracker.received(decoded.deviceId(), decoded.sequence(), message.getMessageId(),
+                    decoded.sentNanos(), message.getTopicName(), Thread.currentThread().getName(),
+                    message.getRedeliveryCount(), receivedEpochMs);
+            if (first) {
                 if (decoded.measurement()) {
                     firstMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs,
                             (current, received) -> current == 0 ? received : Math.min(current, received));
                     lastMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs, Math::max);
                 }
                 receiveLatency.recordMillis(latencyMillis, decoded.measurement());
+            }
+            if (sourceGaps != null && first && decoded.measurement()) {
+                sourceGaps.received(message.getTopicName(), message.getPublishTime(), receivedEpochMs);
             }
             if (gaps != null && decoded.measurement()) {
                 gaps.received(message.getTopicName(), podIndex, receivedEpochMs);
