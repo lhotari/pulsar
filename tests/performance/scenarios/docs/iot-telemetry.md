@@ -400,7 +400,8 @@ application's directory every restart.
 A message is delivered again after a restart when its acknowledgment hadn't reached the broker, so duplicates are normal
 then and don't fail a run. A lost message does: an application waits for every message of every device. A message that the
 broker persisted twice is only reported, unless `applications.failOnRepublishedDuplicates` is true: then it fails the run.
-The two kinds of duplicates are told apart only for a repeat of a device's latest message, so an older one isn't noticed.
+The two kinds of duplicates are told apart only for a repeat of the device's message with the highest sequence so far,
+so an older message that was persisted twice isn't noticed.
 
 `applications.drainCheckSeconds` keeps the pods open after every application has received every message, until the
 launcher has seen no backlog of any subscription on any topic, partition or segment, and on Shared and Key_Shared

@@ -171,6 +171,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         // With a check of the backlog, the applications seen to have received, or with acknowledgmentBatch committed,
         // every message, whose pods are still open
         List<Application> committed = new ArrayList<>();
+        boolean completedInTime = true;
         while (!receiving.isEmpty() && System.nanoTime() < deadline) {
             for (Iterator<Application> iterator = receiving.iterator(); iterator.hasNext(); ) {
                 Application application = iterator.next();
@@ -179,6 +180,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 application.markWarmupRounds(coordinationDirectory(), runId);
                 if (application.receivedEveryMessage()) {
                     if (backlogCheckSeconds != null) {
+                        completedInTime &= System.nanoTime() - deadline < 0;
                         committed.add(application);
                         iterator.remove();
                         continue;
@@ -194,10 +196,15 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
         }
         if (backlogCheckSeconds != null) {
-            // By the times of the commits: the last look above can be before a commit that was still in time
             boolean committedInTime = true;
-            for (Application application : applications) {
-                committedInTime &= application.committedEveryMessageBy(deadline);
+            if (scenario.applications().acknowledgmentBatch() != null) {
+                // By the times of the commits: the last look above can be before a commit that was still in time
+                for (Application application : applications) {
+                    committedInTime &= application.committedEveryMessageBy(deadline);
+                }
+            } else {
+                // Every message and every restart has to be seen before the deadline, not in the last look's interval
+                committedInTime = receiving.isEmpty() && completedInTime;
             }
             // The launcher fails the run at its timeout, which says more than this one
             succeeded &= BacklogCheckMarkers.check(committedInTime, coordinationDirectory(), runId,
@@ -594,13 +601,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             return true;
         }
 
-        /** Whether every message was received by the deadline, and with acknowledgmentBatch committed. */
+        /** With acknowledgmentBatch, whether every message was received, and committed by the deadline. */
         boolean committedEveryMessageBy(long deadlineNanos) throws IOException {
-            long deadlineEpochMs = System.currentTimeMillis()
-                    + TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-            // The scheduled restarts are over with the measurement, or fail
-            return receivedEveryMessage() && lastMeasurementReceiptEpochMs.get() <= deadlineEpochMs
-                    && (batches == null || batches.committedBy(expectedMessages, deadlineNanos));
+            return receivedEveryMessage() && batches.committedBy(expectedMessages, deadlineNanos);
         }
 
         /**
@@ -673,21 +676,12 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             finished = true;
             closing.finish();
             // with skipped messages, the count tells a lost message from a skipped one
-            return summary.valid() && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
+            return summary.valid(scenario.applications().failOnRepublishedDuplicates())
+                    && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
                     && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
-                    && earlyDeliveries.get() == 0 && persistedOnce(summary) && restarts.complete()
+                    && earlyDeliveries.get() == 0 && restarts.complete()
                     && committedOnce(summary)
                     && (transactionalDelivery == null || transactionalDelivery.valid(index, summary));
-        }
-
-        // With failOnRepublishedDuplicates, whether no message is known to be in the topic twice
-        private boolean persistedOnce(DeviceSequenceTracker.Summary summary) {
-            if (!scenario.applications().failOnRepublishedDuplicates() || summary.republishedDuplicates() == 0) {
-                return true;
-            }
-            System.out.println(String.format(Locale.ROOT, "Application %d received %,d message(s) that the broker"
-                    + " persisted twice", index, summary.republishedDuplicates()));
-            return false;
         }
 
         // With acknowledgmentBatch, whether each message was committed, once: a duplicate would be in two batches
@@ -1246,10 +1240,14 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
         }
 
-        // scheduledEpochMs is -1 without a schedule
-        private void restartPod(PodClients clients, int podIndex, long scheduledEpochMs) throws Exception {
+        // When the restart is due and until when it has to begin are -1 without a schedule
+        private void restartPod(PodClients clients, int podIndex, long scheduledEpochMs, long endEpochMs)
+                throws Exception {
             synchronized (pods) {
                 long startEpochMs = System.currentTimeMillis();
+                if (scheduledEpochMs >= 0) {
+                    PodRestartLog.requireInTime(podIndex, scheduledEpochMs, endEpochMs, startEpochMs);
+                }
                 long started = System.nanoTime();
                 pods.get(podIndex).close();
                 long closed = System.nanoTime();
@@ -1268,11 +1266,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             List<Integer> podIndexes = new ArrayList<>(IntStream.range(0, scenario.podsPerApplication()).boxed()
                     .toList());
             for (int round = 0; round < scenario.scheduledRestartRounds(); round++) {
-                long dueSeconds = settings.startSeconds() + (long) round * settings.intervalSeconds();
-                long due = measurementStart + TimeUnit.SECONDS.toMillis(dueSeconds);
-                // A restart in the next round's time, or after the load, isn't the one that the scenario describes
-                long end = measurementStart + TimeUnit.SECONDS.toMillis(Math.min(
-                        dueSeconds + settings.intervalSeconds(), scenario.plannedMeasurementSeconds()));
+                long due = measurementStart + scenario.restartRoundMillis(round);
+                long end = measurementStart + scenario.restartRoundEndMillis(round);
                 long waitMillis = due - System.currentTimeMillis();
                 if (waitMillis > 0) {
                     Thread.sleep(waitMillis);
@@ -1282,13 +1277,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     if (stopping.get()) {
                         return;
                     }
-                    long now = System.currentTimeMillis();
-                    if (now >= end) {
-                        throw new IllegalStateException(String.format(Locale.ROOT, "Application %d is too late to"
-                                + " restart pod %d: the restart was due %d s into the measurement, %.1f s ago", index,
-                                podIndex, dueSeconds, (now - due) / 1000.0));
-                    }
-                    restartPod(clients, podIndex, due);
+                    restartPod(clients, podIndex, due, end);
                 }
             }
         }
@@ -1322,7 +1311,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     }
                     for (int i = 0; i < restartCount && !stopping.get() && !restartsFinished; i++) {
                         synchronized (pods) {
-                            restartPod(clients, ThreadLocalRandom.current().nextInt(pods.size()), -1);
+                            restartPod(clients, ThreadLocalRandom.current().nextInt(pods.size()), -1, -1);
                         }
                     }
                 } catch (InterruptedException interrupted) {

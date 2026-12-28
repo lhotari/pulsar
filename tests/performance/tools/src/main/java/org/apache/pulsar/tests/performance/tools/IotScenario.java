@@ -1022,7 +1022,8 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                 "behaviors.podRestarts.startSeconds needs intervalSeconds and fraction, a rate, applications.mode"
                         + " subscription, and a time from the latest of applications.joinSeconds to before the"
                         + " measurement's end, " + plannedSeconds(measurement, rate) + " s");
-        require(!podRestarts.scheduled() || applications.resetToMillis().isEmpty(),
+        require(!podRestarts.scheduled()
+                        || applications.resetToMillis().stream().noneMatch(resetTo -> resetTo != null && resetTo >= 0),
                 "behaviors.podRestarts.startSeconds doesn't support applications.resetToMillis, with which the"
                         + " applications join after the gateways have finished");
         require(podPauses.intervalSeconds() >= 0 && podPauses.fraction() >= 0 && podPauses.fraction() <= 1
@@ -1240,9 +1241,20 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                 (long) restarts.intervalSeconds()) : 0;
     }
 
-    /** How long the measurement takes at the rate, in seconds, rounded up; 0 without a rate. */
-    long plannedMeasurementSeconds() {
-        return plannedSeconds(measurement, rate);
+    /** When a round of the scheduled restarts is due, in milliseconds after the measurement starts. */
+    long restartRoundMillis(int round) {
+        return TimeUnit.SECONDS.toMillis(behaviors.podRestarts().startSeconds()
+                + (long) round * behaviors.podRestarts().intervalSeconds());
+    }
+
+    /**
+     * Until when a round's restarts have to begin, in milliseconds after the measurement starts: one in the next
+     * round's time, or after the load, isn't the one that the scenario describes.
+     */
+    long restartRoundEndMillis(int round) {
+        return Math.min(restartRoundMillis(round + 1), measurement.messages() > 0
+                ? Math.ceilDiv(TimeUnit.SECONDS.toMillis(measurement.messages()), rate)
+                : TimeUnit.SECONDS.toMillis(measurement.seconds()));
     }
 
     // How long the measurement takes at the rate, in seconds, rounded up; 0 when it isn't known without one

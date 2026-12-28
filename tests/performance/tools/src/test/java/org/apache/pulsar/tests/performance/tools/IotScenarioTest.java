@@ -758,9 +758,14 @@ public class IotScenarioTest {
         // 45.5 s
         Object[] settings = {"rate", 100, "measurement", Map.of("messages", 4_550, "seconds", 1),
                 "timeoutSeconds", 600};
-        assertThat(scalable(with(settings, "behaviors.podRestarts",
-                Map.of("startSeconds", 15, "intervalSeconds", 30, "fraction", 0.5))).scheduledRestartRounds())
-                .isEqualTo(2);
+        IotScenario scenario = scalable(with(settings, "behaviors.podRestarts",
+                Map.of("startSeconds", 15, "intervalSeconds", 30, "fraction", 0.5)));
+        assertThat(scenario.scheduledRestartRounds()).isEqualTo(2);
+        // the first has to begin before the second, and the second before the end
+        assertThat(scenario.restartRoundMillis(0)).isEqualTo(15_000);
+        assertThat(scenario.restartRoundEndMillis(0)).isEqualTo(45_000);
+        assertThat(scenario.restartRoundMillis(1)).isEqualTo(45_000);
+        assertThat(scenario.restartRoundEndMillis(1)).isEqualTo(45_500);
         assertThat(scalable(with(settings, "behaviors.podRestarts",
                 Map.of("startSeconds", 45, "intervalSeconds", 30, "fraction", 0.5))).scheduledRestartRounds())
                 .isEqualTo(1);

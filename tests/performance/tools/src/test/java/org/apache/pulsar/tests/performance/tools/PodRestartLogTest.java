@@ -19,6 +19,7 @@
 package org.apache.pulsar.tests.performance.tools;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
@@ -44,6 +45,18 @@ public class PodRestartLogTest {
                 + "1000,1000,3,20,70\n1970,2000,0,40,50\n");
         Files.delete(file);
         Files.delete(directory);
+    }
+
+    @Test
+    public void rejectsARestartThatIsTooLate() {
+        PodRestartLog.requireInTime(3, 1_000, 31_000, 1_000);
+        PodRestartLog.requireInTime(3, 1_000, 31_000, 30_999);
+        assertThatThrownBy(() -> PodRestartLog.requireInTime(3, 1_000, 31_000, 31_500))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Too late to restart pod 3: its restart was due 30.5 s ago, and had to begin"
+                        + " within 30.0 s");
+        assertThatThrownBy(() -> PodRestartLog.requireInTime(3, 1_000, 31_000, 31_000))
+                .hasMessageContaining("Too late");
     }
 
     @Test

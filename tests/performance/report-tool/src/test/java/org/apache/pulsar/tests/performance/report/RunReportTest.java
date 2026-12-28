@@ -135,7 +135,7 @@ public class RunReportTest {
                 mapper.readTree("{\"applicationIndex\": 3, " + none + "}")));
         assertThat(report.toString()).contains("## Pod restarts", "| app-0 | 8 | 8 | 130 ms | 120 ms | 1,450 ms |",
                 "| app-1 | 3 | – | – | 5 ms | 6 ms |",
-                "| app-2 | 0 | 8 | 0 ms | 0 ms | 0 ms |").doesNotContain("app-3");
+                "| app-2 | 0 | 8 | – | 0 ms | 0 ms |").doesNotContain("app-3");
         // a run without restarts, or from before they were recorded, has no section
         StringBuilder without = new StringBuilder();
         RunReport.appendPodRestarts(without, workload, List.of(mapper.readTree("{\"applicationIndex\": 0}"),

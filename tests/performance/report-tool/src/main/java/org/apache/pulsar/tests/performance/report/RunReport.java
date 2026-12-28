@@ -900,7 +900,8 @@ public final class RunReport {
                     applicationName(workload, consumer.path("applicationIndex").asInt()),
                     restarts.path("restarted").asLong(),
                     scheduled > 0 ? String.format(Locale.ROOT, "%,d", scheduled) : "–",
-                    scheduled > 0 ? String.format(Locale.ROOT, "%,d ms", restarts.path("maxLateMillis").asLong()) : "–",
+                    scheduled > 0 && restarts.path("restarted").asLong() > 0 && restarts.has("maxLateMillis")
+                            ? String.format(Locale.ROOT, "%,d ms", restarts.path("maxLateMillis").asLong()) : "–",
                     restarts.path("maxCloseMillis").asLong(), restarts.path("maxOpenMillis").asLong()));
         }
     }

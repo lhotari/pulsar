@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -44,6 +45,15 @@ final class PodRestartLog {
      */
     PodRestartLog(int scheduled) {
         this.scheduled = scheduled;
+    }
+
+    /** Fails when a scheduled restart would begin too late to count as the one of its round. */
+    static void requireInTime(int podIndex, long scheduledEpochMs, long endEpochMs, long nowEpochMs) {
+        if (nowEpochMs >= endEpochMs) {
+            throw new IllegalStateException(String.format(Locale.ROOT, "Too late to restart pod %d: its restart was due"
+                    + " %.1f s ago, and had to begin within %.1f s", podIndex, (nowEpochMs - scheduledEpochMs) / 1000.0,
+                    (endEpochMs - scheduledEpochMs) / 1000.0));
+        }
     }
 
     /**
