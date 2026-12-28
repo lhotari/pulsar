@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.function.Consumer;
 import org.apache.pulsar.client.api.BatchMessageContainer;
 import org.apache.pulsar.client.impl.ProducerImpl.OpSendMsg;
 
@@ -89,6 +90,22 @@ public interface BatchMessageContainerBase extends BatchMessageContainer {
      * @return the timestamp in nanoseconds or 0L if the batch container is empty
      */
     long getFirstAddedTimestamp();
+
+    /**
+     * Take the messages out of the container, which is empty and usable again when this returns, and release its
+     * payload. The returned action fails the sends of these messages. It runs application code, which can send
+     * again, so it must only run when the caller's own state is complete too.
+     *
+     * <p>The default is for containers of applications that were written before this method: the producer then calls
+     * {@link #discard(Exception)}, and a message that is sent from a callback in the meantime can fail with the
+     * discarded ones.
+     *
+     * @return the action that completes the sends of the detached messages with an exception, or null if the
+     *         container doesn't support this
+     */
+    default Consumer<Exception> detach() {
+        return null;
+    }
 
     /**
      * Clear the container's payload if build {@link OpSendMsg} failed.

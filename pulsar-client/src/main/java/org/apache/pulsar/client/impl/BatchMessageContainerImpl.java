@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Consumer;
 import lombok.CustomLog;
 import lombok.Getter;
 import lombok.Setter;
@@ -330,27 +331,27 @@ class BatchMessageContainerImpl extends AbstractBatchMessageContainer {
     }
 
     @Override
-    public void discard(Exception ex) {
-        try {
-            // Need to protect ourselves from any exception being thrown in the future handler from the application
-            if (firstCallback != null) {
-                firstCallback.sendComplete(ex, null);
+    public Consumer<Exception> detach() {
+        final SendCallback callback = firstCallback;
+        final long sequenceId = lowestSequenceId;
+        final ByteBuf payload = batchPayloadOwned ? batchedMessageMetadataAndPayload : null;
+        clear();
+        ReferenceCountUtil.safeRelease(payload);
+        return ex -> {
+            if (callback == null) {
+                return;
             }
-        } catch (Throwable t) {
-            log.warn().attr("topic", topicName)
-                    .attr("producerName", producer.getProducerName())
-                    .attr("lowestSequenceId", lowestSequenceId)
-                    .exception(t)
-                    .log("Got exception while completing the callback for msg");
-        } finally {
-            // In the finally: the callback is application code, and an exception escaping it must not
-            // skip the release - clear() below drops the reference without freeing the buffer.
-            if (batchPayloadOwned && batchedMessageMetadataAndPayload != null) {
-                ReferenceCountUtil.safeRelease(batchedMessageMetadataAndPayload);
+            try {
+                // Need to protect ourselves from any exception being thrown in the future handler from the application
+                callback.sendComplete(ex, null);
+            } catch (Throwable t) {
+                log.warn().attr("topic", topicName)
+                        .attr("producerName", producer.getProducerName())
+                        .attr("lowestSequenceId", sequenceId)
+                        .exception(t)
+                        .log("Got exception while completing the callback for msg");
             }
-            batchPayloadOwned = false;
-            clear();
-        }
+        };
     }
 
     @Override
@@ -391,34 +392,14 @@ class BatchMessageContainerImpl extends AbstractBatchMessageContainer {
 
             // handle mgs size check as non-batched in `ProducerImpl.isMessageSizeExceeded`
             if (op.getMessageHeaderAndPayloadSize() > getMaxMessageSize()) {
-                // The pair took the payload without retaining it, so cmd.release() also releases the
-                // container's claim: clear the ownership flag first, or discard() would double-release.
-                batchPayloadOwned = false;
-                cmd.release();
-                producer.semaphoreRelease(1);
-                producer.client.getMemoryLimitController().releaseMemory(
-                        messages.get(0).getUncompressedSize() + batchAllocatedSizeBytes);
-                discard(new PulsarClientException.InvalidMessageException(
-                    "Message size is bigger than " + getMaxMessageSize() + " bytes"));
-                return null;
+                op.sizeError = new PulsarClientException.InvalidMessageException(
+                        "Message size is bigger than " + getMaxMessageSize() + " bytes");
             }
             lowestSequenceId = -1L;
             return op;
         }
         ByteBuf encryptedPayload = buildAndEncryptBatchPayload();
         updateAndReserveBatchAllocatedSize(encryptedPayload.capacity());
-        if (encryptedPayload.readableBytes() > getMaxMessageSize()) {
-            // Release only the payload whose ownership left the container (compression or encryption
-            // replaced the batch buffer); the container's own buffer is released by discard() below.
-            releasePayloadIfOrphaned(encryptedPayload);
-            producer.semaphoreRelease(messages.size());
-            messages.forEach(msg -> producer.client.getMemoryLimitController()
-                    .releaseMemory(msg.getUncompressedSize()));
-            producer.client.getMemoryLimitController().releaseMemory(batchAllocatedSizeBytes);
-            discard(new PulsarClientException.InvalidMessageException("Message size "
-                    + encryptedPayload.readableBytes() + " is bigger than " + getMaxMessageSize() + " bytes"));
-            return null;
-        }
         messageMetadata.setNumMessagesInBatch(numMessagesInBatch);
         messageMetadata.setSequenceId(lowestSequenceId);
         messageMetadata.setHighestSequenceId(highestSequenceId);
@@ -452,6 +433,10 @@ class BatchMessageContainerImpl extends AbstractBatchMessageContainer {
 
         op.setNumMessagesInBatch(numMessagesInBatch);
         op.setBatchSizeByte(currentBatchSizeBytes);
+        if (encryptedPayload.readableBytes() > getMaxMessageSize()) {
+            op.sizeError = new PulsarClientException.InvalidMessageException("Message size "
+                    + encryptedPayload.readableBytes() + " is bigger than " + getMaxMessageSize() + " bytes");
+        }
         lowestSequenceId = -1L;
         return op;
     }
