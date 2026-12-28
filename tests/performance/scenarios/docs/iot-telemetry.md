@@ -496,7 +496,6 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry.yaml` | `iot-scalable-telemetry-control.yaml` | Queue consumers and Shared subscriptions at 5,000 msg/s: the latency and the cost per message |
 | `iot-scalable-telemetry-max-rate.yaml` | `iot-scalable-telemetry-max-rate-control.yaml` | Queue consumers and Shared subscriptions without a rate limit |
 | `iot-scalable-telemetry-stream-max-rate.yaml` | `iot-scalable-telemetry-stream-max-rate-control.yaml` | Stream consumers and Failover subscriptions with cumulative acknowledgment, without a rate limit |
-
 | `iot-scalable-telemetry-restarts.yaml` | `iot-scalable-telemetry-restarts-control.yaml` | The first pair, while each application restarts 2 of its 20 pods every 30 s |
 | `iot-scalable-telemetry-stream-restarts.yaml` | `iot-scalable-telemetry-stream-restarts-control.yaml` | Stream consumers and Failover subscriptions at 5,000 msg/s, while each application restarts one of its 4 pods every 30 s |
 
