@@ -184,6 +184,12 @@ public interface ProducerBuilder<T> extends Cloneable {
      * explicitly is how an application asks for a producer with no message-count limit, on a
      * partitioned topic as well.
      *
+     * <p>What a limit above 0 counts for a chunked message ({@link #enableChunking(boolean)}) depends on
+     * {@link #blockIfQueueFull(boolean)}: without it, each chunk counts as a message, and a message with more chunks
+     * than {@code maxPendingMessages} can't be sent. With it, the whole message counts as one, whatever its number of
+     * chunks. With a value of 10, ten large messages can then be pending with all their chunks, so this setting doesn't
+     * bound their memory. Use the client memory limit for that: it counts each message with its full size.
+     *
      * @param maxPendingMessages
      *            the max size of the pending messages queue for the producer
      * @return the producer builder instance
@@ -244,6 +250,8 @@ public interface ProducerBuilder<T> extends Cloneable {
      *          });
      * }
      * </code></pre>
+     *
+     * <p>With this setting, a chunked message counts as one pending message, see {@link #maxPendingMessages(int)}.
      *
      * @param blockIfQueueFull
      *            whether to block {@link Producer#send} and {@link Producer#sendAsync} operations on queue full
@@ -354,8 +362,9 @@ public interface ProducerBuilder<T> extends Cloneable {
      * <pre>
      * 1. Disable batching to use chunking feature.
      * 2. Pulsar-client stores published messages in buffer cache until it receives acknowledgement from the broker.
-     * Therefore, it's best practice to reduce the "maxPendingMessages" size to avoid the producer occupying large
-     * amounts of memory with buffered messages.
+     * Therefore, it's best practice to bound the memory of the buffered messages with
+     * {@link ClientBuilder#memoryLimit(long, SizeUnit)}. "maxPendingMessages" counts each chunk, or with
+     * "blockIfQueueFull" each message whatever its size.
      * 3. Set message-ttl on the namespace to clean up incomplete chunked messages.
      * (If a producer fails to publish an entire large message, the consumer will be unable to consume and acknowledge
      * those messages. These messages can only be discarded by message TTL or by configuring

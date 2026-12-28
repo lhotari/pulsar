@@ -1246,6 +1246,35 @@ public class MessageChunkingTest extends SharedPulsarBaseTest {
         }
     }
 
+    /**
+     * The first chunk waits for the registration of the message's schema while the next ones are encrypted. Each chunk
+     * must be sent with its own encryption parameters.
+     */
+    @Test
+    public void testEncryptedChunksWaitForSchema() throws Exception {
+        final String topicName = "persistent://" + getNamespace() + "/testEncryptedChunksWaitForSchema";
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName).subscriptionName("sub")
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/private-key.client-rsa.pem")
+                .subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false)
+                .enableChunking(true).chunkMaxMessageSize(2000)
+                .addEncryptionKey("client-rsa.pem")
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/public-key.client-rsa.pem")
+                .create();
+        String payload = createMessagePayload(5000);
+
+        // The producer hasn't registered this schema
+        MessageId messageId = producer.newMessage(Schema.STRING).value(payload).sendAsync().get(20, TimeUnit.SECONDS);
+
+        assertThat(messageId).isInstanceOf(ChunkMessageIdImpl.class);
+        Message<byte[]> message = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(message).as("message received after its send succeeded").isNotNull();
+        assertThat(new String(message.getData(), StandardCharsets.UTF_8)).isEqualTo(payload);
+        assertThat(message.getSchemaVersion()).isNotNull();
+    }
+
     @Test
     public void testBlockIfQueueFullWhenChunking() throws Exception {
         connectWithMaxMessageSize(50);
