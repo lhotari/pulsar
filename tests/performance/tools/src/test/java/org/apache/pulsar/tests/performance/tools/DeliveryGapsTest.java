@@ -78,7 +78,7 @@ public class DeliveryGapsTest {
         DeliveryGaps gaps = new DeliveryGaps(100);
         // each recorded in another order than received, also over the crash
         gaps.received("s0", 1, 1_060);
-        gaps.crashing(0, 1_010, false);
+        gaps.crashing(0, false, () -> 1_010);
         gaps.received("s0", 1, 1_050);
         gaps.received("s0", 0, 1_010);
         gaps.received("s0", 1, 900);
@@ -105,7 +105,7 @@ public class DeliveryGapsTest {
     public void keepsTheDeliveriesToTheSamePodApart() throws IOException {
         DeliveryGaps gaps = new DeliveryGaps(100);
         gaps.received("s0", 0, 1_000);
-        gaps.crashing(0, 1_010, true);
+        gaps.crashing(0, true, () -> 1_010);
         // a message that the client still had, before another pod takes over
         gaps.received("s0", 0, 1_011);
         gaps.received("s0", 2, 3_010);
@@ -123,23 +123,42 @@ public class DeliveryGapsTest {
         int messages = 10 * DeliveryGaps.BUFFER;
         // 10 ms apart and in pairs recorded the wrong way around, with a crash of pod 0 and 500 ms without a message
         // halfway, after which pod 1 goes on
-        long crash = messages / 2 * 10L;
+        long crash = 100 + messages / 2 * 10L;
         for (int i = 0; i < messages; i++) {
             int position = i ^ 1;
             boolean after = position >= messages / 2;
             if (i == messages / 2) {
-                gaps.crashing(0, crash, false);
+                gaps.crashing(0, false, () -> crash);
                 gaps.crashed();
             }
-            gaps.received("s0", after ? 1 : 0, position * 10L + (after ? 500 : 0));
+            gaps.received("s0", after ? 1 : 0, 100 + position * 10L + (after ? 500 : 0));
         }
-        // from long before
-        gaps.received("s0", 0, 5);
+        // from long before, which is only too late for the gaps
+        gaps.received("s0", 0, 0);
         DeliveryGaps.Result result = gaps.result();
         assertThat(result.toJson()).contains("\"gaps\": 1,", "\"longestMillis\": 510", "\"lateReceipts\": 1");
         assertThat(result.crashJson()).contains("\"sources\": 1", "\"firstResumedMillis\": 500");
         result.write(directory);
         assertThat(directory.resolve(DeliveryGaps.SOURCES_FILE_NAME)).content()
-                .endsWith("s0,0," + ((messages - 1) * 10L + 500) + "," + (messages + 1) + ",1\n");
+                .endsWith("s0,0," + (100 + (messages - 1) * 10L + 500) + "," + (messages + 1) + ",1\n");
+    }
+
+    @Test
+    public void ordersReceiptsOfTheSameMillisecondAlikeWhenLookedAtLater() {
+        DeliveryGaps gaps = new DeliveryGaps(100);
+        // the older half is looked at, up to pod 2's receipt
+        for (int i = 0; i < DeliveryGaps.BUFFER / 2 - 1; i++) {
+            gaps.received("s0", 0, 1_000);
+        }
+        gaps.received("s0", 2, 1_000);
+        for (int i = 0; i < DeliveryGaps.BUFFER / 2; i++) {
+            gaps.received("s0", 2, 5_000);
+        }
+        gaps.received("s0", 1, 1_000);
+        gaps.crashing(1, false, () -> 1_000);
+        gaps.crashed();
+        // pod 2 stays the last one of that millisecond, so pod 1 didn't have the source
+        assertThat(gaps.result().crashJson()).contains("\"sources\": 0");
+        assertThat(gaps.result().toJson()).contains("\"gaps\": 1", "\"lateReceipts\": 0");
     }
 }

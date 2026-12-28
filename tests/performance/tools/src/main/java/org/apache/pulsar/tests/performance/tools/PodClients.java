@@ -108,12 +108,14 @@ final class PodClients implements AutoCloseable {
         }
     }
 
-    /** Fails when the pod's client has no connection that it could lose. */
-    void requireConnected(int applicationIndex, int podIndex) {
-        if (connections(applicationIndex, podIndex).isEmpty()) {
+    /** Returns the connections of the pod's client, and fails when it has none that it could lose. */
+    List<ClientCnx> requireConnected(int applicationIndex, int podIndex) {
+        List<ClientCnx> connections = connections(applicationIndex, podIndex);
+        if (connections.isEmpty()) {
             throw new IllegalStateException("Pod " + podIndex + " of application " + applicationIndex
                     + " has no connection to lose");
         }
+        return connections;
     }
 
     /**
@@ -122,7 +124,7 @@ final class PodClients implements AutoCloseable {
      */
     void disconnect(int applicationIndex, int podIndex) throws Exception {
         List<Future<Void>> closing = new ArrayList<>();
-        connections(applicationIndex, podIndex).forEach(connection -> closing.add(connection.ctx().close()));
+        requireConnected(applicationIndex, podIndex).forEach(connection -> closing.add(connection.ctx().close()));
         for (Future<Void> closed : closing) {
             closed.get(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }

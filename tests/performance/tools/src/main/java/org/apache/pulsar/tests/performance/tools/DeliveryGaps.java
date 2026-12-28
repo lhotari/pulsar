@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 
 /**
  * When an application's measured messages arrived from each source, a topic, a partition or a segment: the first and
@@ -68,8 +69,8 @@ final class DeliveryGaps {
         private int count;
         private long messages;
         private long late;
-        // Of the receipts looked at: the first and the latest, -1 before there is one
-        private long first = -1;
+        private long first;
+        // The latest of the receipts looked at, -1 before there is one
         private long previous = -1;
         private final List<Gap> gaps = new ArrayList<>();
         // With a crash of the pod that had the source, the last receipt before it and the first ones after it. -1 for
@@ -81,6 +82,8 @@ final class DeliveryGaps {
 
         private synchronized void add(long receipt, DeliveryGaps owner) {
             messages++;
+            // Also of one that is too late for the gaps
+            first = messages == 1 ? receipt : Math.min(first, receipt);
             if (previous >= 0 && time(receipt) < time(previous)) {
                 late++;
                 return;
@@ -98,12 +101,10 @@ final class DeliveryGaps {
         // Looks at the oldest receipts in the order of their times, and drops them
         private void look(int number, DeliveryGaps owner) {
             Arrays.sort(recent, 0, count);
-            Crash crash = owner.crash;
+            Crash crash = owner.currentCrash();
             for (int i = 0; i < number; i++) {
                 long receipt = recent[i];
-                if (previous < 0) {
-                    first = receipt;
-                } else if (time(receipt) - time(previous) >= owner.thresholdMillis) {
+                if (previous >= 0 && time(receipt) - time(previous) >= owner.thresholdMillis) {
                     gaps.add(new Gap(time(previous), pod(previous), time(receipt), pod(receipt)));
                 }
                 // A receipt in the crash's millisecond counts as before it
@@ -117,7 +118,8 @@ final class DeliveryGaps {
                         }
                     }
                 }
-                previous = receipt;
+                // Of receipts in the same millisecond, the one that sorts last, also when it was looked at earlier
+                previous = Math.max(previous, receipt);
             }
             System.arraycopy(recent, number, recent, 0, count - number);
             count -= number;
@@ -229,6 +231,7 @@ final class DeliveryGaps {
 
     private final int thresholdMillis;
     private final Map<String, Source> sources = new ConcurrentHashMap<>();
+    private final Object crashLock = new Object();
     private volatile Crash crash;
     private volatile boolean crashDone;
 
@@ -245,10 +248,21 @@ final class DeliveryGaps {
      * Records that a pod is about to lose its connections, before it does, so that the receipts after it are looked at
      * with it. It counts only with {@link #crashed}.
      *
-     * @param epochMs the time now, after which a pod that is gone has received nothing
+     * @param clock tells the time of the crash, after which a pod that is gone has received nothing
+     * @return the time of the crash
      */
-    void crashing(int pod, long epochMs, boolean reconnect) {
-        crash = new Crash(pod, epochMs, reconnect);
+    long crashing(int pod, boolean reconnect, LongSupplier clock) {
+        // Whoever looks at receipts without the crash does so before its time is taken, so they aren't later than it
+        synchronized (crashLock) {
+            crash = new Crash(pod, clock.getAsLong(), reconnect);
+            return crash.epochMs();
+        }
+    }
+
+    private Crash currentCrash() {
+        synchronized (crashLock) {
+            return crash;
+        }
     }
 
     /** Records that the pod has lost its connections. */

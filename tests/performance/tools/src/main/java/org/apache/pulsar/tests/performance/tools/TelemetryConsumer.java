@@ -885,11 +885,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
 
         /** Closes the application's pods, when it hasn't finished, such as after a failure. */
         void close() throws Exception {
-            stopping.set(true);
             // so that they don't open pods after they're closed, or use the shared resources after they are
-            interruptAndAwait(joiner);
-            interruptAndAwait(restarter);
-            interruptAndAwait(pauser);
+            stopRestarts();
             closePods();
         }
 
@@ -993,7 +990,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                                 }
                                 currentConsumer.negativeAcknowledge(message);
                             } finally {
-                                receipts.exit();
+                                podReceipts.exit();
                             }
                         });
                 IotScenario.Client settings = scenario.applications().client();
@@ -1333,18 +1330,20 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 if (waitMillis > 0) {
                     Thread.sleep(waitMillis);
                 }
-                clients.requireConnected(index, podIndex);
                 if (crashReceipts != null) {
                     // From here on, the pod neither counts nor acknowledges a message, as a process that is gone
                     crashReceipts.close(LISTENER_TIMEOUT_MILLIS);
                 }
-                long crashEpochMs = System.currentTimeMillis();
+                if (stopping.get()) {
+                    return;
+                }
+                clients.requireConnected(index, podIndex);
+                long crashEpochMs = gaps.crashing(podIndex, settings.reconnect(), System::currentTimeMillis);
                 if (crashEpochMs >= measurementStart + scenario.plannedMeasurementMillis()) {
                     throw new IllegalStateException(String.format(Locale.ROOT, "Application %d's pod %d would crash"
                             + " only after the measurement, %.1f s after its time", index, podIndex,
                             (crashEpochMs - due) / 1000.0));
                 }
-                gaps.crashing(podIndex, crashEpochMs, settings.reconnect());
                 if (settings.reconnect()) {
                     clients.disconnect(index, podIndex);
                 } else {
