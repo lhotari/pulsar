@@ -35,15 +35,20 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
@@ -436,6 +441,344 @@ public class SubscriptionCoordinatorTest {
                     "register-on-progress must cancel pending task and re-arm at initial delay");
         } finally {
             c.close();
+        }
+    }
+
+    /** Consumers that keep up get the children of a split at the first early check, not at the first regular poll. */
+    @Test
+    public void testEarlyCheckAfterALayoutChange() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        SubscriptionCoordinator c = orderedCoordinator(timer, initialLayout, "test-sub",
+                (segment, sub) -> CompletableFuture.completedFuture(true));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+
+        c.onLayoutChange(initialLayout.splitSegment(0, 0L)).get();
+        assertEquals(assignedTo(c, "consumer-1"), Set.of(0L, 1L, 2L, 3L));
+
+        timer.advanceTo(249);
+        assertEquals(assignedTo(c, "consumer-1"), Set.of(0L, 1L, 2L, 3L));
+        timer.advanceTo(250);
+        assertEquals(assignedTo(c, "consumer-1"), Set.of(1L, 2L, 3L, 4L, 5L));
+    }
+
+    @Test
+    public void testEarlyCheckFindsADrainShortlyAfterTheLayoutChange() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        SubscriptionCoordinator c = orderedCoordinator(timer, initialLayout, "test-sub",
+                (segment, sub) -> CompletableFuture.completedFuture(timer.nowMs >= 600));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        c.onLayoutChange(initialLayout.splitSegment(0, 0L)).get();
+
+        timer.advanceTo(999);
+        assertEquals(assignedTo(c, "consumer-1"), Set.of(0L, 1L, 2L, 3L));
+        timer.advanceTo(1000);
+        assertEquals(assignedTo(c, "consumer-1"), Set.of(1L, 2L, 3L, 4L, 5L));
+    }
+
+    /** A new controller doesn't know what the previous one knew to be drained, and withholds the children. */
+    @Test
+    public void testEarlyCheckForTheFirstStreamConsumerOfANewController() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        SubscriptionCoordinator c = orderedCoordinator(timer, initialLayout.splitSegment(0, 0L), "test-sub", null);
+        c.restoreConsumers(List.of("consumer-1", "consumer-2"));
+        timer.advanceTo(5000);
+
+        c.installDrainChecker((segment, sub) -> CompletableFuture.completedFuture(true));
+        TransportCnx cnx = openCnx();
+        c.registerConsumer("consumer-1", 1L, cnx).get();
+        assertFalse(c.getBlockedSegmentIds().isEmpty());
+        clearInvocations(cnx);
+
+        timer.advanceTo(5250);
+        assertTrue(c.getBlockedSegmentIds().isEmpty());
+        verify(cnx).sendScalableConsumerAssignment(anyLong(), any());
+    }
+
+    @Test
+    public void testEarlyCheckForTheFirstConsumerOfAGroup() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        SubscriptionCoordinator c = orderedCoordinator(timer, initialLayout.splitSegment(0, 0L), "test-sub",
+                (segment, sub) -> CompletableFuture.completedFuture(true));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        assertEquals(assignedTo(c, "consumer-1"), Set.of(0L, 1L, 2L, 3L));
+
+        timer.advanceTo(250);
+        assertEquals(assignedTo(c, "consumer-1"), Set.of(1L, 2L, 3L, 4L, 5L));
+    }
+
+    /**
+     * A check that fails or hasn't answered doesn't release the children, and doesn't stop the regular poll. An answer
+     * that comes after a newer one of the regular poll is ignored: the subscription may have been reset in between.
+     */
+    @Test
+    public void testChildrenWaitWhileEarlyChecksFailOrAnswerLate() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        CompletableFuture<Boolean> late = new CompletableFuture<>();
+        CompletableFuture<Boolean> regularPoll = new CompletableFuture<>();
+        List<Long> checkTimes = new ArrayList<>();
+        SubscriptionCoordinator c = orderedCoordinator(timer, initialLayout, "test-sub", (segment, sub) -> {
+            checkTimes.add(timer.nowMs);
+            return switch (checkTimes.size()) {
+                case 1 -> CompletableFuture.failedFuture(new IllegalStateException("failed on purpose"));
+                case 2 -> late;
+                case 3 -> regularPoll;
+                default -> CompletableFuture.completedFuture(false);
+            };
+        });
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        c.onLayoutChange(initialLayout.splitSegment(0, 0L)).get();
+
+        timer.advanceTo(2100);
+        assertThat(checkTimes).as("the third early check waits for the second, the regular poll doesn't")
+                .startsWith(250L, 500L).hasSize(3);
+        assertThat(checkTimes.get(2)).isBetween(1900L, 2100L);
+
+        late.complete(true);
+        assertEquals(assignedTo(c, "consumer-1"), Set.of(0L, 1L, 2L, 3L));
+        regularPoll.complete(false);
+        timer.advanceTo(10_000);
+        assertEquals(assignedTo(c, "consumer-1"), Set.of(0L, 1L, 2L, 3L));
+        assertThat(checkTimes).as("the regular poll goes on").hasSizeGreaterThan(3);
+    }
+
+    /** The regular polls come as if they had found the segment themselves that an early check found drained. */
+    @Test
+    public void testEarlyCheckDoesNotPostponeTheRegularPolls() throws Exception {
+        long[] drainedAtMs = {1500, 3000};
+        // The first poll comes after 2 s. It counts as progress, so the next one follows after 2 s, not after 4 s.
+        // Both have 5 % of jitter.
+        long[] foundAtMs = {2100, 4200};
+        for (int i = 0; i < drainedAtMs.length; i++) {
+            long secondDrainedAtMs = drainedAtMs[i];
+            VirtualTimer timer = new VirtualTimer();
+            SubscriptionCoordinator c = orderedCoordinator(timer, initialLayout, "test-sub", (segment, sub) ->
+                    CompletableFuture.completedFuture(segment.segmentId() == 0 || timer.nowMs >= secondDrainedAtMs));
+            c.registerConsumer("consumer-1", 1L, openCnx()).get();
+            c.onLayoutChange(initialLayout.mergeSegments(0, 1, 0L)).get();
+
+            timer.advanceTo(foundAtMs[i] - 300 - i * 200);
+            assertEquals(assignedTo(c, "consumer-1"), Set.of(1L, 2L, 3L));
+            timer.advanceTo(foundAtMs[i]);
+            assertEquals(assignedTo(c, "consumer-1"), Set.of(2L, 3L, 4L));
+        }
+    }
+
+    /** An early find counts only for the poll that starts after it: not for one under way, nor for a later series. */
+    @Test
+    public void testEarlyFindCountsOnlyForTheNextRegularPoll() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        CompletableFuture<Boolean> slowPoll = new CompletableFuture<>();
+        List<Long> checksOfSegment0 = new ArrayList<>();
+        SubscriptionCoordinator c = orderedCoordinator(timer, initialLayout, "test-sub", (segment, sub) -> {
+            if (segment.segmentId() != 0) {
+                return CompletableFuture.completedFuture(true);
+            }
+            checksOfSegment0.add(timer.nowMs);
+            return checksOfSegment0.size() == 4 ? slowPoll : CompletableFuture.completedFuture(false);
+        });
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        SegmentLayout layout = initialLayout.splitSegment(0, 0L);
+        c.onLayoutChange(layout).get();
+        timer.advanceTo(2100);
+        assertThat(checksOfSegment0).as("three early checks, and a poll that is under way").hasSize(4);
+
+        // Segment 1 is found drained 0.25 s after its split, while the poll waits for its answer.
+        layout = layout.splitSegment(1, 0L);
+        c.onLayoutChange(layout).get();
+        timer.advanceTo(3000);
+        slowPoll.complete(false);
+        timer.advanceTo(4200);
+        assertThat(checksOfSegment0).as("the next poll comes 2 s after the second split").hasSize(5);
+        timer.advanceTo(6300);
+        assertThat(checksOfSegment0).as("the early find is this poll's progress: the next comes after 2 s").hasSize(6);
+
+        // Another subscription: the early check finds the only sealed segment drained, so the poll has nothing to do.
+        c.close();
+        timer.advanceTo(60_000);
+        List<Long> checksOfSegment3 = new ArrayList<>();
+        SubscriptionCoordinator other = orderedCoordinator(timer, initialLayout, "other-sub", (segment, sub) -> {
+            if (segment.segmentId() == 3) {
+                checksOfSegment3.add(timer.nowMs);
+            }
+            return CompletableFuture.completedFuture(segment.segmentId() != 3);
+        });
+        other.registerConsumer("consumer-1", 1L, openCnx()).get();
+        layout = initialLayout.splitSegment(0, 0L);
+        other.onLayoutChange(layout).get();
+        timer.advanceTo(100_000);
+        other.onLayoutChange(layout.splitSegment(3, 0L)).get();
+        // Early checks, then polls after 2 and 6 s with 5 % of jitter
+        timer.advanceTo(105_600);
+        assertThat(checksOfSegment3).hasSize(4);
+        timer.advanceTo(106_300);
+        assertThat(checksOfSegment3).hasSize(5);
+    }
+
+    /** Slow answers move the early checks back, but none starts once the regular poll has. */
+    @Test
+    public void testNoEarlyCheckAfterTheFirstRegularPoll() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        CompletableFuture<Boolean> slow = new CompletableFuture<>();
+        List<Long> checkTimes = new ArrayList<>();
+        SubscriptionCoordinator c = orderedCoordinator(timer, initialLayout, "test-sub", (segment, sub) -> {
+            checkTimes.add(timer.nowMs);
+            return checkTimes.size() == 2 ? slow : CompletableFuture.completedFuture(false);
+        });
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        c.onLayoutChange(initialLayout.splitSegment(0, 0L)).get();
+
+        timer.advanceTo(1800);
+        slow.complete(false);
+        // The third early check would come at 2.3 s, the second regular poll comes at 6 s, with 5 % of jitter.
+        timer.advanceTo(5600);
+        assertThat(checkTimes).startsWith(250L, 500L).hasSize(3);
+        assertThat(checkTimes.get(2)).isBetween(1900L, 2100L);
+    }
+
+    /** The topics that legacy segments wrap are terminated only after the layout of the migration is published. */
+    @Test
+    public void testNoEarlyCheckOfLegacySegments() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        SegmentLayout migrated = SegmentLayout.fromMetadata(ScalableTopicController.createMigratedMetadata(
+                TopicName.get("persistent://tenant/ns/my-topic"), 2, 4, 4));
+        SubscriptionCoordinator c = orderedCoordinator(timer, migrated, "test-sub",
+                (segment, sub) -> CompletableFuture.completedFuture(true));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+
+        timer.advanceTo(1800);
+        assertFalse(c.getBlockedSegmentIds().isEmpty());
+        timer.advanceTo(2100);
+        assertTrue(c.getBlockedSegmentIds().isEmpty());
+    }
+
+    /** The child of a merge waits for both parents, also when only one of them is found drained early. */
+    @Test
+    public void testMergedChildWaitsForBothParentsAfterAnEarlyCheck() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        Set<Long> drained = ConcurrentHashMap.newKeySet();
+        drained.add(0L);
+        SubscriptionCoordinator c = orderedCoordinator(timer, initialLayout, "test-sub",
+                (segment, sub) -> CompletableFuture.completedFuture(drained.contains(segment.segmentId())));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        c.onLayoutChange(initialLayout.mergeSegments(0, 1, 0L)).get();
+
+        timer.advanceTo(499);
+        assertEquals(assignedTo(c, "consumer-1"), Set.of(1L, 2L, 3L));
+        drained.add(1L);
+        timer.advanceTo(500);
+        assertEquals(assignedTo(c, "consumer-1"), Set.of(2L, 3L, 4L));
+    }
+
+    /**
+     * The early checks add at most three requests per undrained segment and subscription: for all sealed segments
+     * when the first consumer joins, for the newly sealed ones at a layout change. Further consumers add none.
+     */
+    @Test
+    public void testNumberOfEarlyChecksIsBounded() throws Exception {
+        int subscriptions = 20;
+        int sealed = 32;
+        SegmentLayout layout = SegmentLayout.fromMetadata(
+                ScalableTopicController.createInitialMetadata(sealed + 1, 4, Map.of()));
+        for (int i = 0; i < sealed; i++) {
+            layout = layout.splitSegment(i, 0L);
+        }
+        VirtualTimer timer = new VirtualTimer();
+        AtomicInteger checks = new AtomicInteger();
+        List<SubscriptionCoordinator> coordinators = new ArrayList<>();
+        for (int i = 0; i < subscriptions; i++) {
+            SubscriptionCoordinator c = orderedCoordinator(timer, layout, "sub-" + i, (segment, sub) -> {
+                checks.incrementAndGet();
+                return CompletableFuture.completedFuture(false);
+            });
+            coordinators.add(c);
+            for (int consumer = 0; consumer < 10; consumer++) {
+                c.registerConsumer("consumer-" + consumer, consumer, openCnx()).get();
+            }
+        }
+        timer.advanceTo(1800);
+        assertEquals(checks.get(), 3 * sealed * subscriptions);
+
+        // The regular polls come 2, 6, 14 and 30 s after the first consumer, with 5 % of jitter
+        timer.advanceTo(20_000);
+        assertEquals(checks.get(), 6 * sealed * subscriptions);
+
+        SegmentLayout afterSplit = layout.splitSegment(sealed, 0L);
+        for (SubscriptionCoordinator c : coordinators) {
+            c.onLayoutChange(afterSplit).get();
+        }
+        timer.advanceTo(21_800);
+        assertEquals(checks.get(), 6 * sealed * subscriptions + 3 * subscriptions);
+    }
+
+    /** Each further consumer starts the regular poll again, but not the early checks, and doesn't delay them. */
+    @Test
+    public void testJoiningConsumersDoNotDelayTheEarlyChecks() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        SubscriptionCoordinator c = orderedCoordinator(timer, initialLayout.splitSegment(0, 0L), "test-sub",
+                (segment, sub) -> CompletableFuture.completedFuture(timer.nowMs >= 900));
+        for (int i = 0; i < 5; i++) {
+            timer.advanceTo(i * 200);
+            c.registerConsumer("consumer-" + i, i, openCnx()).get();
+        }
+        timer.advanceTo(999);
+        assertFalse(c.getBlockedSegmentIds().isEmpty());
+        timer.advanceTo(1000);
+        assertTrue(c.getBlockedSegmentIds().isEmpty());
+    }
+
+    @Test
+    public void testNoEarlyCheckAfterClose() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        AtomicInteger checks = new AtomicInteger();
+        SubscriptionCoordinator c = orderedCoordinator(timer, initialLayout, "test-sub", (segment, sub) -> {
+            checks.incrementAndGet();
+            return CompletableFuture.completedFuture(false);
+        });
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        c.onLayoutChange(initialLayout.splitSegment(0, 0L)).get();
+        timer.advanceTo(300);
+        assertEquals(checks.get(), 1);
+
+        c.close();
+        timer.advanceTo(60_000);
+        assertEquals(checks.get(), 1);
+    }
+
+    private SubscriptionCoordinator orderedCoordinator(VirtualTimer timer, SegmentLayout layout, String subscription,
+                                                       SegmentDrainChecker checker) {
+        return new SubscriptionCoordinator(subscription, topicName, layout, resources, timer.scheduler,
+                Duration.ofMinutes(5), checker, Duration.ofSeconds(2), Duration.ofSeconds(900));
+    }
+
+    /** A scheduler whose tasks run in the test's thread, when the test moves the time forward. */
+    private static class VirtualTimer {
+        private record Task(long atMs, long order, Runnable action) {
+        }
+
+        private final PriorityQueue<Task> tasks =
+                new PriorityQueue<>(Comparator.comparingLong(Task::atMs).thenComparingLong(Task::order));
+        private final ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        private long nowMs;
+        private long scheduled;
+
+        VirtualTimer() {
+            when(scheduler.schedule(any(Runnable.class), anyLong(), any())).thenAnswer(call -> {
+                long delayMs = call.<TimeUnit>getArgument(2).toMillis(call.getArgument(1));
+                Task task = new Task(nowMs + delayMs, scheduled++, call.getArgument(0));
+                tasks.add(task);
+                ScheduledFuture<?> future = mock(ScheduledFuture.class);
+                when(future.cancel(false)).thenAnswer(__ -> tasks.remove(task));
+                return future;
+            });
+        }
+
+        void advanceTo(long timeMs) {
+            while (!tasks.isEmpty() && tasks.peek().atMs() <= timeMs) {
+                Task task = tasks.poll();
+                nowMs = task.atMs();
+                task.action().run();
+            }
+            nowMs = timeMs;
         }
     }
 
