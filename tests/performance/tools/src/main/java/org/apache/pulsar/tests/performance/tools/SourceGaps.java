@@ -18,21 +18,21 @@
  */
 package org.apache.pulsar.tests.performance.tools;
 
+import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Arrays;
 import java.util.Map;
+import java.util.Queue;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
- * How continuously an application receives from each source, a partition or segment, while brokers restart: for each
- * second, the longest time without a message that ended in it. The restarts' windows are cut out of it afterwards.
- * Only each message's first receipt counts, so redeliveries don't hide that no new message arrives.
+ * When an application received from each source, a partition or segment, while brokers restart. Only each message's
+ * first receipt counts, so redeliveries don't hide that no new message arrives. It keeps every receipt, 8 bytes each,
+ * since several threads record them out of order and the restarts' times are only known later.
  *
  * <p>It also tells when every source has delivered a message published after a broker's process ended. A batch has its
  * first message's publish time, and a message that is sent again its original one, so it may see that too late, but not
@@ -40,70 +40,114 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 final class SourceGaps {
     static final String FILE_NAME = "source-gaps.csv";
+    // How much later than others a thread may record its receipt
+    private static final int LATE_MILLIS = 1_000;
 
-    // Guarded by itself
+    // Guarded by itself. The times are in milliseconds after the base
     private static final class Source {
-        private long lastEpochMs;
-        // By second since the first receipt of any source: the longest gap that ended in it, and when it ended
-        private final Map<Long, long[]> longest = new TreeMap<>();
-    }
+        private int[] received;
+        private int[] published;
+        private int size;
 
-    private record Stopped(long epochMs, Map<String, Boolean> recovered, AtomicLong latestEpochMs) {
+        private Source(int capacity) {
+            received = new int[capacity];
+            published = new int[capacity];
+        }
+
+        private void add(int receivedMillis, int publishedMillis) {
+            if (size == received.length) {
+                received = Arrays.copyOf(received, size * 2);
+                published = Arrays.copyOf(published, size * 2);
+            }
+            received[size] = receivedMillis;
+            published[size++] = publishedMillis;
+        }
+
+        // The earliest receipt of a message published after the time, or -1
+        private int firstPublishedAfter(int millis) {
+            int first = -1;
+            for (int i = size - 1; i >= 0 && received[i] >= millis - LATE_MILLIS; i--) {
+                if (published[i] > millis && (first < 0 || received[i] < first)) {
+                    first = received[i];
+                }
+            }
+            return first;
+        }
     }
 
     private final int sourceCount;
+    private final long baseEpochMs = System.currentTimeMillis();
     private final Map<String, Source> sources = new ConcurrentHashMap<>();
-    private volatile Stopped stopped;
+    // The sources' names are only known with their first messages
+    private final Queue<Source> unused = new ConcurrentLinkedQueue<>();
+    private final int capacity;
 
-    SourceGaps(int sourceCount) {
+    /**
+     * Allocates everything before the first message, so that no garbage collection for it looks like an interruption.
+     *
+     * @param messages the measured messages of all the sources. Each has room for a quarter more than its share, and
+     *                 grows beyond
+     */
+    SourceGaps(int sourceCount, long messages) {
         this.sourceCount = sourceCount;
+        capacity = Math.toIntExact(messages / sourceCount * 5 / 4 + 16);
+        for (int i = 0; i < sourceCount; i++) {
+            unused.add(new Source(capacity));
+        }
     }
 
     /** Records the first receipt of a measured message. */
     void received(String topic, long publishEpochMs, long receivedEpochMs) {
-        Source source = sources.computeIfAbsent(topic, ignored -> new Source());
+        Source source = sources.computeIfAbsent(topic, ignored -> {
+            Source next = unused.poll();
+            return next != null ? next : new Source(capacity);
+        });
         synchronized (source) {
-            // One that another thread recorded late ends no gap
-            if (receivedEpochMs > source.lastEpochMs) {
-                if (source.lastEpochMs > 0) {
-                    long gap = receivedEpochMs - source.lastEpochMs;
-                    long[] second = source.longest.computeIfAbsent(TimeUnit.MILLISECONDS.toSeconds(receivedEpochMs),
-                            ignored -> new long[2]);
-                    if (gap > second[0]) {
-                        second[0] = gap;
-                        second[1] = receivedEpochMs;
+            source.add((int) (receivedEpochMs - baseEpochMs), (int) (publishEpochMs - baseEpochMs));
+        }
+    }
+
+    /**
+     * When the last source delivered its first message published after the broker's process ended, or 0 while one
+     * hasn't.
+     */
+    long recoveredEpochMs(long stoppedEpochMs) {
+        if (sources.size() < sourceCount) {
+            return 0;
+        }
+        int latest = 0;
+        for (Source source : sources.values()) {
+            synchronized (source) {
+                int first = source.firstPublishedAfter((int) (stoppedEpochMs - baseEpochMs));
+                if (first < 0) {
+                    return 0;
+                }
+                latest = Math.max(latest, first);
+            }
+        }
+        return baseEpochMs + latest;
+    }
+
+    /** Writes a line for each source: its first receipt, and the milliseconds from each to the next, but for zeros. */
+    void write(Path path) throws IOException {
+        try (BufferedWriter writer = Files.newBufferedWriter(path)) {
+            writer.write("topic,firstEpochMs,gapsMillis\n");
+            for (Map.Entry<String, Source> entry : new TreeMap<>(sources).entrySet()) {
+                int[] received;
+                synchronized (entry.getValue()) {
+                    received = Arrays.copyOf(entry.getValue().received, entry.getValue().size);
+                }
+                Arrays.sort(received);
+                writer.write(DeliveryGaps.Result.csv(entry.getKey()) + "," + (baseEpochMs + received[0]) + ",");
+                String separator = "";
+                for (int i = 1; i < received.length; i++) {
+                    if (received[i] > received[i - 1]) {
+                        writer.write(separator + (received[i] - received[i - 1]));
+                        separator = " ";
                     }
                 }
-                source.lastEpochMs = receivedEpochMs;
+                writer.write("\n");
             }
         }
-        Stopped current = stopped;
-        if (current != null && publishEpochMs > current.epochMs()
-                && current.recovered().putIfAbsent(topic, true) == null) {
-            current.latestEpochMs().accumulateAndGet(receivedEpochMs, Math::max);
-        }
-    }
-
-    /** A broker's process has ended: starts to look for a newer message from each source. */
-    void stopped(long epochMs) {
-        stopped = new Stopped(epochMs, new ConcurrentHashMap<>(), new AtomicLong());
-    }
-
-    /** When the last source delivered a message published after the process ended, or 0 while one hasn't. */
-    long recoveredEpochMs() {
-        Stopped current = stopped;
-        return current != null && current.recovered().size() >= sourceCount ? current.latestEpochMs().get() : 0;
-    }
-
-    /** Writes a line for each source and second in which it delivered, but for its first message. */
-    void write(Path path) throws IOException {
-        List<String> lines = new ArrayList<>(List.of("topic,endEpochMs,gapMillis"));
-        new TreeMap<>(sources).forEach((topic, source) -> {
-            synchronized (source) {
-                source.longest.values().forEach(gap -> lines.add(DeliveryGaps.Result.csv(topic) + "," + gap[1] + ","
-                        + gap[0]));
-            }
-        });
-        Files.write(path, lines);
     }
 }

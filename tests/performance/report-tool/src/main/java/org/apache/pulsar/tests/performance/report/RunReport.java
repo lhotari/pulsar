@@ -974,9 +974,9 @@ public final class RunReport {
                     (restart.path("recoveredEpochMs").asLong() - signal) / 1000.0));
         }
         report.append("\nThe longest time that an application received no new message from a source, from the stop's"
-                + " request until 10 s after every source delivered again. The sources of the brokers that stayed"
-                + " count too. \"Undisturbed\" is as long a time right before the first restart, since a source has"
-                + " such times without a cause.\n\n"
+                + " request until 10 s after the broker was ready and every source delivered again. The"
+                + " sources of the brokers that stayed count too. \"Undisturbed\" is as long a time right before the"
+                + " first restart, since a source has such times without a cause.\n\n"
                 + "| Broker | Window | Median source | p99 source | Longest |\n|---|---|---:|---:|---:|\n");
         for (JsonNode restart : restarts) {
             appendGaps(report, restart.path("broker").asText(), "Restart", restart.path("gaps"));

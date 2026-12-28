@@ -638,19 +638,25 @@ scalable topics' layout fixed. It needs at least two brokers with `cluster.broke
 - The next broker stops when the last one is ready, the other brokers list it, and every application has received a
   message published after its stop from every partition or segment, but not before `intervalSeconds`. The run fails when
   that takes more than 90 s after the start, when the measurement ends less than 10 s after the last restart, or when a
-  broker didn't stop by itself within `stopTimeoutSeconds`. The test image's supervisor kills a broker after 15 s, so the
+  broker was killed or it isn't known how it stopped. A broker that ran out of its own time to stop doesn't fail it, but
+  the report says so. The test image's supervisor kills a broker after 15 s, so the
   launcher replaces its settings in these runs.
 - The report's Broker restarts section has the times of each restart, and the longest time that an application received
   nothing new from a partition or segment, next to that of an undisturbed window. `source-gaps.csv` of each application has
-  the longest one of every source and second.
+  every one of each source. For that, an application keeps the times of every measured message in memory, 8 bytes a
+  message with room for a quarter more, allocated before the measurement: 24 MB for each application at 10,000 msg/s and
+  240 s, 96 MB for the scenario's four, of the 1.5 GB heap that they share.
 - Messages are delivered again after a restart when their acknowledgments weren't stored, so duplicates are normal, and
   their number has no limit. One that the broker stored twice fails the run when the application can tell, which is when it
   is its device's latest message. Lost messages always fail it.
 - The gateways stop sending to every topic when `maxOutstanding` messages, 20,000, aren't acknowledged, 2 s of the
-  scenario's rate. The throughput chart shows it.
+  scenario's rate. So a stop can hold up the topics of the other brokers too.
+- The brokers' counters begin anew with a restart, and those of a partition or segment when it moves. The rates have holes
+  there, and there are no messages per partition.
 - The names of segments and partitions are in different bundles, so the number of bundles that a broker unloads isn't quite
   the same in the two scenarios. The table has it. `topics.namespaceBundles` sets how many the namespace has.
-- `loadBalancerSheddingEnabled` is off, so that a broker that is back gets bundles only when the other one stops.
+- `loadBalancerSheddingEnabled` is off, so that the load balancer doesn't move bundles during the run. A
+  broker that is back can still get some that nobody has at the time.
 
 With scalable topics, the launcher creates the late applications' subscriptions together with the topics, and
 `joinSeconds` needs `autoScale: false`, so that the number of segments is known. The join preparation (`skipMessages`,

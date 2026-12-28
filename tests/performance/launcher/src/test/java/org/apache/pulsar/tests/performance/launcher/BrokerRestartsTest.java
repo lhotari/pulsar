@@ -25,18 +25,34 @@ import java.util.List;
 import org.testng.annotations.Test;
 
 public class BrokerRestartsTest {
+    private static final String STOPPED = "2026-12-28 20:00:00,000 INFO waiting for broker to stop\n"
+            + "2026-12-28 20:00:03,000 INFO stopped: broker (exit status %d)\n";
+    private static final String CLOSED = "2026-12-28T20:00:02,000+0000 [shutdown] INFO "
+            + " org.apache.pulsar.broker.PulsarService - %s\nother\n";
+
+    private static String outcome(String supervisorLog, String brokerLog) {
+        return BrokerRestarts.outcome(supervisorLog, brokerLog, 5_000, 60_000);
+    }
+
     @Test
-    public void tellsAGracefulStopFromAKill() {
-        assertThat(BrokerRestarts.exit("""
-                2026-12-28 20:00:00,000 INFO waiting for broker to stop
-                2026-12-28 20:00:03,000 INFO stopped: broker (exit status 143)
-                2026-12-28 20:00:03,100 INFO spawned: 'broker' with pid 300
-                """)).isEqualTo("exit status 143");
-        assertThat(BrokerRestarts.exit("""
+    public void tellsAGracefulStopFromAKillAndAnError() {
+        assertThat(outcome(STOPPED.formatted(143), CLOSED.formatted("Closed"))).isEqualTo("graceful");
+        assertThat(outcome(STOPPED.formatted(143), CLOSED.formatted("Closed (shutdown timeout)")))
+                .isEqualTo("Closed (shutdown timeout)");
+        assertThat(outcome(STOPPED.formatted(143), CLOSED.formatted("Closed with errors {a=b}")))
+                .isEqualTo("Closed with errors");
+        assertThat(BrokerRestarts.outcome(STOPPED.formatted(1), "", 60_100, 60_000))
+                .isEqualTo("halted at the broker's deadline");
+        // Something else ended it before its deadline
+        assertThat(BrokerRestarts.outcome(STOPPED.formatted(1), "", 20_000, 60_000)).isNull();
+        // Not known to have closed, or an end that a stop doesn't have
+        assertThat(outcome(STOPPED.formatted(143), "Closed")).isNull();
+        assertThat(outcome(STOPPED.formatted(134), CLOSED.formatted("Closed"))).isNull();
+        assertThat(outcome("", CLOSED.formatted("Closed"))).isNull();
+        assertThat(outcome("""
                 2026-12-28 20:01:30,000 WARN killing 'broker' (52) with SIGKILL
                 2026-12-28 20:01:30,010 WARN stopped: broker (terminated by SIGKILL)
-                """)).isEqualTo("SIGKILL");
-        assertThat(BrokerRestarts.exit("INFO waiting for broker to stop")).isNull();
+                """, CLOSED.formatted("Closed"))).isNull();
     }
 
     @Test
@@ -57,12 +73,17 @@ public class BrokerRestartsTest {
     @Test
     public void takesEachSourcesLongestGapInTheWindow() throws Exception {
         Path file = Files.createTempFile("source-gaps", ".csv");
-        Files.write(file, List.of("topic,endEpochMs,gapMillis", "p0,1000,900", "p0,1500,40", "p0,1900,300",
-                "p1,2000,50", "p1,2001,700"));
-        // The end of the window counts, its start doesn't
+        // Received at 100, 1000, 1040, 1340 and 9340; and at 1950, 2050
+        Files.write(file, List.of("topic,firstEpochMs,gapsMillis", "p0,100,900 40 300 8000", "p1,1950,100"));
+        // The first gap ended at the window's start, and the last ones go on at its end
         assertThat(BrokerRestarts.gaps(List.of(file, file), 1_000, 2_000))
-                .isEqualTo(new BrokerRestarts.Gaps(4, 50, 300, 300));
-        assertThat(BrokerRestarts.gaps(List.of(file), 5_000, 6_000)).isEqualTo(new BrokerRestarts.Gaps(0, 0, 0, 0));
+                .isEqualTo(new BrokerRestarts.Gaps(4, 50, 660, 660));
+        assertThat(BrokerRestarts.gaps(List.of(file), 1_020, 1_500))
+                .isEqualTo(new BrokerRestarts.Gaps(1, 300, 300, 300));
+        // One without a message in the window
+        assertThat(BrokerRestarts.gaps(List.of(file), 5_000, 6_000))
+                .isEqualTo(new BrokerRestarts.Gaps(2, 3_950, 4_660, 4_660));
+        assertThat(BrokerRestarts.gaps(List.of(file), 0, 50)).isEqualTo(new BrokerRestarts.Gaps(0, 0, 0, 0));
         Files.delete(file);
     }
 

@@ -24,37 +24,52 @@ import java.nio.file.Path;
 import org.testng.annotations.Test;
 
 public class SourceGapsTest {
+    private final long start = System.currentTimeMillis();
+
     @Test
-    public void keepsTheLongestGapOfEachSecond() throws Exception {
-        SourceGaps gaps = new SourceGaps(1);
-        gaps.received("p0", 10_000, 10_100);
-        gaps.received("p0", 10_100, 10_150);
-        gaps.received("p0", 10_200, 10_400);
+    public void writesTheGapsInTheOrderOfTheReceipts() throws Exception {
+        SourceGaps gaps = new SourceGaps(1, 10);
+        gaps.received("p0", start, start + 100);
+        gaps.received("p0", start, start + 150);
+        gaps.received("p0", start, start + 400);
         // recorded late by another thread
-        gaps.received("p0", 10_200, 10_300);
-        gaps.received("p0", 10_900, 15_000);
+        gaps.received("p0", start, start + 300);
+        gaps.received("p0", start, start + 300);
+        gaps.received("p0", start, start + 5_000);
         Path file = Files.createTempFile("gaps", ".csv");
         gaps.write(file);
-        assertThat(file).hasContent("topic,endEpochMs,gapMillis\np0,10400,250\np0,15000,4600\n");
+        assertThat(file).hasContent("topic,firstEpochMs,gapsMillis\np0," + (start + 100) + ",50 150 100 4600\n");
         Files.delete(file);
     }
 
     @Test
     public void recoversWithAMessagePublishedAfterTheStopFromEverySource() {
-        SourceGaps gaps = new SourceGaps(2);
-        gaps.received("p0", 10_000, 10_100);
-        gaps.received("p1", 10_000, 10_100);
-        assertThat(gaps.recoveredEpochMs()).isZero();
-        gaps.stopped(20_000);
-        gaps.received("p0", 20_100, 20_200);
+        SourceGaps gaps = new SourceGaps(2, 10);
+        gaps.received("p0", start, start + 100);
+        long stopped = start + 20_000;
+        gaps.received("p0", stopped + 100, stopped + 200);
+        assertThat(gaps.recoveredEpochMs(stopped)).isZero();
         // published before it
-        gaps.received("p1", 19_900, 20_300);
-        assertThat(gaps.recoveredEpochMs()).isZero();
-        gaps.received("p1", 20_400, 25_000);
-        gaps.received("p0", 26_000, 26_100);
-        assertThat(gaps.recoveredEpochMs()).isEqualTo(25_000);
+        gaps.received("p1", stopped - 100, stopped + 300);
+        assertThat(gaps.recoveredEpochMs(stopped)).isZero();
+        gaps.received("p1", stopped + 500, stopped + 5_020);
+        // recorded late by another thread, before anybody asks
+        gaps.received("p1", stopped + 400, stopped + 5_000);
+        gaps.received("p0", stopped + 6_000, stopped + 6_100);
+        assertThat(gaps.recoveredEpochMs(stopped)).isEqualTo(stopped + 5_000);
         // the next broker
-        gaps.stopped(30_000);
-        assertThat(gaps.recoveredEpochMs()).isZero();
+        assertThat(gaps.recoveredEpochMs(stopped + 10_000)).isZero();
+    }
+
+    @Test
+    public void growsWithASourceThatHasMoreThanItsShare() throws Exception {
+        SourceGaps gaps = new SourceGaps(2, 10);
+        for (int i = 1; i <= 100; i++) {
+            gaps.received("p0", start, start + i);
+        }
+        Path file = Files.createTempFile("gaps", ".csv");
+        gaps.write(file);
+        assertThat(Files.readString(file).trim().split(" ")).hasSize(99);
+        Files.delete(file);
     }
 }

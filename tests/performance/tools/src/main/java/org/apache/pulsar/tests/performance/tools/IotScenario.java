@@ -1101,12 +1101,15 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         require(brokerRestarts == null || (topics.partitioned() || topics.scalable() != null
                         && !topics.scalable().autoScale())
                         && applications.drainCheckSeconds() != null && latestJoinSeconds == 0
-                        && Applications.SUBSCRIPTION_MODE.equals(applications.mode()) && !podRestarts.enabled()
+                        && Applications.SUBSCRIPTION_MODE.equals(applications.mode())
+                        && (topics.scalable() != null ? "queue".equals(applications.scalableConsumer())
+                        : "Shared".equals(applications.subscriptionType())) && !podRestarts.enabled()
                         && crash == null && !podPauses.enabled() && !behaviors.processingFailures().enabled()
                         && !behaviors.scheduledDelivery().enabled() && producer.transactions() == null
                         && batch == null,
                 "behaviors.brokerRestarts needs topics.partitions, or topics.scalable without autoScale,"
-                        + " and applications.drainCheckSeconds. It doesn't support applications.joinSeconds,"
+                        + " queue consumers or Shared subscriptions, and applications.drainCheckSeconds. It doesn't"
+                        + " support applications.joinSeconds,"
                         + " acknowledgmentBatch, other modes than subscription, gateways.producer.transactions or"
                         + " other behaviors");
         require(topics.namespaceBundles() == null || topics.namespaceBundles() >= 1,

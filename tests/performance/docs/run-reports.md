@@ -234,7 +234,7 @@ beside it, rendered with [commonmark-java](https://github.com/commonmark/commonm
 | `applications/<application>/pod-restarts.csv` | Each restarted pod: when its scheduled round was due, when it was closed, its index in the application, and how long closing it and opening it again took. Only with restarts |
 | `applications/<application>/delivery-gaps.csv`, `source-receipts.csv` | With `applications.deliveryGapMillis`, each time without a measured message from a topic, partition or segment, with the pods before and after it, and the first and the last measured message of each |
 | `applications/<application>/pod-crash.csv` | With `behaviors.podCrash`, when each topic, partition or segment that the crashed pod had delivered a message to another pod, and to the same one; empty for never |
-| `applications/<application>/source-gaps.csv` | With `behaviors.brokerRestarts`, for each partition or segment and second, the longest time without a new measured message that ended in it |
+| `applications/<application>/source-gaps.csv` | With `behaviors.brokerRestarts`, for each partition or segment, when the first measured message arrived and the milliseconds between those after it, redeliveries aside |
 | `applications/<application>/application-latency.hdr`, `.hgrm` | The application's end-to-end latency log, and its percentile distribution in milliseconds |
 | `applications/<application>/application-state.bin` | The application's next expected sequence number for each device |
 | `applications/<application>/ordering-violations.txt` | Samples of the ordering violations, with the message ID, topic, receiving thread, redelivery count and receipt time, and the receipts of the messages that came late (`recovered=`); empty in a valid run |

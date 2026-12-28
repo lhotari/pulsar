@@ -377,7 +377,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private final SourceGaps sourceGaps;
         // The broker's stop to wait for, or whose recovery to wait for
         private int brokerRestart;
-        private boolean brokerStopped;
+        private long brokerStoppedEpochMs;
         // When a late application's last pod was open; 0 before that, and for one that joined at the start
         private volatile long openedEpochMs;
         // With applications.deliveryGapMillis; null without it
@@ -413,7 +413,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             Integer deliveryGapMillis = scenario.applications().deliveryGapMillis();
             gaps = deliveryGapMillis != null ? new DeliveryGaps(deliveryGapMillis) : null;
             sourceGaps = scenario.behaviors().brokerRestarts() != null
-                    ? new SourceGaps(scenario.catchUpSources()) : null;
+                    ? new SourceGaps(scenario.catchUpSources(), scenario.measurementMessageCount()) : null;
             IotScenario.PodCrash crash = scenario.behaviors().podCrash();
             crashReceipts = crash != null && !crash.reconnect() ? new ReceiptGate() : null;
             restarts = new PodRestartLog(scenario.scheduledRestartRounds()
@@ -607,17 +607,14 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             if (sourceGaps == null) {
                 return;
             }
-            if (!brokerStopped) {
-                long stopped = BrokerRestartMarkers.stoppedEpochMs(coordinationDirectory, runId, brokerRestart);
-                if (stopped > 0) {
-                    sourceGaps.stopped(stopped);
-                    brokerStopped = true;
-                }
-            } else if (sourceGaps.recoveredEpochMs() > 0) {
-                BrokerRestartMarkers.markRecovered(coordinationDirectory, runId, brokerRestart, index,
-                        sourceGaps.recoveredEpochMs());
+            if (brokerStoppedEpochMs == 0) {
+                brokerStoppedEpochMs = BrokerRestartMarkers.stoppedEpochMs(coordinationDirectory, runId, brokerRestart);
+            }
+            long recovered = brokerStoppedEpochMs != 0 ? sourceGaps.recoveredEpochMs(brokerStoppedEpochMs) : 0;
+            if (recovered > 0) {
+                BrokerRestartMarkers.markRecovered(coordinationDirectory, runId, brokerRestart, index, recovered);
                 brokerRestart++;
-                brokerStopped = false;
+                brokerStoppedEpochMs = 0;
             }
         }
 

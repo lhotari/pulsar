@@ -795,7 +795,8 @@ public class PerformanceLauncher implements Callable<Integer> {
                 Set<String> sources = (layouts != null ? layouts.segmentNames() : partitionNames(iotScenario)).values()
                         .stream().flatMap(List::stream).collect(Collectors.toSet());
                 brokerRestarts = new BrokerRestarts(List.copyOf(cluster.getBrokers()), adminToken, iotScenario, sources,
-                        runOutput, coordinationDirectory, runId, PerformanceLauncher::status);
+                        BrokerRestarts.shutdownTimeoutMillis(clusterSettings), runOutput, coordinationDirectory, runId,
+                        PerformanceLauncher::status);
                 brokerRestarts.start();
             }
             startWorkload(producer, ".*CONTROL_READY.*", "The gateways", producerOutput.resolve(CONTAINER_LOG));
@@ -902,11 +903,12 @@ public class PerformanceLauncher implements Callable<Integer> {
                 // Taken, so that a failure below doesn't record them again
                 ScalableTopicLayouts recorded = layouts;
                 layouts = null;
-                if (metricsSource) {
+                // A restarted broker's counters begin anew, and those of what moved do too
+                if (metricsSource && restartSettings == null) {
                     writeMessagesPerPartition(cluster, recorded.segmentNames(), runOutput);
                 }
                 recorded.verifyUnchanged();
-            } else if (metricsSource && iotScenario.topics().partitioned()) {
+            } else if (metricsSource && restartSettings == null && iotScenario.topics().partitioned()) {
                 writeMessagesPerPartition(cluster, partitionNames(iotScenario), runOutput);
             }
             status("Every application has received every message; verifying the device sequences");
@@ -938,6 +940,10 @@ public class PerformanceLauncher implements Callable<Integer> {
         } catch (Exception e) {
             // Reported before the shutdown, which takes a while, so that the failure is the last thing on the console
             reportFailure(e);
+            if (brokerRestarts != null) {
+                // So that no broker stops while the layouts are recorded
+                shutDown("stopping the broker restarts", brokerRestarts::close);
+            }
             if (layouts != null) {
                 // The segments may explain the failure
                 try {
@@ -1291,11 +1297,7 @@ public class PerformanceLauncher implements Callable<Integer> {
                 offload.deletionLagMillis()));
     }
 
-    /**
-     * Creates the workload's topics as partitioned topics, before the workloads start, since a producer would create
-     * a non-partitioned topic.
-     */
-    // As with the topics, a cluster that a previous run left has it
+    /** Creates the topics' namespace. As with the topics, a cluster that a previous run left has it. */
     private static void createNamespace(PulsarCluster cluster, IotScenario scenario, String adminToken)
             throws PulsarClientException, PulsarAdminException {
         String namespace = scenario.topicNamespace();
@@ -1314,6 +1316,10 @@ public class PerformanceLauncher implements Callable<Integer> {
         status("Created the namespace " + namespace + " of " + bundles + " bundles");
     }
 
+    /**
+     * Creates the workload's topics as partitioned topics, before the workloads start, since a producer would create
+     * a non-partitioned topic.
+     */
     private static void createPartitionedTopics(PulsarCluster cluster, IotScenario scenario, String adminToken)
             throws PulsarClientException, PulsarAdminException {
         try (PulsarAdmin admin = JwtSettings.adminBuilder(cluster.getHttpServiceUrl(), adminToken)

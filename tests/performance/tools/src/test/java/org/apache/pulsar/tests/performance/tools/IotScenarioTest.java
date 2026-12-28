@@ -796,10 +796,17 @@ public class IotScenarioTest {
     public void restartsBrokersOfTopicsWithAFixedLayout() {
         Object[] valid = {"applications.drainCheckSeconds", 60, "measurement", Map.of("seconds", 240, "messages", 0),
                 "timeoutSeconds", 600, "behaviors.brokerRestarts", Map.of("startSeconds", 60, "intervalSeconds", 60)};
-        IotScenario restarts = scalable(valid);
+        IotScenario restarts = scalable(with(valid, "applications.scalableConsumer", "queue"));
         assertThat(restarts.behaviors().brokerRestarts()).isEqualTo(new IotScenario.BrokerRestarts(60, 60, 90));
         assertThat(restarts.awaitsMeasurementStart()).isTrue();
-        assertThat(partitioned(valid).topicNamespace()).isEqualTo("public/default");
+        assertThat(partitioned(with(valid, "applications.subscriptionType", "Shared")).topicNamespace())
+                .isEqualTo("public/default");
+        for (String unsupported : List.of("Failover", "Key_Shared")) {
+            assertThatThrownBy(() -> partitioned(with(valid, "applications.subscriptionType", unsupported)))
+                    .hasMessageContaining("queue consumers or Shared subscriptions");
+        }
+        assertThatThrownBy(() -> scalable(with(valid, "applications.scalableConsumer", "stream")))
+                .hasMessageContaining("queue consumers or Shared subscriptions");
         assertThatThrownBy(() -> scalable(with(valid, "behaviors.brokerRestarts",
                 Map.of("startSeconds", 240, "intervalSeconds", 60))))
                 .hasMessageContaining("startSeconds from 1 to before the measurement's end, 240 s");

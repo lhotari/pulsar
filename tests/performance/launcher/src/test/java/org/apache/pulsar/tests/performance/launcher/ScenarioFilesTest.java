@@ -336,6 +336,7 @@ public class ScenarioFilesTest {
             BrokerRestarts.requireSupported(restarts,
                     ClusterSettings.read(loader.mapper(), resolved.path("cluster")), false);
             assertThat(workload.topicNamespace()).as(scenario).isEqualTo("public/broker-restarts");
+            assertThat(workload.podsPerApplication()).as(scenario).isEqualTo(4);
             assertThat(workload.topics().namespaceBundles()).as(scenario).isEqualTo(128);
             assertThat(workload.backlogCheckSeconds()).as(scenario).isEqualTo(60);
         }

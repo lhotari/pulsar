@@ -30,6 +30,8 @@ cluster:
       PULSAR_MEM: -Xms2g -Xmx2g -XX:MaxDirectMemorySize=1g -XX:+UseTransparentHugePages -XX:+AlwaysPreTouch
       # So that only the restarts move bundles
       loadBalancerSheddingEnabled: "false"
+      # The default, set so that both sides keep it: another one hands bundles over differently when a broker stops
+      loadManagerClassName: org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerImpl
 workloads:
   iotTelemetry:
     rate: 10000
@@ -43,6 +45,7 @@ workloads:
       partitions: 64
     applications:
       count: 4
+      podsPerApplication: 4
       # The pods stay open until every subscription is without a backlog, so that a message that is delivered again
       # late counts, and one that is never acknowledged fails the run
       drainCheckSeconds: 60

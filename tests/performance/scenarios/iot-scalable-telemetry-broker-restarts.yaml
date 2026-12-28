@@ -16,10 +16,10 @@
 # under the License.
 
 # A rolling upgrade of the brokers under telemetry on scalable topics: 10,000 msg/s to three topics of 64 segments, read
-# by 4 applications of 20 pods with queue consumers, while each of the two brokers is stopped once and started again.
+# by 4 applications of 4 pods with queue consumers, while each of the two brokers is stopped once and started again.
 # The segments of the stopped broker move to the other one, and so do the controllers of the topics that it had. It
-# measures how long a segment delivers nothing, and checks that no message is lost, stored twice or stays unacknowledged.
-# The topics keep their layout.
+# measures how long a segment delivers nothing, and checks that no message is lost or stays unacknowledged. The topics
+# keep their layout.
 extends: iot-scalable-telemetry-broker-restarts-control.yaml
 workloads:
   iotTelemetry:
