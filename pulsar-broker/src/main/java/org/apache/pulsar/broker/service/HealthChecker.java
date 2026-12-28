@@ -22,13 +22,13 @@ import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -98,9 +98,10 @@ public class HealthChecker implements AutoCloseable{
      */
     private final ScheduledExecutorProvider scheduledExecutorProvider;
     /**
-     * Set of pending health check operations.
+     * Set of pending health check operations. A concurrent set instead of a lock, since the health check executor
+     * changes it while close() waits for that executor.
      */
-    private final Set<CompletableFuture<Void>> pendingFutures = new HashSet<>();
+    private final Set<CompletableFuture<Void>> pendingFutures = ConcurrentHashMap.newKeySet();
 
     /**
      * Executor for health check operations.
@@ -190,11 +191,11 @@ public class HealthChecker implements AutoCloseable{
         }
     }
 
-    private synchronized void addToPending(CompletableFuture<Void> resultFuture) {
+    private void addToPending(CompletableFuture<Void> resultFuture) {
         pendingFutures.add(resultFuture);
     }
 
-    private synchronized void removeFromPending(CompletableFuture<Void> resultFuture) {
+    private void removeFromPending(CompletableFuture<Void> resultFuture) {
         pendingFutures.remove(resultFuture);
     }
 
