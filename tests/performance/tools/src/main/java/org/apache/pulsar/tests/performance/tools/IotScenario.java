@@ -987,14 +987,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         + " characters, and doesn't support topics.partitions,"
                         + " applications.mode compactedReaders, applications.joinSeconds or"
                         + " behaviors.processingFailures");
-        // The launcher prepares a join with each topic's stats, which a partitioned topic keeps per partition, and a
-        // late application's catch-up counts the topics that it receives from, which are the partitions
+        // The launcher prepares a join with each topic's stats, which a partitioned topic keeps per partition
         require(!topics.partitioned() || !applications.unloadBeforeJoin()
-                        && applications.joinSeconds().stream().allMatch(seconds -> seconds == null || seconds == 0)
                         && applications.skipMessages().stream().allMatch(skipped -> skipped == null || skipped == 0)
                         && applications.resetToMillis().stream().allMatch(resetTo -> resetTo == null || resetTo == -1),
-                "topics.partitions doesn't support applications.joinSeconds, skipMessages, unloadBeforeJoin or"
-                        + " resetToMillis");
+                "topics.partitions doesn't support applications.skipMessages, unloadBeforeJoin or resetToMillis");
         require(producer.chunkMaxMessageSizeBytes() == null
                         || producer.chunkMaxMessageSizeBytes() >= 1024 && !producer.batchingEnabled(),
                 "gateways.producer.chunkMaxMessageSizeBytes must be at least 1024, and needs batchingEnabled: false");
@@ -1267,6 +1264,18 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
     /** Whether the applications count from the measurement's start, which the gateways then tell them. */
     boolean awaitsMeasurementStart() {
         return hasLateApplications() || behaviors.podRestarts().scheduled() || behaviors.podCrash() != null;
+    }
+
+    /**
+     * How many topics have to deliver a recent message for an application to have caught up, each partition or segment
+     * counted.
+     */
+    int catchUpSources() {
+        if (!scalable()) {
+            // A message's topic is its partition
+            return topics.count() * Math.max(1, topics.partitions());
+        }
+        return topics.count() * topics.scalable().initialSegments();
     }
 
     /** With scheduled restarts, how many times each application restarts pods. */

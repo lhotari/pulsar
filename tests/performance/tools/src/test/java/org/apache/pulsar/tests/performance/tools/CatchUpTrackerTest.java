@@ -61,4 +61,21 @@ public class CatchUpTrackerTest {
         tracker.received("t0", 1_000, 1_010, () -> 1);
         assertThat(tracker.caughtUpEpochMs()).isZero();
     }
+
+    @Test
+    public void countsThePartitionsThatCaughtUp() {
+        CatchUpTracker tracker = new CatchUpTracker(3, 1_000);
+        tracker.joined(20_000);
+        assertThat(tracker.firstCaughtUpEpochMs()).isZero();
+        tracker.received("t0-partition-0", 21_900, 22_000, () -> 1);
+        tracker.received("t0-partition-0", 22_900, 23_000, () -> 2);
+        tracker.received("t0-partition-2", 21_400, 21_500, () -> 3);
+        assertThat(tracker.caughtUpTopics()).isEqualTo(2);
+        assertThat(tracker.topics()).isEqualTo(3);
+        assertThat(tracker.firstCaughtUpEpochMs()).isEqualTo(21_500);
+        // one partition is still behind
+        assertThat(tracker.caughtUpEpochMs()).isZero();
+        tracker.received("t0-partition-1", 29_500, 30_000, () -> 4);
+        assertThat(tracker.caughtUpEpochMs()).isEqualTo(30_000);
+    }
 }

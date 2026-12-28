@@ -399,7 +399,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     scenario.keepsDeviceOrder());
             // Unknown until the launcher has reset the subscription, which it tells with the prepared join
             expectedMessages = scenario.resetToMillis(index) >= 0 ? -1 : scenario.expectedMessageCount(index);
-            catchUp = new CatchUpTracker(scenario.topicCount(), scenario.applications().caughtUpLatencyMillis());
+            catchUp = new CatchUpTracker(scenario.catchUpSources(),
+                    scenario.applications().caughtUpLatencyMillis());
             pods = new ArrayList<>(scenario.podsPerApplication());
             Integer deliveryGapMillis = scenario.applications().deliveryGapMillis();
             gaps = deliveryGapMillis != null ? new DeliveryGaps(deliveryGapMillis) : null;
@@ -748,6 +749,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + lastMeasurementReceiptEpochMs.get() + ",\n"
                     + "  \"joinSeconds\": " + scenario.joinSeconds(index) + ",\n"
                     + "  \"joinEpochMs\": " + catchUp.joinEpochMs() + ",\n"
+                    + "  \"catchUpTopics\": " + catchUp.topics() + ",\n"
+                    + "  \"caughtUpTopics\": " + catchUp.caughtUpTopics() + ",\n"
+                    + "  \"firstCaughtUpEpochMs\": " + catchUp.firstCaughtUpEpochMs() + ",\n"
                     + "  \"caughtUpLatencyMillis\": " + catchUp.thresholdMillis() + ",\n"
                     + "  \"caughtUpEpochMs\": " + catchUp.caughtUpEpochMs() + ",\n"
                     + "  \"messagesWhenCaughtUp\": " + catchUp.messagesWhenCaughtUp() + ",\n"
