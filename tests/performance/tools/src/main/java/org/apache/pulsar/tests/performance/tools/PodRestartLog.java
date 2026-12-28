@@ -32,7 +32,7 @@ import java.util.concurrent.TimeUnit;
 final class PodRestartLog {
     static final String FILE_NAME = "pod-restarts.csv";
 
-    private record Restart(long startEpochMs, int podIndex, long closeMillis, long openMillis) {
+    private record Restart(long scheduledEpochMs, long startEpochMs, int podIndex, long closeMillis, long openMillis) {
     }
 
     private final int scheduled;
@@ -46,11 +46,16 @@ final class PodRestartLog {
         this.scheduled = scheduled;
     }
 
-    /** Records a pod that is open again. */
-    void restarted(long startEpochMs, int podIndex, long closeNanos, long openNanos) {
+    /**
+     * Records a pod that is open again.
+     *
+     * @param scheduledEpochMs when its round was due, which its pods restart in one after the other; the start without
+     *                         a schedule
+     */
+    void restarted(long scheduledEpochMs, long startEpochMs, int podIndex, long closeNanos, long openNanos) {
         synchronized (restarts) {
-            restarts.add(new Restart(startEpochMs, podIndex, TimeUnit.NANOSECONDS.toMillis(closeNanos),
-                    TimeUnit.NANOSECONDS.toMillis(openNanos)));
+            restarts.add(new Restart(scheduledEpochMs, startEpochMs, podIndex,
+                    TimeUnit.NANOSECONDS.toMillis(closeNanos), TimeUnit.NANOSECONDS.toMillis(openNanos)));
         }
     }
 
@@ -64,6 +69,8 @@ final class PodRestartLog {
     String toJson() {
         synchronized (restarts) {
             return "{\"restarted\": " + restarts.size() + ", \"scheduled\": " + scheduled
+                    + ", \"maxLateMillis\": " + restarts.stream()
+                    .mapToLong(restart -> restart.startEpochMs() - restart.scheduledEpochMs()).max().orElse(0)
                     + ", \"maxCloseMillis\": " + restarts.stream().mapToLong(Restart::closeMillis).max().orElse(0)
                     + ", \"maxOpenMillis\": " + restarts.stream().mapToLong(Restart::openMillis).max().orElse(0) + "}";
         }
@@ -71,13 +78,13 @@ final class PodRestartLog {
 
     /** Writes a line for each restarted pod, or no file without any. */
     void write(Path path) throws IOException {
-        List<String> lines = new ArrayList<>(List.of("start_epoch_ms,pod,close_ms,open_ms"));
+        List<String> lines = new ArrayList<>(List.of("scheduled_epoch_ms,start_epoch_ms,pod,close_ms,open_ms"));
         synchronized (restarts) {
             if (restarts.isEmpty()) {
                 return;
             }
-            restarts.forEach(restart -> lines.add(restart.startEpochMs() + "," + restart.podIndex() + ","
-                    + restart.closeMillis() + "," + restart.openMillis()));
+            restarts.forEach(restart -> lines.add(restart.scheduledEpochMs() + "," + restart.startEpochMs() + ","
+                    + restart.podIndex() + "," + restart.closeMillis() + "," + restart.openMillis()));
         }
         Files.write(path, lines);
     }

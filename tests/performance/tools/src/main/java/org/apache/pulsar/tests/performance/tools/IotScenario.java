@@ -339,13 +339,16 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *                          run fails after it. Null for no check: each application then closes its pods as soon
      *                          as it has received every message, so that later duplicates and messages that stay
      *                          unacknowledged go unnoticed
+     * @param failOnRepublishedDuplicates whether a message that the broker persisted twice fails the run, rather than
+     *                                    only being reported
      */
     public record Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
                                Map<String, String> env, List<Integer> joinSeconds, Integer caughtUpLatencyMillis,
                                List<Long> skipMessages, boolean unloadBeforeJoin, List<Long> resetToMillis,
                                String subscriptionType, String mode, Integer clientCount, String acknowledgment,
                                String scalableConsumer, Integer receiveThreads,
-                               AcknowledgmentBatch acknowledgmentBatch, Integer drainCheckSeconds) {
+                               AcknowledgmentBatch acknowledgmentBatch, Integer drainCheckSeconds,
+                               boolean failOnRepublishedDuplicates) {
         /** The default of {@code caughtUpLatencyMillis}. */
         public static final int DEFAULT_CAUGHT_UP_LATENCY_MILLIS = 1000;
         /** The subscription types that the applications support. */
@@ -398,7 +401,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                             String scalableConsumer, Integer receiveThreads) {
             this(count, podsPerApplication, subscriptionPrefix, client, env, joinSeconds, caughtUpLatencyMillis,
                     skipMessages, unloadBeforeJoin, resetToMillis, subscriptionType, mode, clientCount,
-                    acknowledgment, scalableConsumer, receiveThreads, null, null);
+                    acknowledgment, scalableConsumer, receiveThreads, null, null, false);
         }
 
         public Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
@@ -846,10 +849,15 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         }
         require(applications.drainCheckSeconds() == null || applications.drainCheckSeconds() >= 1 && batch == null
                         && Applications.SUBSCRIPTION_MODE.equals(applications.mode())
-                        && !behaviors.processingFailures().enabled(),
+                        && !behaviors.processingFailures().enabled() && !topics.subscribedByPattern(),
                 "applications.drainCheckSeconds must be at least 1, needs applications.mode subscription, and doesn't"
-                        + " support behaviors.processingFailures or applications.acknowledgmentBatch, which has a check"
-                        + " of its own");
+                        + " support topics.subscription pattern, behaviors.processingFailures or"
+                        + " applications.acknowledgmentBatch, which has a check of its own");
+        require(!applications.failOnRepublishedDuplicates()
+                        || Applications.SUBSCRIPTION_MODE.equals(applications.mode())
+                        && !behaviors.processingFailures().enabled(),
+                "applications.failOnRepublishedDuplicates needs applications.mode subscription, and doesn't support"
+                        + " behaviors.processingFailures, whose retry topic publishes a message again");
         if (topics.scalable() != null) {
             require(gateways.clientCount() != null && applications.clientCount() != null,
                     "topics.scalable needs gateways.clientCount and applications.clientCount, since the V5 clients"
@@ -1014,6 +1022,9 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                 "behaviors.podRestarts.startSeconds needs intervalSeconds and fraction, a rate, applications.mode"
                         + " subscription, and a time from the latest of applications.joinSeconds to before the"
                         + " measurement's end, " + plannedSeconds(measurement, rate) + " s");
+        require(!podRestarts.scheduled() || applications.resetToMillis().isEmpty(),
+                "behaviors.podRestarts.startSeconds doesn't support applications.resetToMillis, with which the"
+                        + " applications join after the gateways have finished");
         require(podPauses.intervalSeconds() >= 0 && podPauses.fraction() >= 0 && podPauses.fraction() <= 1
                         && podPauses.pauseMillis() >= 0,
                 "behaviors.podPauses.intervalSeconds and pauseMillis must not be negative, and fraction must be from 0"
@@ -1229,12 +1240,17 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                 (long) restarts.intervalSeconds()) : 0;
     }
 
-    // How long the measurement takes at the rate, in whole seconds; 0 when it isn't known without one
+    /** How long the measurement takes at the rate, in seconds, rounded up; 0 without a rate. */
+    long plannedMeasurementSeconds() {
+        return plannedSeconds(measurement, rate);
+    }
+
+    // How long the measurement takes at the rate, in seconds, rounded up; 0 when it isn't known without one
     private static long plannedSeconds(Measurement measurement, int rate) {
         if (rate == 0) {
             return 0;
         }
-        return measurement.messages() > 0 ? measurement.messages() / rate : measurement.seconds();
+        return measurement.messages() > 0 ? Math.ceilDiv(measurement.messages(), rate) : measurement.seconds();
     }
 
     /**

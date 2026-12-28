@@ -25,6 +25,8 @@ workloads:
       # The pods stay open until every subscription is without a backlog, so that a message that is delivered again
       # late counts, and one that is never acknowledged fails the run
       drainCheckSeconds: 60
+      # A restart has a message delivered again, but nothing here may have it stored twice
+      failOnRepublishedDuplicates: true
     behaviors:
       # Each application closes 2 of its 20 pods, one after the other, and opens them again, 15, 45, 75 and 105 s into
       # the measurement: the same pods at the same times in both scenarios

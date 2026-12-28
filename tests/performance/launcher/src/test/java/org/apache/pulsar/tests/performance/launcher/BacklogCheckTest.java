@@ -25,6 +25,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -91,15 +92,15 @@ public class BacklogCheckTest {
         when(scenario.scalable()).thenReturn(false);
         when(scenario.statsTopicNames()).thenReturn(List.of("persistent://public/default/iot-0-partition-0",
                 "persistent://public/default/iot-0-partition-1"));
-        when(topics.getStatsAsync("persistent://public/default/iot-0-partition-0"))
+        when(topics.getStatsAsync(eq("persistent://public/default/iot-0-partition-0"), any()))
                 .thenReturn(completedFuture(topicStats(DRAINED)));
-        when(topics.getStatsAsync("persistent://public/default/iot-0-partition-1"))
+        when(topics.getStatsAsync(eq("persistent://public/default/iot-0-partition-1"), any()))
                 .thenReturn(completedFuture(topicStats(Map.of("app-0", 0L, "app-1", 5L))),
                         completedFuture(topicStats(DRAINED)));
         check.awaitDrained(10_000);
         assertThat(statuses).singleElement().asString().contains("any of the 2 segment(s)");
 
-        when(topics.getStatsAsync("persistent://public/default/iot-0-partition-1"))
+        when(topics.getStatsAsync(eq("persistent://public/default/iot-0-partition-1"), any()))
                 .thenReturn(completedFuture(topicStats(Map.of("app-0", 0L, "app-1", 5L))));
         assertThatThrownBy(() -> check.awaitDrained(300))
                 .hasMessageContaining("persistent://public/default/iot-0-partition-1: app-1 has 5");
@@ -112,6 +113,33 @@ public class BacklogCheckTest {
         assertThatThrownBy(() -> check.awaitDrained(300)).hasMessageContaining("have committed every message");
         when(applications.acknowledgmentBatch()).thenReturn(null);
         assertThatThrownBy(() -> check.awaitDrained(300)).hasMessageContaining("have received every message");
+    }
+
+    @Test
+    public void waitsForTheUnacknowledgedMessagesOfSharedSegments() throws Exception {
+        SegmentTopicStats unacked = stats(DRAINED);
+        unacked.getSubscriptions().get("app-1").setType("Shared");
+        unacked.getSubscriptions().get("app-1").setUnackedMessages(4);
+        // which isn't counted for a consumer that has the segment alone
+        unacked.getSubscriptions().get("app-0").setUnackedMessages(9);
+        when(scalableTopics.getSegmentStatsAsync(anyString(), anyLong())).thenReturn(completedFuture(unacked));
+        // a check of the commits only takes the backlog
+        check.awaitDrained(300);
+        when(applications.acknowledgmentBatch()).thenReturn(null);
+        assertThatThrownBy(() -> check.awaitDrained(300))
+                .hasMessageContaining("segment 0: app-1 has 4 unacknowledged;");
+    }
+
+    @Test
+    public void asksAgainForTheSegments() throws Exception {
+        ScalableTopicMetadata metadata = scalableTopics.getMetadataAsync(TOPIC).get();
+        when(scalableTopics.getMetadataAsync(TOPIC)).thenReturn(failedFuture(new PulsarAdminException("unavailable")))
+                .thenReturn(completedFuture(metadata));
+        when(scalableTopics.getSegmentStatsAsync(anyString(), anyLong())).thenReturn(completedFuture(stats(DRAINED)));
+        check.awaitDrained(10_000);
+        when(scalableTopics.getMetadataAsync(TOPIC))
+                .thenReturn(failedFuture(new PulsarAdminException("unavailable")));
+        assertThatThrownBy(() -> check.awaitDrained(300)).hasMessageContaining("aren't known: unavailable");
     }
 
     private static TopicStatsImpl topicStats(Map<String, Long> backlogs) {

@@ -754,6 +754,26 @@ public class IotScenarioTest {
     }
 
     @Test
+    public void schedulesTheRestartsInAFractionalMeasurement() {
+        // 45.5 s
+        Object[] settings = {"rate", 100, "measurement", Map.of("messages", 4_550, "seconds", 1),
+                "timeoutSeconds", 600};
+        assertThat(scalable(with(settings, "behaviors.podRestarts",
+                Map.of("startSeconds", 15, "intervalSeconds", 30, "fraction", 0.5))).scheduledRestartRounds())
+                .isEqualTo(2);
+        assertThat(scalable(with(settings, "behaviors.podRestarts",
+                Map.of("startSeconds", 45, "intervalSeconds", 30, "fraction", 0.5))).scheduledRestartRounds())
+                .isEqualTo(1);
+    }
+
+    @Test
+    public void failsOnRepublishedDuplicatesOnlyWhenAskedTo() {
+        assertThat(scalable().applications().failOnRepublishedDuplicates()).isFalse();
+        assertThat(scalable("applications.failOnRepublishedDuplicates", true).applications()
+                .failOnRepublishedDuplicates()).isTrue();
+    }
+
+    @Test
     public void checksTheBacklogWithBatchesOrADrainCheck() {
         assertThat(scalable().backlogCheckSeconds()).isNull();
         assertThat(scalable("applications.drainCheckSeconds", 30).backlogCheckSeconds()).isEqualTo(30);

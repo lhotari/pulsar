@@ -34,6 +34,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import org.apache.pulsar.client.admin.GetStatsOptions;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.tests.performance.tools.BacklogCheckMarkers;
 import org.apache.pulsar.tests.performance.tools.IotScenario;
@@ -43,13 +44,17 @@ import org.apache.pulsar.tests.performance.tools.IotScenario;
  * applied the applications' acknowledgments: once every message is committed, or received, and while the consumers are
  * still open, the backlog of every subscription on every segment, partition or topic has to reach 0. It asks for the
  * stats of each segment and partition, since those of a whole topic leave out one whose stats are missing. No message
- * is published any more, so a segment without a backlog keeps none.
+ * is published any more, so a segment without a backlog keeps none. With {@code drainCheckSeconds}, a subscription
+ * whose consumers share a segment must have no unacknowledged message either, which the brokers count separately.
  *
  * <p>It can't see an acknowledgment that was lost when a later cumulative one covers its messages. The backlog is what
  * the brokers report, from what they hold in memory: a backlog of 0 doesn't prove that the acknowledgments are stored.
  */
 final class BacklogCheck implements AutoCloseable {
     private static final long POLL_INTERVAL_MILLIS = 200;
+    // With the precise backlog, which the stats of a segment don't offer
+    private static final GetStatsOptions STATS_OPTIONS = GetStatsOptions.builder().getPreciseBacklog(true)
+            .excludePublishers(true).excludeConsumers(true).build();
 
     /** A segment of a scalable topic, or a partition or topic that isn't scalable, without a segment ID. */
     private record Segment(String topic, Long segmentId) {
@@ -59,7 +64,11 @@ final class BacklogCheck implements AutoCloseable {
     }
 
     /** A subscription's state on a segment. */
-    private record Subscription(String type, long backlog) {
+    private record Subscription(String type, long backlog, long unackedMessages) {
+        // The broker counts the unacknowledged messages apart from the backlog, for these types
+        boolean countsUnacked() {
+            return "Shared".equals(type) || "Key_Shared".equals(type);
+        }
     }
 
     private final PulsarAdmin admin;
@@ -179,18 +188,22 @@ final class BacklogCheck implements AutoCloseable {
     }
 
     private Set<Long> segments(String topic, long deadline, long timeoutMillis) throws Exception {
-        try {
-            if (deadline - System.nanoTime() > 0) {
+        String answer = "no answer";
+        while (deadline - System.nanoTime() > 0) {
+            try {
                 return await(admin.scalableTopics().getMetadataAsync(topic), deadline).getSegments().keySet();
+            } catch (ExecutionException e) {
+                // Asked again, as for the stats
+                answer = e.getCause().getMessage();
+                TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(POLL_INTERVAL_MILLIS),
+                        deadline - System.nanoTime()));
+            } catch (TimeoutException e) {
+                break;
             }
-        } catch (ExecutionException e) {
-            throw e.getCause() instanceof Exception cause ? cause : e;
-        } catch (TimeoutException e) {
-            // fails below
         }
         throw new IllegalStateException(String.format(Locale.ROOT, "The applications have %s every message, but"
-                + " after %d s, the segments of %s to check for a backlog aren't known", finished(),
-                timeoutMillis / 1000, topic));
+                + " after %d s, the segments of %s to check for a backlog aren't known: %s", finished(),
+                timeoutMillis / 1000, topic, answer));
     }
 
     // What the applications have done with every message when the check begins
@@ -201,15 +214,17 @@ final class BacklogCheck implements AutoCloseable {
     private CompletableFuture<Map<String, Subscription>> subscriptions(Segment segment) {
         Map<String, Subscription> states = new LinkedHashMap<>();
         if (segment.segmentId() == null) {
-            return admin.topics().getStatsAsync(segment.topic()).thenApply(stats -> {
+            return admin.topics().getStatsAsync(segment.topic(), STATS_OPTIONS).thenApply(stats -> {
                 stats.getSubscriptions().forEach((name, subscription) -> states.put(name,
-                        new Subscription(subscription.getType(), subscription.getMsgBacklog())));
+                        new Subscription(subscription.getType(), subscription.getMsgBacklog(),
+                                subscription.getUnackedMessages())));
                 return states;
             });
         }
         return admin.scalableTopics().getSegmentStatsAsync(segment.topic(), segment.segmentId()).thenApply(stats -> {
             stats.getSubscriptions().forEach((name, subscription) -> states.put(name,
-                    new Subscription(subscription.getType(), subscription.getMsgBacklog())));
+                    new Subscription(subscription.getType(), subscription.getMsgBacklog(),
+                            subscription.getUnackedMessages())));
             return states;
         });
     }
@@ -240,6 +255,9 @@ final class BacklogCheck implements AutoCloseable {
                 left.add(subscription + " is missing");
             } else if (state.backlog() != 0) {
                 left.add(subscription + " has " + state.backlog());
+            } else if (scenario.applications().acknowledgmentBatch() == null && state.countsUnacked()
+                    && state.unackedMessages() != 0) {
+                left.add(subscription + " has " + state.unackedMessages() + " unacknowledged");
             } else {
                 types.add(String.valueOf(state.type()));
             }

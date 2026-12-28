@@ -29,17 +29,19 @@ public class PodRestartLogTest {
     public void isCompleteWithEveryScheduledRestart() throws Exception {
         PodRestartLog restarts = new PodRestartLog(2);
         assertThat(restarts.complete()).isFalse();
-        restarts.restarted(1_000, 3, TimeUnit.MILLISECONDS.toNanos(20), TimeUnit.MILLISECONDS.toNanos(70));
+        restarts.restarted(1_000, 1_000, 3, TimeUnit.MILLISECONDS.toNanos(20), TimeUnit.MILLISECONDS.toNanos(70));
         assertThat(restarts.complete()).isFalse();
-        restarts.restarted(2_000, 0, TimeUnit.MILLISECONDS.toNanos(40), TimeUnit.MILLISECONDS.toNanos(50));
+        restarts.restarted(1_970, 2_000, 0, TimeUnit.MILLISECONDS.toNanos(40), TimeUnit.MILLISECONDS.toNanos(50));
         assertThat(restarts.complete()).isTrue();
         assertThat(restarts.toJson()).isEqualTo(
-                "{\"restarted\": 2, \"scheduled\": 2, \"maxCloseMillis\": 40, \"maxOpenMillis\": 70}");
+                "{\"restarted\": 2, \"scheduled\": 2, \"maxLateMillis\": 30, \"maxCloseMillis\": 40,"
+                        + " \"maxOpenMillis\": 70}");
 
         Path directory = Files.createTempDirectory("restarts");
         Path file = directory.resolve(PodRestartLog.FILE_NAME);
         restarts.write(file);
-        assertThat(file).hasContent("start_epoch_ms,pod,close_ms,open_ms\n1000,3,20,70\n2000,0,40,50\n");
+        assertThat(file).hasContent("scheduled_epoch_ms,start_epoch_ms,pod,close_ms,open_ms\n"
+                + "1000,1000,3,20,70\n1970,2000,0,40,50\n");
         Files.delete(file);
         Files.delete(directory);
     }

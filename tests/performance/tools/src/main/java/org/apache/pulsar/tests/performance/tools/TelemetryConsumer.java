@@ -594,9 +594,12 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             return true;
         }
 
-        /** Whether every message was received, and with acknowledgmentBatch committed by the deadline. */
+        /** Whether every message was received by the deadline, and with acknowledgmentBatch committed. */
         boolean committedEveryMessageBy(long deadlineNanos) throws IOException {
-            return receivedEveryMessage()
+            long deadlineEpochMs = System.currentTimeMillis()
+                    + TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            // The scheduled restarts are over with the measurement, or fail
+            return receivedEveryMessage() && lastMeasurementReceiptEpochMs.get() <= deadlineEpochMs
                     && (batches == null || batches.committedBy(expectedMessages, deadlineNanos));
         }
 
@@ -672,8 +675,19 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             // with skipped messages, the count tells a lost message from a skipped one
             return summary.valid() && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
                     && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
-                    && earlyDeliveries.get() == 0 && restarts.complete() && committedOnce(summary)
+                    && earlyDeliveries.get() == 0 && persistedOnce(summary) && restarts.complete()
+                    && committedOnce(summary)
                     && (transactionalDelivery == null || transactionalDelivery.valid(index, summary));
+        }
+
+        // With failOnRepublishedDuplicates, whether no message is known to be in the topic twice
+        private boolean persistedOnce(DeviceSequenceTracker.Summary summary) {
+            if (!scenario.applications().failOnRepublishedDuplicates() || summary.republishedDuplicates() == 0) {
+                return true;
+            }
+            System.out.println(String.format(Locale.ROOT, "Application %d received %,d message(s) that the broker"
+                    + " persisted twice", index, summary.republishedDuplicates()));
+            return false;
         }
 
         // With acknowledgmentBatch, whether each message was committed, once: a duplicate would be in two batches
@@ -815,6 +829,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                             });
                 }
             }
+            restarts.write(output.resolve(PodRestartLog.FILE_NAME));
             List<Long> startUps;
             synchronized (podStartUpMillis) {
                 startUps = new ArrayList<>(podStartUpMillis);
@@ -832,6 +847,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + ",\n"
                     + "  \"staleDevices\": " + stale + ",\n"
                     + "  \"podStartUpMillis\": " + startUps + ",\n"
+                    + "  \"podRestarts\": " + restarts.toJson() + ",\n"
                     + "  \"firstMeasurementMessageReceivedEpochMs\": "
                     + firstMeasurementReceiptEpochMs.get() + ",\n"
                     + "  \"lastMeasurementMessageReceivedEpochMs\": "
@@ -1230,14 +1246,16 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
         }
 
-        private void restartPod(PodClients clients, int podIndex) throws Exception {
+        // scheduledEpochMs is -1 without a schedule
+        private void restartPod(PodClients clients, int podIndex, long scheduledEpochMs) throws Exception {
             synchronized (pods) {
                 long startEpochMs = System.currentTimeMillis();
                 long started = System.nanoTime();
                 pods.get(podIndex).close();
                 long closed = System.nanoTime();
                 pods.set(podIndex, createPod(clients, podIndex, true));
-                restarts.restarted(startEpochMs, podIndex, closed - started, System.nanoTime() - closed);
+                restarts.restarted(scheduledEpochMs >= 0 ? scheduledEpochMs : startEpochMs, startEpochMs, podIndex,
+                        closed - started, System.nanoTime() - closed);
             }
         }
 
@@ -1250,8 +1268,12 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             List<Integer> podIndexes = new ArrayList<>(IntStream.range(0, scenario.podsPerApplication()).boxed()
                     .toList());
             for (int round = 0; round < scenario.scheduledRestartRounds(); round++) {
-                long waitMillis = measurementStart + TimeUnit.SECONDS.toMillis(settings.startSeconds()
-                        + (long) round * settings.intervalSeconds()) - System.currentTimeMillis();
+                long dueSeconds = settings.startSeconds() + (long) round * settings.intervalSeconds();
+                long due = measurementStart + TimeUnit.SECONDS.toMillis(dueSeconds);
+                // A restart in the next round's time, or after the load, isn't the one that the scenario describes
+                long end = measurementStart + TimeUnit.SECONDS.toMillis(Math.min(
+                        dueSeconds + settings.intervalSeconds(), scenario.plannedMeasurementSeconds()));
+                long waitMillis = due - System.currentTimeMillis();
                 if (waitMillis > 0) {
                     Thread.sleep(waitMillis);
                 }
@@ -1260,7 +1282,13 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     if (stopping.get()) {
                         return;
                     }
-                    restartPod(clients, podIndex);
+                    long now = System.currentTimeMillis();
+                    if (now >= end) {
+                        throw new IllegalStateException(String.format(Locale.ROOT, "Application %d is too late to"
+                                + " restart pod %d: the restart was due %d s into the measurement, %.1f s ago", index,
+                                podIndex, dueSeconds, (now - due) / 1000.0));
+                    }
+                    restartPod(clients, podIndex, due);
                 }
             }
         }
@@ -1294,7 +1322,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     }
                     for (int i = 0; i < restartCount && !stopping.get() && !restartsFinished; i++) {
                         synchronized (pods) {
-                            restartPod(clients, ThreadLocalRandom.current().nextInt(pods.size()));
+                            restartPod(clients, ThreadLocalRandom.current().nextInt(pods.size()), -1);
                         }
                     }
                 } catch (InterruptedException interrupted) {

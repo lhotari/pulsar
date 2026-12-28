@@ -888,16 +888,19 @@ public final class RunReport {
         report.append("\n## Pod restarts\n\nThe applications closed some of their pods' consumers and opened them"
                 + " again. A message that a pod had received but whose acknowledgment the broker didn't have yet is"
                 + " delivered again, so duplicates are expected here. The times are those of the client's calls, not"
-                + " of the other pods taking over; `pod-restarts.csv` of each application has every restart.\n\n"
-                + "| Application | Restarted pods | Scheduled | Longest close | Longest open |\n"
-                + "|---|---:|---:|---:|---:|\n");
+                + " of the other pods taking over. The pods of a scheduled round restart one after the other;"
+                + " `pod-restarts.csv` of each application has every restart.\n\n"
+                + "| Application | Restarted pods | Scheduled | Latest after its time | Longest close"
+                + " | Longest open |\n"
+                + "|---|---:|---:|---:|---:|---:|\n");
         for (JsonNode consumer : restarted) {
             JsonNode restarts = consumer.path("podRestarts");
             long scheduled = restarts.path("scheduled").asLong();
-            report.append(String.format(Locale.ROOT, "| %s | %,d | %s | %,d ms | %,d ms |%n",
+            report.append(String.format(Locale.ROOT, "| %s | %,d | %s | %s | %,d ms | %,d ms |%n",
                     applicationName(workload, consumer.path("applicationIndex").asInt()),
                     restarts.path("restarted").asLong(),
                     scheduled > 0 ? String.format(Locale.ROOT, "%,d", scheduled) : "–",
+                    scheduled > 0 ? String.format(Locale.ROOT, "%,d ms", restarts.path("maxLateMillis").asLong()) : "–",
                     restarts.path("maxCloseMillis").asLong(), restarts.path("maxOpenMillis").asLong()));
         }
     }

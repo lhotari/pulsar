@@ -292,6 +292,7 @@ workloads:
       skipMessages: []         # not set in the base file: the messages of each topic each late application skips
       unloadBeforeJoin: false  # not set in the base file: unload the topics before the late applications join
       resetToMillis: []        # not set in the base file: the publish time each late application resets to, in ms
+      # failOnRepublishedDuplicates: true  # fail the run when a message was persisted twice
       # drainCheckSeconds: 60  # keep the pods open until no subscription has a backlog, at most this long
     behaviors:
       podRestarts:             # each application restarts this fraction of its pods every intervalSeconds
@@ -389,19 +390,25 @@ processing failures, scheduled delivery, `joinSeconds`, the join preparation or 
 `startSeconds`, each application restarts random pods every `intervalSeconds` from its own start on, also during the
 warmup. With `startSeconds`, the first restarts are that long after the measurement starts, and the others follow every
 `intervalSeconds` until the measurement's planned end. Each time, they are different pods of the application, and the
-same ones in every run, so that a scenario and its control restart the same pods at the same times. An application then
-finishes only after its last scheduled restart, and the run fails when one didn't happen. The report's Pod restarts
-section has their number and the longest time that closing and opening a pod took, and `pod-restarts.csv` in each
+same ones in every run, so that a scenario and its control restart the same pods in rounds at the same times. The pods of
+a round restart one after the other, so when the later ones do depends on how long the earlier ones take. The run fails
+when a restart didn't happen, or wasn't begun before the next round's time or the measurement's planned end. The report's
+Pod restarts section has their number, how long after its round's time the latest one began, and the longest time that
+closing and opening a pod took, and `pod-restarts.csv` in each
 application's directory every restart.
 
 A message is delivered again after a restart when its acknowledgment hadn't reached the broker, so duplicates are normal
-then and don't fail a run. A lost message does: an application waits for every message of every device.
+then and don't fail a run. A lost message does: an application waits for every message of every device. A message that the
+broker persisted twice is only reported, unless `applications.failOnRepublishedDuplicates` is true: then it fails the run.
+The two kinds of duplicates are told apart only for a repeat of a device's latest message, so an older one isn't noticed.
 
 `applications.drainCheckSeconds` keeps the pods open after every application has received every message, until the
-launcher has seen no backlog of any subscription on any topic, partition or segment. The run fails when that takes
+launcher has seen no backlog of any subscription on any topic, partition or segment, and on Shared and Key_Shared
+subscriptions and with queue consumers, no unacknowledged message. The run fails when that takes
 longer. Without the setting, an application closes its pods with its last message, so a message that stays
 unacknowledged, or is delivered again later, goes unnoticed. The rates and latencies aren't affected: they end with the
-last measured message. A late duplicate counts among the duplicates. It doesn't support a remote cluster, and
+last measured message. A late duplicate counts among the duplicates. The brokers count a segment's backlog as in the
+stats, and a partition's precisely. It doesn't support a remote cluster or topics subscribed by pattern, and
 `applications.acknowledgmentBatch` has the same check of its own.
 
 `behaviors.podPauses` stalls pods as a garbage collection, a slow downstream or a debugger would: every
@@ -539,8 +546,8 @@ match the two:
 - With `queue`, `applications.receiveThreads` threads receive from each consumer. At the maximum rate it's 4, the
   control's `listenerThreads`, with a client for each pod in both. If throughput grows with more of them, the
   applications' threads, not the client or the broker, were the limit.
-- With `stream`, one thread receives from each consumer, since more would lose the order. Its control has one listener
-  thread per pod.
+- With `stream`, one thread receives from each consumer, since more would lose the order. At the maximum rate, its control
+  has one listener thread per pod.
 
 ### Restarting pods
 
@@ -731,13 +738,15 @@ acknowledgment grouping and each client's 64 MB memory limit. These differences 
 - A pod has a V5 consumer per topic, but one v4 multi-topics consumer for all topics. With 3 topics, a pod has 3
   receiving threads and queues.
 - At 5,000 msg/s, the V5 applications have 600 receiving threads, one for each pod's consumer of a topic, and the
-  control's 40 listener threads, 4 for each of 10 clients. Most of them wait, but the threads' memory and context
+  control's 40 listener threads, 4 for each of 10 clients. With pod restarts, the stream pair has 120 receiving
+  threads for its 40 pods, and its control the same 40 listener threads. Most of them wait, but the threads' memory and context
   switches are part of the applications' CPU use. Compare the brokers' there.
 - With several threads for a pod, as in the queue pair at the maximum rate, the V5 threads take the messages of all
   segments from one queue, and a v4 listener thread handles the messages of the partitions that it is assigned to. An
   uneven load over the partitions keeps only some of the v4 threads busy.
 - A stream consumer connects only to the segments that it is assigned, and a v4 Failover consumer to every partition. The
-  stream control has 64 consumers on its partitions, of which 32 are on standby, and the scalable scenario only the 32.
+  stream control at the maximum rate has 64 consumers on its partitions, of which 32 are on standby, and the scalable
+  scenario only the 32. The one with pod restarts has 1,920, of which 1,440 are on standby, and the scalable scenario 480.
 - A V5 producer collects a segment's batches by entry bucket, and a v4 one with the client's default batching. With one
   entry bucket per segment, both have a batch for each partition or segment, but not the same code for it.
 - Both runs draw the devices from the same random sequences, one for each sending thread. A device that waits for its
