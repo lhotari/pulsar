@@ -20,6 +20,11 @@ package org.apache.pulsar.metadata.impl.oxia;
 
 import io.oxia.client.api.AsyncOxiaClient;
 import io.oxia.client.api.OxiaClientBuilder;
+import io.oxia.client.api.SharedResources;
+import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import lombok.CustomLog;
 import lombok.NonNull;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.metadata.api.MetadataStore;
@@ -27,6 +32,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreProvider;
 
+@CustomLog
 public class OxiaMetadataStoreProvider implements MetadataStoreProvider {
     // declare the specific namespace to avoid any changes in the future.
     public static final String DefaultNamespace = "default";
@@ -75,13 +81,31 @@ public class OxiaMetadataStoreProvider implements MetadataStoreProvider {
         return Pair.of(split[0], split[1]);
     }
 
-    public AsyncOxiaClient getOxiaClient(String metadataURL) throws MetadataStoreException {
+    /**
+     * Create a client and wait until it's connected.
+     *
+     * @param resources the threads and connections of the client, which are closed if this method fails to connect
+     */
+    public AsyncOxiaClient getOxiaClient(String metadataURL, SharedResources resources, Duration timeout)
+            throws MetadataStoreException {
         var pair = getServiceAddressAndNamespace(metadataURL);
+        CompletableFuture<AsyncOxiaClient> client = OxiaClientBuilder.create(pair.getLeft())
+                .namespace(pair.getRight())
+                .sharedResources(resources)
+                .asyncClient();
         try {
-            return OxiaClientBuilder.create(pair.getLeft())
-                    .namespace(pair.getRight())
-                    .asyncClient().get();
+            return client.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
         } catch (Exception e) {
+            // The client tries to connect until the resources are closed. Close them first: closing a client that has
+            // just connected could otherwise wait for a thread that is being stopped.
+            resources.close();
+            client.thenAccept(lateClient -> {
+                try {
+                    lateClient.close();
+                } catch (Exception closeException) {
+                    log.warn().exception(closeException).log("Failed to close an Oxia client that connected too late");
+                }
+            });
             throw new MetadataStoreException(e);
         }
     }

@@ -20,6 +20,8 @@ package org.apache.pulsar.metadata.coordination.impl;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.oxia.client.api.AsyncOxiaClient;
+import io.oxia.client.api.SharedResources;
+import io.oxia.client.api.options.GetOption;
 import io.oxia.client.api.options.defs.OptionOverrideModificationsCount;
 import io.oxia.client.api.options.defs.OptionOverrideVersionId;
 import java.io.IOException;
@@ -30,6 +32,7 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -60,21 +63,51 @@ public class MigrationCoordinator implements AutoCloseable {
     private final MetadataStore sourceStore;
     private final String targetUrl;
     private final AsyncOxiaClient oxiaClient;
+    /** The threads and connections of the client, or null if the client was passed in. */
+    private final SharedResources oxiaResources;
     private final Duration preparationTimeout;
+    private final Duration startTimeout;
+    private final long startDeadlineNanos;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     private static final int MAX_PENDING_OPS = 1000;
     private static final Duration DEFAULT_PREPARATION_TIMEOUT = Duration.ofSeconds(60);
+    private static final Duration DEFAULT_START_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration RECOVERY_TIMEOUT = Duration.ofSeconds(10);
+
+    /** This coordinator doesn't run the migration: it can't start in the current state, or the state has changed. */
+    public static class MigrationRefusedException extends MetadataStoreException {
+        MigrationRefusedException(String message) {
+            super(message);
+        }
+    }
+
+    /** The migration wasn't started in time, and this coordinator doesn't start it later. */
+    public static class MigrationStartTimeoutException extends MetadataStoreException {
+        MigrationStartTimeoutException(Duration timeout) {
+            super("The migration wasn't started, because the source or the target metadata store didn't answer within "
+                    + timeout.toSeconds() + " seconds");
+        }
+    }
 
     public MigrationCoordinator(MetadataStore sourceStore, String targetUrl) throws MetadataStoreException {
         this(sourceStore, targetUrl, DEFAULT_PREPARATION_TIMEOUT);
     }
 
+    /**
+     * Create a coordinator for a migration that has to start within a time limit, which begins now.
+     *
+     * @throws MigrationStartTimeoutException if the target can't be reached in time
+     */
+    public static MigrationCoordinator withStartTimeout(MetadataStore sourceStore, String targetUrl,
+                                                        Duration startTimeout) throws MetadataStoreException {
+        return new MigrationCoordinator(sourceStore, targetUrl, DEFAULT_PREPARATION_TIMEOUT, startTimeout, null);
+    }
+
     @VisibleForTesting
     public MigrationCoordinator(MetadataStore sourceStore, String targetUrl, Duration preparationTimeout)
             throws MetadataStoreException {
-        this(sourceStore, targetUrl, preparationTimeout, null);
+        this(sourceStore, targetUrl, preparationTimeout, DEFAULT_START_TIMEOUT, null);
     }
 
     /**
@@ -83,20 +116,36 @@ public class MigrationCoordinator implements AutoCloseable {
      */
     @VisibleForTesting
     MigrationCoordinator(MetadataStore sourceStore, String targetUrl, Duration preparationTimeout,
-                         AsyncOxiaClient oxiaClient) throws MetadataStoreException {
+                         Duration startTimeout, AsyncOxiaClient oxiaClient) throws MetadataStoreException {
         // Work on the source store directly: a DualMetadataStore rejects writes while the migration is in progress, and
         // the coordinator has to keep updating the migration state
         this.sourceStore = sourceStore instanceof DualMetadataStore dualStore
                 ? dualStore.getSourceStore() : sourceStore;
         this.targetUrl = targetUrl;
         this.preparationTimeout = preparationTimeout;
+        this.startTimeout = startTimeout;
+        this.startDeadlineNanos = System.nanoTime() + startTimeout.toNanos();
 
         if (!targetUrl.startsWith("oxia://")) {
             throw new MetadataStoreException("Expected target metadata store to be Oxia");
         }
 
         // Create the client last, so that no client is leaked if a check above fails
-        this.oxiaClient = oxiaClient != null ? oxiaClient : new OxiaMetadataStoreProvider().getOxiaClient(targetUrl);
+        if (oxiaClient != null) {
+            this.oxiaResources = null;
+            this.oxiaClient = oxiaClient;
+            return;
+        }
+        this.oxiaResources = SharedResources.builder().build();
+        try {
+            this.oxiaClient = new OxiaMetadataStoreProvider().getOxiaClient(targetUrl, oxiaResources, startTimeout);
+        } catch (Throwable t) {
+            oxiaResources.close();
+            if (t.getCause() instanceof TimeoutException) {
+                throw new MigrationStartTimeoutException(startTimeout);
+            }
+            throw t;
+        }
     }
 
     /**
@@ -111,15 +160,31 @@ public class MigrationCoordinator implements AutoCloseable {
             oxiaClient.close();
         } catch (Exception e) {
             throw new MetadataStoreException(e);
+        } finally {
+            if (oxiaResources != null) {
+                oxiaResources.close();
+            }
         }
     }
 
     /**
-     * Start the migration process.
+     * Start the migration process and wait for its end.
      *
+     * @throws MigrationRefusedException if the migration can't start in the current state
      * @throws Exception if migration fails
      */
     public void startMigration() throws Exception {
+        startMigration(() -> { });
+    }
+
+    /**
+     * Start the migration process and wait for its end.
+     *
+     * @param onStarted called once the migration has started. It isn't called if the start fails or is refused.
+     * @throws MigrationRefusedException if the migration can't start in the current state
+     * @throws Exception if migration fails
+     */
+    public void startMigration(Runnable onStarted) throws Exception {
         log.info("=== Starting Migration ===");
         log.info().attr("source", sourceStore.getClass().getSimpleName()).log("Source (current)");
         log.info().attr("target", targetUrl).log("Target");
@@ -127,6 +192,7 @@ public class MigrationCoordinator implements AutoCloseable {
         // 1. Create migration flag. If another migration is already in progress, this fails without
         // affecting the existing migration state.
         long version = setInitialMigrationPhase();
+        onStarted.run();
 
         // 2. Wait for participants to prepare
         version = runStep(version, this::waitForPreparation, MigrationPhase.COPYING);
@@ -142,7 +208,7 @@ public class MigrationCoordinator implements AutoCloseable {
      */
     private long setInitialMigrationPhase() throws MetadataStoreException {
         try {
-            Optional<GetResult> existing = sourceStore.get(MigrationState.MIGRATION_FLAG_PATH).get();
+            Optional<GetResult> existing = awaitBeforeStart(sourceStore.get(MigrationState.MIGRATION_FLAG_PATH));
             Optional<Long> expectedVersion;
             if (existing.isEmpty()) {
                 // Create-only, to guard against concurrent migration starts
@@ -154,17 +220,56 @@ public class MigrationCoordinator implements AutoCloseable {
                     // A leftover flag from a failed (or never started) migration can be replaced. The
                     // expected version guards against concurrent migration starts.
                     case NOT_STARTED, FAILED -> Optional.of(existing.get().getStat().getVersion());
-                    case PREPARATION, COPYING -> throw new MetadataStoreException(
+                    case PREPARATION, COPYING -> throw new MigrationRefusedException(
                             "Migration is already in progress (phase: " + currentState.getPhase() + ")");
-                    case COMPLETED -> throw new MetadataStoreException("Migration has already been completed");
+                    case COMPLETED -> throw new MigrationRefusedException("Migration has already been completed");
                 };
+            }
+
+            // Check the target between the read of the state and the write on its version. Another attempt that writes
+            // to the target meanwhile also changes the state, so this one is refused then.
+            checkTargetIsEmpty();
+            if (System.nanoTime() - startDeadlineNanos >= 0) {
+                throw new MigrationStartTimeoutException(startTimeout);
             }
 
             return writePhase(MigrationPhase.PREPARATION, expectedVersion).get().getVersion();
         } catch (MetadataStoreException e) {
             throw e;
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof MetadataStoreException.BadVersionException) {
+                // It can also be this coordinator's own write, if the source store repeated it after a lost response
+                throw new MigrationRefusedException(
+                        "The migration state was changed at the same time, for example by another start."
+                                + " Check the migration status.");
+            }
+            throw new MetadataStoreException(e);
         } catch (Exception e) {
             throw new MetadataStoreException(e);
+        }
+    }
+
+    /** The copy doesn't delete anything, so nodes that are already in the target would become metadata, too. */
+    private void checkTargetIsEmpty() throws ExecutionException, InterruptedException, MetadataStoreException {
+        // The first key from "/" on. A list of the first level could miss nodes, since a node can be left without its
+        // parents.
+        var first = awaitBeforeStart(
+                oxiaClient.get("/", Set.of(GetOption.ComparisonCeiling, GetOption.ExcludeValue)));
+        // Don't check for a leading slash: a key that isn't from Pulsar can come before a node that is left over
+        if (first != null) {
+            throw new MigrationRefusedException("The target isn't empty, it contains for example " + first.key()
+                    + ". The migration wasn't started. Use an empty Oxia namespace of its own. After a failed"
+                    + " migration, restart all processes that use the source metadata store before trying again,"
+                    + " also with another target.");
+        }
+    }
+
+    private <T> T awaitBeforeStart(CompletableFuture<T> future)
+            throws ExecutionException, InterruptedException, MigrationStartTimeoutException {
+        try {
+            return future.get(startDeadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException e) {
+            throw new MigrationStartTimeoutException(startTimeout);
         }
     }
 

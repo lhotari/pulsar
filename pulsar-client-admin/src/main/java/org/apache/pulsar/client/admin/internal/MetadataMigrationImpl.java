@@ -21,6 +21,7 @@ package org.apache.pulsar.client.admin.internal;
 import jakarta.ws.rs.client.WebTarget;
 import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.client.admin.MetadataMigration;
+import org.apache.pulsar.client.admin.internal.http.AsyncHttpConnector;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.common.migration.MigrationState;
 
@@ -34,9 +35,10 @@ public class MetadataMigrationImpl extends BaseResource implements MetadataMigra
 
     @Override
     public CompletableFuture<Void> start(String targetUrl) {
-
-        return asyncPostRequest(adminPath.path("start")
-                .queryParam("target", targetUrl), null).thenApply(x -> null);
+        // If the response is lost, a repeated request would be refused although the migration has started
+        var request = requestAsync(adminPath.path("start").queryParam("target", targetUrl))
+                .thenApply(builder -> builder.property(AsyncHttpConnector.DISABLE_RETRIES, true));
+        return asyncPostRequest(request, null, new FutureCallback<Void>() { });
     }
 
     @Override
