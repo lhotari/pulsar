@@ -447,6 +447,10 @@ class BatchMessageContainerImpl extends AbstractBatchMessageContainer {
             // Nothing to rebuild: add() allocates a fresh buffer when the next batch starts.
             return;
         }
+        // The build of a single message copies all of its metadata, which must not apply to messages that join it. What
+        // else a batch needs is set by each build.
+        messageMetadata.clear();
+        Commands.initBatchMessageMetadata(messageMetadata, messages.get(0).getMessageBuilder());
         if (!batchPayloadOwned) {
             // The failed build released the batch buffer (compression or encryption): reallocate instead of
             // reusing memory that may already have been handed to another buffer.

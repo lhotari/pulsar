@@ -794,6 +794,49 @@ public class BatchMessageContainerImplTest {
         }
     }
 
+    /** After a failed build, the batch still only takes messages of its own schema. */
+    @Test
+    public void schemaOfABatchThatFailedToBuild() throws Exception {
+        BatchMessageContainerImpl container = new BatchMessageContainerImpl();
+        container.setProducer(createTestProducer());
+        container.add(messageWithSchemaVersion(1, (byte) 1), null);
+
+        container.resetPayloadAfterFailedPublishing();
+
+        assertTrue(container.hasSameSchema(messageWithSchemaVersion(2, (byte) 1)));
+        assertFalse(container.hasSameSchema(messageWithSchemaVersion(2, (byte) 2)));
+        container.discard(null);
+    }
+
+    /** After a failed build, the batch has the same metadata as when its first message was added. */
+    @Test
+    public void metadataOfABatchThatFailedToBuild() throws Exception {
+        BatchMessageContainerImpl container = new BatchMessageContainerImpl();
+        container.setProducer(createTestProducer());
+        MessageImpl<?> message = messageWithSchemaVersion(1, (byte) 1);
+        message.getMessageBuilder().setPartitionKey("key").setPartitionKeyB64Encoded(false)
+                .setOrderingKey(new byte[] {2}).setReplicatedFrom("other").setEventTime(42);
+        message.getMessageBuilder().addReplicateTo("cluster");
+        container.add(message, null);
+        byte[] added = container.messageMetadata.toByteArray();
+
+        // What the build of a single message does before it can fail
+        container.messageMetadata.clear();
+        container.messageMetadata.copyFrom(message.getMessageBuilder());
+        container.resetPayloadAfterFailedPublishing();
+
+        assertEquals(container.messageMetadata.getPartitionKey(), "key");
+        assertEquals(container.messageMetadata.getOrderingKey(), new byte[] {2});
+        assertEquals(container.messageMetadata.toByteArray(), added);
+        container.discard(null);
+    }
+
+    private MessageImpl<?> messageWithSchemaVersion(long sequenceId, byte version) {
+        MessageImpl<?> message = createMessage(sequenceId, 10);
+        message.getMessageBuilder().setSchemaVersion(new byte[] {version});
+        return message;
+    }
+
     /** What the producer does with the operation of a batch that turned out to be too large. */
     private static void failOversizedOperation(BatchMessageContainerImpl container) throws Exception {
         ProducerImpl.OpSendMsg op = container.createOpSendMsg();
