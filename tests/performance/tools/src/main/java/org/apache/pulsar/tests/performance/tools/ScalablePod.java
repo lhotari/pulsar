@@ -59,6 +59,7 @@ final class ScalablePod implements Pod {
     // Each completes when a receiving thread ends
     private final List<CompletableFuture<Void>> receiving = new ArrayList<>();
     private volatile boolean closing;
+    private volatile boolean abandoned;
 
     /** One topic's consumer, of either type. */
     private interface Receiver {
@@ -267,7 +268,10 @@ final class ScalablePod implements Pod {
                 }
             }
         } catch (Throwable error) {
-            failed.accept(error);
+            // What the consumer of a crashed pod does with its client gone isn't of interest
+            if (!abandoned) {
+                failed.accept(error);
+            }
         }
     }
 
@@ -370,6 +374,11 @@ final class ScalablePod implements Pod {
     @Override
     public LatestValueTracker state() {
         return null;
+    }
+
+    @Override
+    public void abandon() {
+        abandoned = true;
     }
 
     @Override
