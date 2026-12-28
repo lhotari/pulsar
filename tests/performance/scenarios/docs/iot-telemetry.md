@@ -558,6 +558,8 @@ closes: the broker hears of them at once, and the connection stays. They don't s
   broker waits `activeConsumerFailoverDelayTimeMillis`, 1 second by default, before the next one gets messages. A stream
   consumer has its segment alone, without that delay. This is part of what users get with either, so the scenarios keep
   it. Set it to 0 for both sides with `--set cluster.brokers.env.activeConsumerFailoverDelayTimeMillis=0` to leave it out.
+- **A pod subscribes to its topics at the same time.** A V5 pod has a consumer for each topic and opens them all at once, as
+  the v4 consumer of several topics does. The Pod restarts section's times to open a pod include all of its topics.
 - **More than the restarted pod's segments move.** The topic's controller divides the segments anew over the consumers that
   are left, and again when the pod is back, as the broker does with the partitions of a Failover subscription.
 
