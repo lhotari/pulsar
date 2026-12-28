@@ -207,8 +207,8 @@ final class TelemetryProducer extends PerformanceTool.ScenarioCommand {
         measurementStartEpochMs = System.currentTimeMillis();
         phase = "measurement";
         System.out.println("MEASUREMENT_START epochMs=" + measurementStartEpochMs);
-        if (scenario.hasLateApplications()) {
-            // the applications that join later count their join time from it
+        if (scenario.awaitsMeasurementStart()) {
+            // the applications that join later count their join time from it, and scheduled restarts theirs
             MeasurementStartMarker.mark(coordinationDirectory(), runId, measurementStartEpochMs);
         }
         return scheduleStartNanos;

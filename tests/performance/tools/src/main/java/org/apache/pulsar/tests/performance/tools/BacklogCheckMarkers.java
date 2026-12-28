@@ -26,7 +26,8 @@ import java.util.concurrent.TimeoutException;
 
 /**
  * Lets the launcher check the subscriptions' backlog while the applications' consumers are still open, with
- * {@code applications.acknowledgmentBatch}: the applications tell that they have committed every message, and close
+ * {@code applications.acknowledgmentBatch} or {@code applications.drainCheckSeconds}: the applications tell that they
+ * have committed every message, or received it without batches, and close
  * their pods when the launcher tells that the subscriptions have no backlog. Both are files in the coordination
  * directory.
  */
