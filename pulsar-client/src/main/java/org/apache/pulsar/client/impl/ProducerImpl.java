@@ -3274,7 +3274,12 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             return;
         }
         final boolean stripChecksum = cnx.getRemoteEndpointProtocolVersion() < brokerChecksumSupportedVersion();
-        Iterator<OpSendMsg> msgIterator = pendingMessages.iterator();
+        // Null after an application callback. It runs before the producer is ready, so the messages that it sends are
+        // only added to the queue, and this loop has to write them. Adding them can also invalidate the iterator.
+        Iterator<OpSendMsg> msgIterator = null;
+        // The operations at the head of the queue that the loop has passed. Nothing else removes them meanwhile, except
+        // a close, which ends the loop below before they are skipped.
+        int passedOps = 0;
         MessageImpl<?> loopStartAt = latestMsgAttemptedRegisteredSchema;
         OpSendMsg loopEndDueToSchemaRegisterNeeded = null;
         while (true) {
@@ -3291,10 +3296,17 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 cnx.channel().close();
                 return;
             }
+            if (msgIterator == null) {
+                msgIterator = pendingMessages.iterator();
+                for (int i = 0; i < passedOps; i++) {
+                    msgIterator.next();
+                }
+            }
             if (!msgIterator.hasNext()) {
                 break;
             }
             OpSendMsg op = msgIterator.next();
+            passedOps++;
             if (loopStartAt != null) {
                 if (op.msg == loopStartAt) {
                     loopStartAt = null;
@@ -3314,8 +3326,10 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         SchemaInfo msgSchemaInfo = op.msg.hasReplicateFrom() ? op.msg.getSchemaInfoForReplicator()
                                 : op.msg.getSchemaInfo();
                         msgIterator.remove();
+                        passedOps--;
                         failDetachedOp(op, new IncompatibleSchemaException(
                                 format("[%s] [%s] incompatible schema %s", topic, producerName, msgSchemaInfo)));
+                        msgIterator = null;
                         continue;
                     }
                 } else if (op.msg == latestMsgAttemptedRegisteredSchema && failedIncompatibleSchema
@@ -3348,7 +3362,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         op.rePopulate.run();
                     }
                     msgIterator.remove();
+                    passedOps--;
                     failDetachedOp(op, new IncompatibleSchemaException(failedMsg));
+                    msgIterator = null;
                     continue;
                 } else if (op.msg.getSchemaState() == None) {
                     // Event 1-1.
@@ -3367,7 +3383,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 if (sizeError != null) {
                     // Detach before the callback can close the producer and fail the pending queue again.
                     msgIterator.remove();
+                    passedOps--;
                     failSendOp(op, sizeError);
+                    msgIterator = null;
                     continue;
                 }
             }
