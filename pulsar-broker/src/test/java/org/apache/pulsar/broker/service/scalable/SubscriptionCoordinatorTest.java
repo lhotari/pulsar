@@ -49,6 +49,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
@@ -60,6 +61,7 @@ import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class SubscriptionCoordinatorTest {
@@ -561,6 +563,53 @@ public class SubscriptionCoordinatorTest {
             timer.advanceTo(foundAtMs[i]);
             assertEquals(assignedTo(c, "consumer-1"), Set.of(2L, 3L, 4L));
         }
+    }
+
+    @DataProvider(name = "drainsAfterAnotherLineage")
+    public Object[][] drainsAfterAnotherLineage() {
+        return new Object[][]{
+                // Early checks answer, segment 3 drained at, found at
+                {false, 15_000, 18_000},
+                {true, 15_000, 16_000},
+                {false, 17_000, 18_000},
+                {true, 17_000, 32_000},
+        };
+    }
+
+    /**
+     * Segment 0 is drained from the start, and its sealed child 5 one second after it is assigned. Without an answer of
+     * the early checks, the regular polls after 2 and 4 s find them, and each find starts the polls again: they come
+     * after 6, 10 and 18 s. With an early find of 0, the poll after 2 s already finds 5, and the next ones come after
+     * 4, 8, 16 and 32 s. So the independent segment 3 can be found sooner or later than without the early checks.
+     */
+    @Test(dataProvider = "drainsAfterAnotherLineage")
+    public void testEarlyFindMovesTheLaterRegularPolls(boolean earlyChecksAnswer, long drainedAtMs, long foundAtMs)
+            throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        AtomicLong child5AssignedAtMs = new AtomicLong(Long.MAX_VALUE);
+        List<Long> checksOfSegment3 = new ArrayList<>();
+        SegmentLayout layout = initialLayout.splitSegment(0, 0L).splitSegment(5, 0L).splitSegment(3, 0L);
+        SubscriptionCoordinator c = orderedCoordinator(timer, layout, "test-sub", (segment, sub) -> {
+            if (timer.nowMs < 1500 && !earlyChecksAnswer) {
+                return CompletableFuture.failedFuture(new IllegalStateException("failed on purpose"));
+            }
+            return CompletableFuture.completedFuture(switch ((int) segment.segmentId()) {
+                case 0 -> {
+                    child5AssignedAtMs.set(timer.nowMs);
+                    yield true;
+                }
+                case 5 -> timer.nowMs - 1000 >= child5AssignedAtMs.get();
+                default -> {
+                    checksOfSegment3.add(timer.nowMs);
+                    yield timer.nowMs >= drainedAtMs;
+                }
+            });
+        });
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(100_000);
+        assertThat(checksOfSegment3.get(checksOfSegment3.size() - 1)).as("the check that finds segment 3 drained")
+                .isBetween(foundAtMs * 95 / 100, foundAtMs * 105 / 100);
+        assertThat(assignedTo(c, "consumer-1")).doesNotContain(0L, 3L, 5L);
     }
 
     /** An early find counts only for the poll that starts after it: not for one under way, nor for a later series. */

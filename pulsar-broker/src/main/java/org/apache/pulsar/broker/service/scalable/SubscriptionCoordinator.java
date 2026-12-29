@@ -618,8 +618,12 @@ public class SubscriptionCoordinator {
     /**
      * Check the given segments ahead of the regular poll, at about {@link #EARLY_DRAIN_CHECK_TIMES_MS}: each check
      * waits for the answers of the previous one. This adds at most one request per time, undrained segment and event:
-     * only the first consumer and a layout change start it, and the latter only for the segments that it sealed. The
-     * regular poll goes on as it would without the early checks, so that it is never later.
+     * only the first consumer and a layout change start it, and the latter only for the segments that it sealed.
+     *
+     * <p>The early checks don't move the first regular poll, and it counts their finds as its own. If segments that
+     * were sealed one after the other drain before it, it starts again at the initial delay once, instead of once for
+     * each. The later polls then come at other times than without the early checks, so they can find a segment that
+     * drains later sooner or later, at worst later by about one pause of the poll.
      *
      * <p>Legacy segments are left to the regular poll: a migration publishes its layout before it terminates the
      * topics that they wrap, so they can still get messages for a moment.
