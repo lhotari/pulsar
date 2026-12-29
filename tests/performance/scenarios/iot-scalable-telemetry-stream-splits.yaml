@@ -17,7 +17,7 @@
 
 # Splits with a backlog: 2 applications of 4 pods read 5,000 msg/s from three topics of 16 segments with stream consumers.
 # One of them keeps up. The other one joins 60 s into the measurement and has a backlog when one segment of each topic is
-# split, 75 s into it. A stream consumer gets the two new segments only once every message of the old one is acknowledged
+# split, 90 s into it. A stream consumer gets the two new segments only once every message of the old one is acknowledged
 # and the topic's controller has noticed that. segment-receipts.csv of each application has the last message of the old
 # segment and the first ones of the new, and segment-splits.json the splits.
 extends: iot-scalable-telemetry.yaml
@@ -33,9 +33,9 @@ workloads:
     topics:
       scalable:
         splits:
-          # After the late application's pods have opened, 1 segment of each topic. Several rounds, or every segment, with
-          # rounds, intervalSeconds and segmentsPerTopic
-          startSeconds: 75
+          # 1 segment of each topic. The run fails when the late application hasn't opened its pods by then, which takes
+          # longer with a backlog. Several rounds, or every segment, with rounds, intervalSeconds and segmentsPerTopic
+          startSeconds: 90
           segmentsPerTopic: 1
     measurement:
       seconds: 180

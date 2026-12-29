@@ -40,20 +40,25 @@ import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata.HashRange;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata.SegmentInfo;
 import org.apache.pulsar.tests.performance.tools.IotScenario;
+import org.apache.pulsar.tests.performance.tools.PodsOpenMarker;
 import org.testng.annotations.Test;
 
 public class SegmentSplitsTest {
     private static final String TOPIC = "topic://public/default/iot-0";
 
     private static IotScenario scenario(IotScenario.Splits splits) {
+        return scenario(splits, null);
+    }
+
+    private static IotScenario scenario(IotScenario.Splits splits, List<Integer> joinSeconds) {
         return new IotScenario("pulsar://localhost:6650", new IotScenario.Warmup(0, 0, 1, 0),
                 new IotScenario.Measurement(120, 1_000), 10, new IotScenario.Payload(64),
                 new IotScenario.Devices(1_000, "string"),
                 new IotScenario.Gateways(1, new IotScenario.Producer(1, 1, 100, true, true, null), null, 1),
                 new IotScenario.Topics(1, "topic://public/default/iot-", null, null,
                         new IotScenario.Scalable(2, false, splits)),
-                new IotScenario.Applications(1, 1, "app-", new IotScenario.Client(1, 1), null, null, null, null, false,
-                        null, null, null, 1, null, "stream", null), null, 300);
+                new IotScenario.Applications(1, 1, "app-", new IotScenario.Client(1, 1), null, joinSeconds, null, null,
+                        false, null, null, null, 1, null, "stream", null), null, 300);
     }
 
     // A topic whose segments split as the broker's do
@@ -132,6 +137,27 @@ public class SegmentSplitsTest {
         startMeasurement(run, System.currentTimeMillis() - 5_000);
         splits.run(run, "run", 10);
         assertThat(splits.failure()).isCompletedExceptionally();
+    }
+
+    @Test
+    public void failsWhenALateApplicationIsStillOpeningItsPods() throws Exception {
+        for (boolean open : new boolean[] {false, true}) {
+            Path run = Files.createTempDirectory("splits");
+            SegmentSplits splits = new SegmentSplits(admin(), scenario(new IotScenario.Splits(2, 1, 1, 0), List.of(1)),
+                    run, ignored -> {
+                    });
+            if (open) {
+                PodsOpenMarker.mark(run, "run", 0);
+            }
+            startMeasurement(run, System.currentTimeMillis() - 2_000);
+            splits.run(run, "run", 10);
+            if (open) {
+                assertThat(splits.requireDone(Long.MAX_VALUE, 0)).hasSize(1);
+            } else {
+                assertThatThrownBy(() -> splits.failure().join())
+                        .hasMessageContaining("before app-0 has opened its pods");
+            }
+        }
     }
 
     @Test

@@ -41,6 +41,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata.SegmentInfo;
 import org.apache.pulsar.tests.performance.tools.IotScenario;
 import org.apache.pulsar.tests.performance.tools.MeasurementStartMarker;
+import org.apache.pulsar.tests.performance.tools.PodsOpenMarker;
 
 /**
  * Splits segments of the scalable topics at the times that {@code topics.scalable.splits} sets, one after the other,
@@ -117,6 +118,7 @@ final class SegmentSplits implements AutoCloseable {
                 if (waitMillis > 0) {
                     Thread.sleep(waitMillis);
                 }
+                requirePodsOpen(coordinationDirectory, runId, round);
                 splitRound(round, measurementStart + TimeUnit.SECONDS.toMillis(settings.roundSeconds(round)));
             }
             made.complete(List.copyOf(splits));
@@ -125,6 +127,22 @@ final class SegmentSplits implements AutoCloseable {
                 failure.completeExceptionally(e);
             }
             made.completeExceptionally(e);
+        }
+    }
+
+    /**
+     * Fails when an application that joins before the round hasn't opened all of its pods: opening them takes longer
+     * with a backlog, and the round would then measure that too.
+     */
+    private void requirePodsOpen(Path coordinationDirectory, String runId, int round) {
+        for (int application = 0; application < scenario.applicationCount(); application++) {
+            int joinSeconds = scenario.joinSeconds(application);
+            if (joinSeconds > 0 && joinSeconds < scenario.splits().roundSeconds(round)
+                    && !PodsOpenMarker.isMarked(coordinationDirectory, runId, application)) {
+                throw new IllegalStateException("Round " + (round + 1) + " of topics.scalable.splits would start"
+                        + " before " + scenario.subscriptionName(application) + " has opened its pods, which it began "
+                        + joinSeconds + " s after the measurement started. Set a later startSeconds");
+            }
         }
     }
 

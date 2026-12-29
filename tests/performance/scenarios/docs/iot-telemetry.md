@@ -664,6 +664,15 @@ With scalable topics, the launcher creates the late applications' subscriptions 
 `joinSeconds` needs `autoScale: false`, so that the number of segments is known. The join preparation (`skipMessages`,
 `resetToMillis`, `unloadBeforeJoin`) supports neither scalable nor partitioned topics.
 
+### Joining with a backlog
+
+[`iot-scalable-telemetry-stream-late-join.yaml`](../iot-scalable-telemetry-stream-late-join.yaml) has one of two
+applications with stream consumers join 60 s into the measurement and receive slowly (`applications.lateReceiveRate`)
+while its 4 pods open one after the other. A pod gets a segment only once the pod that had it has released it.
+`openedEpochMs` minus `joinEpochMs` in the application's `application-summary.json` is how long opening them all took,
+and `source-receipts.csv` has when each segment's first message arrived. It has no control: a listener of the v4 client
+has no such rate.
+
 ### Splitting segments with a backlog
 
 `topics.scalable.splits` has the launcher split segments during the measurement, with `autoScale: false`:
@@ -672,7 +681,7 @@ With scalable topics, the launcher creates the late applications' subscriptions 
 topics:
   scalable:
     splits:
-      startSeconds: 75         # the first round, after the measurement starts
+      startSeconds: 90         # the first round, after the measurement starts
       segmentsPerTopic: 1      # the active segments of each topic that a round splits; every one by default
       rounds: 1                # 1 by default
       intervalSeconds: 0       # from a round's start to the next one's, needed with several rounds
@@ -687,10 +696,12 @@ each key keeps its order. The controller looks for it at growing intervals, 2 s 
 stream consumers. One keeps up. The other one joins late (`applications.joinSeconds`) and still has a backlog when a
 segment of each topic is split. `applications.lateReceiveRate` limits what an application that joins later receives per
 second, over all its pods. It has the old segments read once it has received every message published until the split,
-those of the warmup included: with 5,000 msg/s, 20 s of warmup, the split at 75 s and a `lateReceiveRate` of 8,200, that is
-475,000 messages, about 58 s after joining and 43 s after the split. Each receiving thread has its own share of the rate,
+those of the warmup included: with 5,000 msg/s, 20 s of warmup, the split at 90 s and a `lateReceiveRate` of 8,200, that is
+550,000 messages, about 67 s after joining and 37 s after the split. Opening the pods adds to it. Each receiving thread has its own share of the rate,
 so uneven segments take longer.
 
+- The run fails when an application that joins before a round hasn't opened all of its pods by then. Opening takes longer
+  with a backlog, since a pod gets a segment only once the pod that had it has released it. Start the splits later then.
 - `segment-splits.json` has each split: the topic, the segment, its new segments, and when the launcher sent the request
   and had the answer.
 - `segment-receipts.csv` of each application has the number of measured messages of each segment, and when the first and
@@ -714,8 +725,8 @@ S=tests/performance/scenarios/iot-scalable-telemetry-stream-splits.yaml
 W=workloads.iotTelemetry
 ./gradlew :tests:performance:launcher:run --args="--scenario $S --set $W.topics.scalable.splits.segmentsPerTopic=16 \
   --set $W.applications.count=10 --set $W.applications.clientCount=40 \
-  --set $W.applications.joinSeconds=[0,60,60,60,60,60,60,60,60,60] --set $W.applications.lateReceiveRate=2700 \
-  --set $W.measurement.seconds=210 --set $W.timeoutSeconds=1200"
+  --set $W.applications.joinSeconds=[0,60,60,60,60,60,60,60,60,60] --set $W.applications.lateReceiveRate=2300 \
+  --set $W.topics.scalable.splits.startSeconds=130 --set $W.measurement.seconds=290 --set $W.timeoutSeconds=1200"
 ```
 
 ### Acknowledging in transactions

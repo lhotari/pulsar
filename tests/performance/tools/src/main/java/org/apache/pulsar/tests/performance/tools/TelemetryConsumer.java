@@ -504,6 +504,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                         return;
                     }
                     openedEpochMs = System.currentTimeMillis();
+                    if (scenario.splits() != null) {
+                        PodsOpenMarker.mark(coordinationDirectory, runId, index);
+                    }
                     startRestarts(clients, deadlineNanos);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
