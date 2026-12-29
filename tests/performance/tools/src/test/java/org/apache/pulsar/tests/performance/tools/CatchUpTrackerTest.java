@@ -78,4 +78,16 @@ public class CatchUpTrackerTest {
         tracker.received("t0-partition-1", 29_500, 30_000, () -> 4);
         assertThat(tracker.caughtUpEpochMs()).isEqualTo(30_000);
     }
+
+    @Test
+    public void keepsThePartitionsEarliestReceipt() {
+        CatchUpTracker tracker = new CatchUpTracker(2, 1_000);
+        tracker.joined(20_000);
+        tracker.received("p0", 30_100, 30_150, () -> 1);
+        // received before it, by a pod that recorded it later
+        tracker.received("p0", 29_900, 30_000, () -> 2);
+        tracker.received("p1", 24_900, 25_000, () -> 3);
+        assertThat(tracker.firstCaughtUpEpochMs()).isEqualTo(25_000);
+        assertThat(tracker.caughtUpEpochMs()).isEqualTo(30_000);
+    }
 }

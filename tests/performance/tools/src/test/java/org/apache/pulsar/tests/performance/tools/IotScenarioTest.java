@@ -261,6 +261,8 @@ public class IotScenarioTest {
         IotScenario late = withTopics(new IotScenario.Topics(2, "persistent://public/default/iot-", 2),
                 new IotScenario.Applications(2, 2, "app-", new IotScenario.Client(2, 2), null, List.of(0, 30), null));
         assertThat(late.catchUpSources()).isEqualTo(4);
+        assertThatThrownBy(() -> withTopics(new IotScenario.Topics(2, "non-persistent://public/default/iot-", 2),
+                late.applications())).hasMessageContaining("needs persistent topics");
         assertThat(plain.catchUpSources()).isEqualTo(2);
         // a scenario file without the setting keeps non-partitioned topics
         IotScenario.Topics fromYaml = new YamlScenarioLoader().mapper().convertValue(Map.of("count", 2,
@@ -691,7 +693,7 @@ public class IotScenarioTest {
                 {"applications.scalableConsumer", "shared", "one of [queue, stream], not shared"},
                 {"applications.subscriptionType", "Shared", "doesn't support applications.subscriptionType"},
                 {"applications.acknowledgment", "cumulative", "doesn't support applications.subscriptionType and ack"},
-                {"applications.joinSeconds", List.of(0, 20), "doesn't support applications.joinSeconds"},
+                {"applications.skipMessages", List.of(0, 20), "skipMessages"},
                 {"applications.mode", "compactedReaders", "needs applications.mode subscription"},
                 {"applications.mode", "latestState", "needs applications.mode subscription"},
                 {"applications.receiveThreads", 0, "receiveThreads must be at least 1"},
@@ -771,6 +773,16 @@ public class IotScenarioTest {
         assertThat(scalable(with(settings, "behaviors.podRestarts",
                 Map.of("startSeconds", 45, "intervalSeconds", 30, "fraction", 0.5))).scheduledRestartRounds())
                 .isEqualTo(1);
+    }
+
+    @Test
+    public void letsApplicationsJoinScalableTopicsLate() {
+        // each segment has to deliver a recent message
+        IotScenario late = scalable("applications.joinSeconds", List.of(0, 60));
+        assertThat(late.awaitsMeasurementStart()).isTrue();
+        assertThat(late.catchUpSources()).isEqualTo(late.topicCount() * late.topics().scalable().initialSegments());
+        assertThatThrownBy(() -> scalable("topics.scalable.autoScale", true, "applications.joinSeconds",
+                List.of(0, 60))).hasMessageContaining("needs topics.scalable.autoScale false");
     }
 
     @Test

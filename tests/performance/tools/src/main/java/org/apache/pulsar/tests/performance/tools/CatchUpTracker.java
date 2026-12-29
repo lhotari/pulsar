@@ -76,7 +76,13 @@ final class CatchUpTracker {
                 || receivedEpochMs - publishEpochMs > thresholdMillis) {
             return;
         }
-        if (caughtUpTopics.putIfAbsent(topic, receivedEpochMs) == null && caughtUpTopics.size() >= topicCount) {
+        // Another thread may have recorded a later receipt first
+        Long earliest = caughtUpTopics.get(topic);
+        if (earliest != null && earliest <= receivedEpochMs) {
+            return;
+        }
+        caughtUpTopics.merge(topic, receivedEpochMs, Math::min);
+        if (earliest == null && caughtUpTopics.size() >= topicCount) {
             // the last topic's receipt, which another listener may have recorded after this one
             caughtUp.compareAndSet(null, new Result(Collections.max(caughtUpTopics.values()), messages.getAsLong()));
         }
