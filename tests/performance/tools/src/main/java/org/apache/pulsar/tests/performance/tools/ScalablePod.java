@@ -25,7 +25,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.PulsarClient;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
@@ -58,8 +57,17 @@ final class ScalablePod implements Pod {
     private final List<Receiver> receivers = new ArrayList<>();
     // Each completes when a receiving thread ends
     private final List<CompletableFuture<Void>> receiving = new ArrayList<>();
-    private volatile boolean closing;
+    private final DeliveryDetails.PodClose close = new DeliveryDetails.PodClose();
     private volatile boolean abandoned;
+
+    /**
+     * Processes a message, which the client returned at the time of System.nanoTime(), and adds it to the thread's last
+     * deliveries. Returns whether it was valid.
+     */
+    interface Processor {
+        boolean process(org.apache.pulsar.client.api.Message<byte[]> message, DeliveryDetails.Recent recent,
+                        long receivedNanos);
+    }
 
     /** One topic's consumer, of either type. */
     private interface Receiver {
@@ -90,11 +98,12 @@ final class ScalablePod implements Pod {
      *                the v4 message that the V5 message wraps, with the segment's name and message ID
      * @param receipts the application's gate, which each message that the pod processes and acknowledges passes
      * @param batches the application's commits with {@code applications.acknowledgmentBatch}, and null without it
+     * @param details the application's details of duplicates, which each receiving thread's deliveries are for
      * @param failed gets the failure that ends a receiving thread while the pod is open
      */
     static ScalablePod open(PulsarClient client, IotScenario scenario, int applicationIndex, int podIndex,
-                            Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
-                            ReceiptGate receipts, AcknowledgmentBatches batches, Consumer<Throwable> failed)
+                            Processor process, ReceiptGate receipts, AcknowledgmentBatches batches,
+                            DeliveryDetails details, Consumer<Throwable> failed)
             throws PulsarClientException {
         ScalablePod pod = new ScalablePod();
         String name = "iot-application-" + applicationIndex + "-pod-" + podIndex;
@@ -125,15 +134,17 @@ final class ScalablePod implements Pod {
             for (int i = 0; i < scenario.applications().receiveThreads(); i++) {
                 ReceivePace pace = ReceivePace.of(scenario, applicationIndex);
                 CompletableFuture<Void> ended = new CompletableFuture<>();
+                DeliveryDetails.Recent recent = details.thread(podIndex, pod.close);
                 Thread thread = new Thread(() -> {
                     try {
                         if (batches != null) {
                             pod.receiveBatches(client, receiver, scenario.applications().acknowledgmentBatch(),
-                                    process, receipts, batches, failed);
+                                    process, receipts, batches, recent, failed);
                         } else {
-                            pod.receive(receiver, process, receipts, pace, failed);
+                            pod.receive(receiver, process, receipts, pace, recent, failed);
                         }
                     } finally {
+                        recent.ended();
                         ended.complete(null);
                     }
                 }, name + "-topic-" + topic + "-receive-" + i);
@@ -241,13 +252,13 @@ final class ScalablePod implements Pod {
                 new IllegalStateException("The V5 client received a message without a v4 one: " + message));
     }
 
-    private void receive(Receiver receiver, Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
-                         ReceiptGate receipts, ReceivePace pace, Consumer<Throwable> failed) {
+    private void receive(Receiver receiver, Processor process, ReceiptGate receipts, ReceivePace pace,
+                         DeliveryDetails.Recent recent, Consumer<Throwable> failed) {
         try {
-            while (!closing) {
+            while (!close.begun()) {
                 if (pace != null) {
-                    pace.await(() -> closing);
-                    if (closing) {
+                    pace.await(close::begun);
+                    if (close.begun()) {
                         return;
                     }
                 }
@@ -255,18 +266,22 @@ final class ScalablePod implements Pod {
                 try {
                     message = receiver.receive();
                 } catch (PulsarClientException.AlreadyClosedException e) {
-                    if (closing) {
+                    if (close.begun()) {
                         // Closing the consumer ended the wait. Any other failure, also while closing, counts
                         return;
                     }
                     throw e;
                 }
+                // At once, since another pod may get the message too when this one closes now
+                long receivedNanos = System.nanoTime();
                 if (!receipts.enter()) {
                     return;
                 }
                 try {
-                    if (process.test(v4Message(message))) {
+                    if (process.process(v4Message(message), recent, receivedNanos)) {
+                        recent.acknowledging();
                         receiver.acknowledge(message);
+                        recent.acknowledged();
                     } else {
                         receiver.reject(message);
                     }
@@ -283,8 +298,8 @@ final class ScalablePod implements Pod {
     }
 
     private void receiveBatches(PulsarClient client, Receiver receiver, IotScenario.AcknowledgmentBatch settings,
-                                Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
-                                ReceiptGate receipts, AcknowledgmentBatches batches, Consumer<Throwable> failed) {
+                                Processor process, ReceiptGate receipts, AcknowledgmentBatches batches,
+                                DeliveryDetails.Recent recent, Consumer<Throwable> failed) {
         BatchReceiver<Message<byte[]>> batchReceiver = new BatchReceiver<>(
                 new BatchReceiver.Source<Message<byte[]>>() {
                     @Override
@@ -301,23 +316,23 @@ final class ScalablePod implements Pod {
                         return false;
                     }
                     try {
-                        return process.test(v4Message(message));
+                        return process.process(v4Message(message), recent, System.nanoTime());
                     } finally {
                         receipts.exit();
                     }
                 }, settings.messages(), Duration.ofMillis(settings.maxMillis()), System::nanoTime);
         try {
-            while (!closing) {
+            while (!close.begun()) {
                 List<Message<byte[]>> batch;
                 try {
                     batch = batchReceiver.next();
                 } catch (PulsarClientException.AlreadyClosedException e) {
-                    if (closing) {
+                    if (close.begun()) {
                         return;
                     }
                     throw e;
                 }
-                commit(client, receiver, settings, batch, batches);
+                commit(client, receiver, settings, batch, batches, recent);
             }
         } catch (Throwable error) {
             failed.accept(error);
@@ -325,7 +340,8 @@ final class ScalablePod implements Pod {
     }
 
     private static void commit(PulsarClient client, Receiver receiver, IotScenario.AcknowledgmentBatch settings,
-                               List<Message<byte[]>> batch, AcknowledgmentBatches batches) {
+                               List<Message<byte[]>> batch, AcknowledgmentBatches batches,
+                               DeliveryDetails.Recent recent) {
         Message<byte[]> last = batch.get(batch.size() - 1);
         long createNanos = 0;
         long commitNanos = 0;
@@ -337,7 +353,9 @@ final class ScalablePod implements Pod {
                 Transaction transaction = client.newTransactionAsync().get(settings.timeoutSeconds(),
                         TimeUnit.SECONDS);
                 long created = System.nanoTime();
+                recent.acknowledging();
                 receiver.acknowledge(last, transaction);
+                recent.acknowledged();
                 // The blocking commit() has no timeout
                 transaction.async().commit().get(settings.timeoutSeconds(), TimeUnit.SECONDS);
                 commitNanos = System.nanoTime() - created;
@@ -349,7 +367,9 @@ final class ScalablePod implements Pod {
                         + " message(s) wasn't committed, with a timeout of " + settings.timeoutSeconds() + " s", e);
             }
         } else {
+            recent.acknowledging();
             receiver.acknowledge(last);
+            recent.acknowledged();
             committedEpochMs = System.currentTimeMillis();
         }
         // The gateways wait for the warmup's commits before they send the measured messages, so no batch has both
@@ -365,7 +385,7 @@ final class ScalablePod implements Pod {
      */
     @Override
     public CompletableFuture<Void> closeAsync() {
-        closing = true;
+        close.begin();
         CompletableFuture<Void> closed = CompletableFuture.allOf(receivers.stream().map(Receiver::closeAsync)
                 .toArray(CompletableFuture[]::new));
         CompletableFuture<Void> stopped = CompletableFuture.allOf(receiving.toArray(CompletableFuture[]::new))

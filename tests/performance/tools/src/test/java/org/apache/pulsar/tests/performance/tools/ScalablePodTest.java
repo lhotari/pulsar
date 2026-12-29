@@ -75,8 +75,8 @@ public class ScalablePodTest {
         });
         CompletableFuture<ScalablePod> opening = CompletableFuture.supplyAsync(() -> {
             try {
-                return ScalablePod.open(client, scenario(), 0, 0, message -> true,
-                        new ReceiptGate(), null, error -> { });
+                return ScalablePod.open(client, scenario(), 0, 0, (message, recent, receivedNanos) -> true,
+                        new ReceiptGate(), null, new DeliveryDetails(3), error -> { });
             } catch (PulsarClientException e) {
                 throw new IllegalStateException(e);
             }
