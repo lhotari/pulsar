@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service.scalable;
 
 import com.google.common.annotations.VisibleForTesting;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import io.opentelemetry.api.OpenTelemetry;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.lang.ref.WeakReference;
@@ -32,10 +33,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import lombok.AccessLevel;
 import lombok.CustomLog;
+import lombok.Getter;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
@@ -102,6 +107,15 @@ public class ScalableTopicService {
     private final Map<WeakReference<PersistentTopic>, ScheduledFuture<?>> ownerChecks = new HashMap<>();
     private boolean ownerChecksStopped;
 
+    /**
+     * Runs the delayed tasks of the controllers, such as the grace periods of the consumers. Once it's shut down, it
+     * drops those that aren't due yet and those scheduled later. The broker's own executor would run them, and the
+     * broker's shutdown would wait for that.
+     */
+    @Getter(AccessLevel.PACKAGE)
+    @VisibleForTesting
+    private final ScheduledThreadPoolExecutor scheduler;
+
     public ScalableTopicService(BrokerService brokerService,
                                 ScalableTopicResources resources,
                                 CoordinationService coordinationService) {
@@ -109,6 +123,12 @@ public class ScalableTopicService {
         this.resources = resources;
         this.coordinationService = coordinationService;
         this.metrics = createControllerMetrics();
+        // As many threads as the broker's own executor: a task can wait for the admin client's authentication
+        this.scheduler = new ScheduledThreadPoolExecutor(
+                brokerService.getPulsar().getConfiguration().getNumExecutorThreadPoolSize(),
+                new DefaultThreadFactory("pulsar-scalable-topics", true), new ThreadPoolExecutor.DiscardPolicy());
+        scheduler.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        scheduler.setRemoveOnCancelPolicy(true);
     }
 
     private ScalableTopicControllerMetrics createControllerMetrics() {
@@ -169,8 +189,18 @@ public class ScalableTopicService {
         metrics.close();
     }
 
-    public void close() {
+    /**
+     * Stop the delayed tasks of the controllers, before the broker closes its connections: that would start the grace
+     * period of their consumers, which connect to the next leader. The controllers go on serving until the broker has
+     * closed the connections and the coordination service has released their locks.
+     */
+    public void stop() {
         stopControllerOwnerChecks();
+        scheduler.shutdown();
+    }
+
+    public void close() {
+        stop();
         closeMetrics();
         log.info().attr("controllerCount", controllers.size())
                 .log("Closing ScalableTopicService, releasing controllers");
@@ -300,6 +330,7 @@ public class ScalableTopicService {
     private ControllerEntry newController(String key, TopicName topic) {
         ScalableTopicController controller = new ScalableTopicController(
                 topic, resources, brokerService, coordinationService);
+        controller.setScheduler(scheduler);
         controller.setMetrics(metrics);
         if (consumerMetrics != null) {
             controller.setRebalanceListener(consumerMetrics::recordRebalance);

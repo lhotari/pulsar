@@ -733,7 +733,7 @@ public class ScalableTopicControllerTest {
         ServiceConfiguration config = PulsarConfigurationLoader.create(properties, ServiceConfiguration.class);
         when(pulsar.getConfig()).thenReturn(config);
         var executor = mock(ScheduledExecutorService.class);
-        when(pulsar.getExecutor()).thenReturn(executor);
+        controller.setScheduler(executor);
         if (restore) {
             resources.createSubscriptionAsync(topicName, "sub", SubscriptionType.STREAM).get();
             resources.registerConsumerAsync(topicName, "sub", "c1").get();
