@@ -18,14 +18,19 @@
  */
 package org.apache.pulsar.broker.namespace;
 
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.Sets;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.service.BrokerTestBase;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.metadata.api.MetadataCache;
+import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
@@ -95,4 +100,31 @@ public class NamespaceUnloadingTest extends BrokerTestBase {
         admin.namespaces().deleteNamespace(namespaceName, true);
     }
 
+    /** Lookups have to follow a bundle that moves, although a known owner is answered from a cache. */
+    @Test(timeOut = 60000)
+    public void testLookupFollowsMovedBundle() throws Exception {
+        String namespace = "prop/ns-moved-bundle";
+        admin.namespaces().createNamespace(namespace, 1);
+        TopicName topic = TopicName.get("persistent://" + namespace + "/t");
+        // This broker doesn't own the bundle before the end, since its own clients could then acquire it again
+        String ownerPath = ServiceUnitUtils.path(pulsar.getNamespaceService().getBundle(topic));
+        MetadataCache<NamespaceEphemeralData> owners =
+                pulsar.getLocalMetadataStore().getMetadataCache(NamespaceEphemeralData.class);
+        for (int i = 1; i <= 3; i++) {
+            String brokerUrl = "pulsar://broker-" + i + ":6650";
+            NamespaceEphemeralData owner = new NamespaceEphemeralData("broker-" + i + ":8080", brokerUrl, null,
+                    "http://broker-" + i + ":8080", null, false);
+            owners.readModifyUpdateOrCreate(ownerPath, __ -> owner).get(10, TimeUnit.SECONDS);
+            Awaitility.await().untilAsserted(() -> assertEquals(lookupBrokerUrl(topic), brokerUrl));
+        }
+
+        owners.delete(ownerPath).get(10, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertEquals(lookupBrokerUrl(topic), pulsar.getBrokerServiceUrl()));
+    }
+
+    private String lookupBrokerUrl(TopicName topic) throws Exception {
+        LookupOptions options = LookupOptions.builder().authoritative(false).loadTopicsInBundle(false).build();
+        return pulsar.getNamespaceService().getBrokerServiceUrlAsync(topic, options).get(30, TimeUnit.SECONDS)
+                .orElseThrow().getLookupData().getBrokerUrl();
+    }
 }

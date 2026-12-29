@@ -236,6 +236,63 @@ public class OwnershipCacheTest {
     }
 
     @Test
+    public void testGetOwnerIfKnown() throws Exception {
+        OwnershipCache cache = new OwnershipCache(this.pulsar, nsService);
+        NamespaceBundle ownBundle = new NamespaceBundle(NamespaceName.get("pulsar/ns-known-own"),
+                Range.closedOpen(0L, (long) Integer.MAX_VALUE), bundleFactory);
+        cache.getOwnerAsync(ownBundle).get();
+        assertFalse(cache.getOwnerIfKnown(ownBundle).isPresent());
+
+        cache.tryAcquiringOwnership(ownBundle).get();
+        assertEquals(cache.getOwnerIfKnown(ownBundle).orElseThrow().getNativeUrl(), selfBrokerUrl);
+
+        // A bundle that is being unloaded has no owner to send clients to
+        cache.disableOwnership(ownBundle).get();
+        assertFalse(cache.getOwnerIfKnown(ownBundle).isPresent());
+
+        NamespaceBundle otherBundle = new NamespaceBundle(NamespaceName.get("pulsar/ns-known-other"),
+                Range.closedOpen(0L, (long) Integer.MAX_VALUE), bundleFactory);
+        putOwner(otherBundle, "pulsar://otherhost:8881", false);
+        cache.getOwnerAsync(otherBundle).get();
+        // The notification of the new record can start another read
+        Awaitility.await().untilAsserted(() -> assertEquals(cache.getOwnerIfKnown(otherBundle)
+                .map(NamespaceEphemeralData::getNativeUrl), Optional.of("pulsar://otherhost:8881")));
+
+        NamespaceBundle disabledBundle = new NamespaceBundle(NamespaceName.get("pulsar/ns-known-disabled"),
+                Range.closedOpen(0L, (long) Integer.MAX_VALUE), bundleFactory);
+        putOwner(disabledBundle, "pulsar://otherhost:8881", true);
+        assertTrue(cache.getOwnerAsync(disabledBundle).get().orElseThrow().isDisabled());
+        assertFalse(cache.getOwnerIfKnown(disabledBundle).isPresent());
+    }
+
+    @Test
+    public void testGetOwnerIfKnownDoesNotAcquire() throws Exception {
+        OwnershipCache cache = new OwnershipCache(this.pulsar, nsService);
+        NamespaceBundle bundle = new NamespaceBundle(NamespaceName.get("pulsar/ns-known-lost"),
+                Range.closedOpen(0L, (long) Integer.MAX_VALUE), bundleFactory);
+        cache.tryAcquiringOwnership(bundle).get();
+        cache.invalidateLocalOwnerCache(bundle);
+
+        // The record of the store is known here, and still has this broker as the owner
+        LockManager<NamespaceEphemeralData> locks = coordinationService.getLockManager(NamespaceEphemeralData.class);
+        Awaitility.await().untilAsserted(() -> {
+            CompletableFuture<Optional<NamespaceEphemeralData>> record = locks.readLock(ServiceUnitUtils.path(bundle));
+            assertTrue(record.isDone());
+            assertEquals(record.join().orElseThrow().getNativeUrl(), selfBrokerUrl);
+        });
+        assertFalse(cache.getOwnerIfKnown(bundle).isPresent());
+        assertTrue(cache.getOwnedBundleAsync(bundle).isEmpty());
+        assertEquals(cache.getOwnerAsync(bundle).get().orElseThrow().getNativeUrl(), selfBrokerUrl);
+        assertNotNull(cache.getOwnedBundle(bundle));
+    }
+
+    private void putOwner(NamespaceBundle bundle, String brokerUrl, boolean disabled) throws Exception {
+        otherStore.put(ServiceUnitUtils.path(bundle), ObjectMapperFactory.getMapper().writer().writeValueAsBytes(
+                new NamespaceEphemeralData("otherhost:8080", brokerUrl, null, "http://otherhost:8080", null, disabled)),
+                Optional.of(-1L), EnumSet.of(CreateOption.Ephemeral)).get();
+    }
+
+    @Test
     public void testGetOwner() throws Exception {
         OwnershipCache cache = new OwnershipCache(this.pulsar, nsService);
         NamespaceBundle testBundle = new NamespaceBundle(NamespaceName.get("pulsar/ns-3"),

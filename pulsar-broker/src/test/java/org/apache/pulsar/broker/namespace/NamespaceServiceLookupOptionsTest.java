@@ -21,16 +21,19 @@ package org.apache.pulsar.broker.namespace;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import com.google.common.util.concurrent.Uninterruptibles;
 import java.net.URI;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.lookup.LookupResult;
 import org.apache.pulsar.broker.service.BrokerTestBase;
@@ -134,6 +137,68 @@ public class NamespaceServiceLookupOptionsTest extends BrokerTestBase {
 
         assertLookupResultUsesOptions(firstLookup.get(5, TimeUnit.SECONDS).orElseThrow(), options);
         assertLookupResultUsesOptions(secondLookup.get(5, TimeUnit.SECONDS).orElseThrow(), options);
+    }
+
+    /** The executor removes a finished lookup later. Until then, it must not hide an owner that is known. */
+    @Test(timeOut = 60000)
+    public void testFinishedLookupDoesNotHideKnownOwner() throws Exception {
+        TopicName topic = newLookupTopic();
+        NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(topic);
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        OwnershipCache ownershipCache = mock(OwnershipCache.class);
+        doReturn(CompletableFuture.completedFuture(bundle)).when(namespaceService).getBundleAsync(any());
+        doReturn(ownershipCache).when(namespaceService).getOwnershipCache();
+
+        // Keep the executor from removing finished lookups
+        int threads = pulsar.getConfiguration().getNumExecutorThreadPoolSize();
+        CountDownLatch blocked = new CountDownLatch(threads);
+        CountDownLatch release = new CountDownLatch(1);
+        for (int i = 0; i < threads; i++) {
+            pulsar.getExecutor().execute(() -> {
+                blocked.countDown();
+                Uninterruptibles.awaitUninterruptibly(release);
+            });
+        }
+        try {
+            blocked.await();
+            when(ownershipCache.getOwnerIfKnown(bundle)).thenReturn(Optional.empty());
+            when(ownershipCache.getOwnerAsync(bundle)).thenReturn(CompletableFuture.completedFuture(
+                    Optional.of(owner("earlier"))));
+            assertEquals(lookupBrokerUrl(topic), "pulsar://earlier:6650");
+
+            when(ownershipCache.getOwnerIfKnown(bundle)).thenReturn(Optional.of(owner("known")));
+            assertEquals(lookupBrokerUrl(topic), "pulsar://known:6650");
+        } finally {
+            release.countDown();
+        }
+    }
+
+    /** Nothing is shared or kept when the owner is known, so each lookup gets the owner of its own time. */
+    @Test
+    public void testLookupsOfKnownOwnersAreNotCoalesced() throws Exception {
+        TopicName topic = newLookupTopic();
+        NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(topic);
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        OwnershipCache ownershipCache = mock(OwnershipCache.class);
+        doReturn(CompletableFuture.completedFuture(bundle)).when(namespaceService).getBundleAsync(any());
+        doReturn(ownershipCache).when(namespaceService).getOwnershipCache();
+
+        for (int i = 0; i < 3; i++) {
+            when(ownershipCache.getOwnerIfKnown(bundle)).thenReturn(Optional.of(owner("broker-" + i)));
+
+            assertEquals(lookupBrokerUrl(topic), "pulsar://broker-" + i + ":6650");
+        }
+        verify(ownershipCache, never()).getOwnerAsync(any());
+    }
+
+    private String lookupBrokerUrl(TopicName topic) throws Exception {
+        return pulsar.getNamespaceService().getBrokerServiceUrlAsync(topic, LookupOptions.builder().build())
+                .get(5, TimeUnit.SECONDS).orElseThrow().getLookupData().getBrokerUrl();
+    }
+
+    private static NamespaceEphemeralData owner(String host) {
+        return new NamespaceEphemeralData(host + ":8080", "pulsar://" + host + ":6650", null,
+                "http://" + host + ":8080", null, false);
     }
 
     /**
