@@ -696,9 +696,9 @@ each key keeps its order. The controller looks for it at growing intervals, 2 s 
 stream consumers. One keeps up. The other one joins late (`applications.joinSeconds`) and still has a backlog when a
 segment of each topic is split. `applications.lateReceiveRate` limits what an application that joins later receives per
 second, over all its pods. It has the old segments read once it has received every message published until the split,
-those of the warmup included: with 5,000 msg/s, 20 s of warmup, the split at 90 s and a `lateReceiveRate` of 8,200, that is
-550,000 messages, about 67 s after joining and 37 s after the split. Opening the pods adds to it. Each receiving thread has its own share of the rate,
-so uneven segments take longer.
+those of the warmup included: with 5,000 msg/s, 20 s of warmup, the split at 90 s and a `lateReceiveRate` of 8,200, that
+is 550,000 messages, about 67 s after joining and 37 s after the split. Opening the pods adds to it. Each receiving
+thread has its own share of the rate, so uneven segments take longer.
 
 - The run fails when an application that joins before a round hasn't opened all of its pods by then. Opening takes longer
   with a backlog, since a pod gets a segment only once the pod that had it has released it. Start the splits later then.
@@ -725,7 +725,7 @@ S=tests/performance/scenarios/iot-scalable-telemetry-stream-splits.yaml
 W=workloads.iotTelemetry
 ./gradlew :tests:performance:launcher:run --args="--scenario $S --set $W.topics.scalable.splits.segmentsPerTopic=16 \
   --set $W.applications.count=10 --set $W.applications.clientCount=40 \
-  --set $W.applications.joinSeconds=[0,60,60,60,60,60,60,60,60,60] --set $W.applications.lateReceiveRate=2300 \
+  --set $W.applications.joinSeconds=[0,60,60,60,60,60,60,60,60,60] --set $W.applications.lateReceiveRate=2000 \
   --set $W.topics.scalable.splits.startSeconds=130 --set $W.measurement.seconds=290 --set $W.timeoutSeconds=1200"
 ```
 
