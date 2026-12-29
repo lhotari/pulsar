@@ -19,6 +19,7 @@
 package org.apache.pulsar.tests.performance.tools;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -36,6 +37,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -387,6 +389,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private final DeliveryGaps gaps;
         // With behaviors.podCrash without reconnect, the gate of the pod that crashes, which closes with the crash
         private final ReceiptGate crashReceipts;
+        // With pod restarts and the v4 client, the gate of each pod that was opened, which closes before its consumer
+        private final List<ReceiptGate> restartReceipts = new CopyOnWriteArrayList<>();
         private volatile Thread crasher;
         // The pods that were closed and opened again
         private final PodRestartLog restarts;
@@ -736,6 +740,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             long expectedDeadLetters = expectedDeadLetters();
             // For the listener that received the last message, which acknowledges it before its consumer closes
             receipts.awaitIdle(ACKNOWLEDGE_TIMEOUT_MILLIS);
+            for (ReceiptGate podReceipts : restartReceipts) {
+                podReceipts.awaitIdle(ACKNOWLEDGE_TIMEOUT_MILLIS);
+            }
             // Before the outputs, so that they have everything that the pods received and nothing changes them
             // afterwards. A failure is thrown after them
             Cleanup closing = new Cleanup().close(this::closePods).close(this::closeReceipts).close(details::close);
@@ -767,11 +774,17 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             return once;
         }
 
-        private void closeReceipts() throws InterruptedException, TimeoutException {
-            receipts.close(LISTENER_TIMEOUT_MILLIS);
+        private void closeReceipts() throws Exception {
+            List<ReceiptGate> gates = new ArrayList<>(restartReceipts);
+            gates.add(receipts);
             if (crashReceipts != null) {
-                crashReceipts.close(LISTENER_TIMEOUT_MILLIS);
+                gates.add(crashReceipts);
             }
+            // All of them at first, so that a listener that doesn't return leaves none open
+            gates.forEach(ReceiptGate::stop);
+            Cleanup closing = new Cleanup();
+            gates.forEach(gate -> closing.close(() -> gate.close(LISTENER_TIMEOUT_MILLIS)));
+            closing.finish();
         }
 
         private void writeOutputs(DeviceSequenceTracker.Summary summary, long expectedDeadLetters)
@@ -1003,7 +1016,12 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             if (scenario.applications().readsCompacted()) {
                 return createReaderPod(clients, podIndex, restart);
             }
-            ReceiptGate podReceipts = crashReceipts != null && podIndex == crashingPod() ? crashReceipts : receipts;
+            boolean crashes = crashReceipts != null && podIndex == crashingPod();
+            boolean ownReceipts = !crashes && !scenario.scalable() && scenario.behaviors().podRestarts().enabled();
+            ReceiptGate podReceipts = crashes ? crashReceipts : ownReceipts ? new ReceiptGate() : receipts;
+            if (ownReceipts) {
+                restartReceipts.add(podReceipts);
+            }
             if (scenario.scalable()) {
                 return ScalablePod.open(clients.scalableClient(index, podIndex), scenario, index, podIndex,
                         (message, recent, receivedNanos) -> receivedScalable(message, podIndex, recent, receivedNanos),
@@ -1079,7 +1097,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                             .deadLetterPolicy(deadLetterPolicy.build());
                 }
                 Consumer<byte[]> consumer = builder.subscribe();
-                return new ClientAndConsumer(client, consumer, List.of(), null);
+                return new ClientAndConsumer(client, consumer, List.of(), null, ownReceipts ? podReceipts : null);
             } catch (Throwable error) {
                 // uninterruptibly: an interrupted subscription would otherwise leave the client closing
                 client.closeAsync().exceptionally(failure -> null).join();
@@ -1279,7 +1297,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                             }
                         })
                         .subscribe();
-                return new ClientAndConsumer(client, consumer, List.of(), null);
+                return new ClientAndConsumer(client, consumer, List.of(), null, null);
             } catch (Throwable error) {
                 client.closeAsync().exceptionally(failure -> null).join();
                 throw error;
@@ -1308,7 +1326,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                                     receivedState(message, state, startEpochMs, startedUp))
                             .create());
                 }
-                return new ClientAndConsumer(client, null, readers, state);
+                return new ClientAndConsumer(client, null, readers, state, null);
             } catch (Throwable error) {
                 // uninterruptibly: an interrupted creation would otherwise leave the client closing
                 readers.forEach(reader -> reader.closeAsync().exceptionally(failure -> null).join());
@@ -1577,10 +1595,12 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
 
     /**
      * A pod: its client, and either its consumer of the subscription, or its readers of the topics with the devices'
-     * state that they keep.
+     * state that they keep. With receipts of its own, the consumer closes only after its listener has finished and
+     * acknowledged the message that it has, as in an application that shuts down cleanly.
      */
-    private record ClientAndConsumer(PodClient client, Consumer<byte[]> consumer, List<Reader<byte[]>> readers,
-                                     LatestValueTracker state) implements Pod {
+    @VisibleForTesting
+    record ClientAndConsumer(PodClient client, Consumer<byte[]> consumer, List<Reader<byte[]>> readers,
+                             LatestValueTracker state, ReceiptGate ownReceipts) implements Pod {
         @Override
         public void pause() {
             consumer.pause();
@@ -1593,7 +1613,11 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
 
         @Override
         public void close() throws Exception {
-            Cleanup cleanup = new Cleanup().close(consumer);
+            Cleanup cleanup = new Cleanup();
+            if (ownReceipts != null) {
+                cleanup.close(() -> ownReceipts.close(LISTENER_TIMEOUT_MILLIS));
+            }
+            cleanup.close(consumer);
             readers.forEach(cleanup::close);
             cleanup.close(client).finish();
         }
@@ -1605,7 +1629,15 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
          */
         @Override
         public CompletableFuture<Void> closeAsync() {
-            CompletableFuture<Void> closed = consumer != null ? consumer.closeAsync()
+            // The consumer closes also when a listener doesn't return in time, which is a failure
+            CompletableFuture<Void> closed = ownReceipts != null
+                    ? ownReceipts.closeAsync(LISTENER_TIMEOUT_MILLIS).handle((ignored, failure) -> failure)
+                    .thenCompose(failure -> consumer.closeAsync().thenRun(() -> {
+                        if (failure != null) {
+                            throw new CompletionException(failure);
+                        }
+                    }))
+                    : consumer != null ? consumer.closeAsync()
                     : CompletableFuture.allOf(readers.stream().map(Reader::closeAsync)
                     .toArray(CompletableFuture[]::new));
             return closed.handle((ignored, consumerFailure) -> unlessAlreadyClosed(consumerFailure))

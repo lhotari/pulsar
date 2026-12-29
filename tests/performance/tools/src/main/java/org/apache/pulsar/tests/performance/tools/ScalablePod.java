@@ -22,6 +22,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -53,6 +54,8 @@ import org.apache.pulsar.client.impl.v5.V5Interop;
  */
 final class ScalablePod implements Pod {
     private static final long STOP_TIMEOUT_SECONDS = 30;
+    // How long a thread without messages takes at most to see that the pod closes
+    private static final Duration RECEIVE_TIMEOUT = Duration.ofMillis(100);
 
     private final List<Receiver> receivers = new ArrayList<>();
     // Each completes when a receiving thread ends
@@ -71,15 +74,10 @@ final class ScalablePod implements Pod {
 
     /** One topic's consumer, of either type. */
     private interface Receiver {
-        /** Waits for a message; closing the consumer ends the wait with a failure. */
-        Message<byte[]> receive() throws PulsarClientException;
+        /** Waits for a message up to the timeout, and returns null without one. */
+        Message<byte[]> receive(Duration timeout) throws PulsarClientException;
 
         void acknowledge(Message<byte[]> message);
-
-        /** Waits for a message up to the timeout, and returns null without one. Only stream consumers have it. */
-        default Message<byte[]> receive(Duration timeout) throws PulsarClientException {
-            throw new UnsupportedOperationException();
-        }
 
         /** Acknowledges in the transaction. Only stream consumers have it. */
         default void acknowledge(Message<byte[]> message, Transaction transaction) {
@@ -176,8 +174,8 @@ final class ScalablePod implements Pod {
     private static Receiver receiver(QueueConsumer<byte[]> consumer) {
         return new Receiver() {
             @Override
-            public Message<byte[]> receive() throws PulsarClientException {
-                return consumer.receive();
+            public Message<byte[]> receive(Duration timeout) throws PulsarClientException {
+                return consumer.receive(timeout);
             }
 
             @Override
@@ -214,11 +212,6 @@ final class ScalablePod implements Pod {
     private static Receiver receiver(StreamConsumer<byte[]> consumer) {
         return new Receiver() {
             @Override
-            public Message<byte[]> receive() throws PulsarClientException {
-                return consumer.receive();
-            }
-
-            @Override
             public void acknowledge(Message<byte[]> message) {
                 consumer.acknowledgeCumulative(message.id());
             }
@@ -252,6 +245,17 @@ final class ScalablePod implements Pod {
                 new IllegalStateException("The V5 client received a message without a v4 one: " + message));
     }
 
+    // Null when the pod closes, or when nothing closes it since it has crashed
+    private Message<byte[]> receiveUntilClose(Receiver receiver) throws PulsarClientException {
+        while (!close.begun() && !abandoned) {
+            Message<byte[]> message = receiver.receive(RECEIVE_TIMEOUT);
+            if (message != null) {
+                return message;
+            }
+        }
+        return null;
+    }
+
     private void receive(Receiver receiver, Processor process, ReceiptGate receipts, ReceivePace pace,
                          DeliveryDetails.Recent recent, Consumer<Throwable> failed) {
         try {
@@ -264,7 +268,7 @@ final class ScalablePod implements Pod {
                 }
                 Message<byte[]> message;
                 try {
-                    message = receiver.receive();
+                    message = receiveUntilClose(receiver);
                 } catch (PulsarClientException.AlreadyClosedException e) {
                     if (close.begun()) {
                         // Closing the consumer ended the wait. Any other failure, also while closing, counts
@@ -272,7 +276,9 @@ final class ScalablePod implements Pod {
                     }
                     throw e;
                 }
-                // At once, since another pod may get the message too when this one closes now
+                if (message == null) {
+                    return;
+                }
                 long receivedNanos = System.nanoTime();
                 if (!receipts.enter()) {
                     return;
@@ -304,12 +310,23 @@ final class ScalablePod implements Pod {
                 new BatchReceiver.Source<Message<byte[]>>() {
                     @Override
                     public Message<byte[]> receive() throws PulsarClientException {
-                        return receiver.receive();
+                        return receiveUntilClose(receiver);
                     }
 
                     @Override
                     public Message<byte[]> receive(Duration timeout) throws PulsarClientException {
-                        return receiver.receive(timeout);
+                        // Null also when the pod closes, which ends the batch and has it acknowledged at once
+                        long deadline = System.nanoTime() + timeout.toNanos();
+                        long remaining = timeout.toNanos();
+                        while (remaining > 0 && !close.begun()) {
+                            Message<byte[]> message = receiver.receive(
+                                    Duration.ofNanos(Math.min(remaining, RECEIVE_TIMEOUT.toNanos())));
+                            if (message != null) {
+                                return message;
+                            }
+                            remaining = deadline - System.nanoTime();
+                        }
+                        return null;
                     }
                 }, message -> {
                     if (!receipts.enter()) {
@@ -331,6 +348,9 @@ final class ScalablePod implements Pod {
                         return;
                     }
                     throw e;
+                }
+                if (batch.isEmpty()) {
+                    return;
                 }
                 commit(client, receiver, settings, batch, batches, recent);
             }
@@ -379,18 +399,23 @@ final class ScalablePod implements Pod {
     }
 
     /**
-     * Closes the consumers. Completes when the threads have processed their last message too, so that nothing is
-     * received afterwards, and a pod that replaces this one doesn't receive a device's messages while this one still
-     * processes an earlier one.
+     * Closes the pod as an application that shuts down cleanly: its threads receive nothing more, and finish and
+     * acknowledge the message or batch that they have, and only then the consumers close. Otherwise the pod that takes
+     * over would get those messages again. The consumers close too when a thread doesn't end in time, which is a
+     * failure.
      */
     @Override
     public CompletableFuture<Void> closeAsync() {
         close.begin();
-        CompletableFuture<Void> closed = CompletableFuture.allOf(receivers.stream().map(Receiver::closeAsync)
-                .toArray(CompletableFuture[]::new));
-        CompletableFuture<Void> stopped = CompletableFuture.allOf(receiving.toArray(CompletableFuture[]::new))
-                .orTimeout(STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        return CompletableFuture.allOf(closed, stopped);
+        return CompletableFuture.allOf(receiving.toArray(CompletableFuture[]::new))
+                .orTimeout(STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .handle((ignored, failure) -> failure)
+                .thenCompose(failure -> CompletableFuture.allOf(receivers.stream().map(Receiver::closeAsync)
+                        .toArray(CompletableFuture[]::new)).thenRun(() -> {
+                            if (failure != null) {
+                                throw new CompletionException(failure);
+                            }
+                        }));
     }
 
     @Override
