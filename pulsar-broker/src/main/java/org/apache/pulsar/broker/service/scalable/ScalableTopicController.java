@@ -1145,7 +1145,7 @@ public class ScalableTopicController {
         // path) starts without a checker; it's installed lazily on first STREAM
         // register.
         SegmentDrainChecker checker =
-                consumerType == ScalableConsumerType.STREAM ? this::isSegmentDrained : null;
+                consumerType == ScalableConsumerType.STREAM ? this::getSegmentBacklog : null;
 
         // Defensive: PulsarService.getConfig() is null in some unit-test mocks. Fall
         // back to the SubscriptionCoordinator's default grace period in that case.
@@ -1179,7 +1179,7 @@ public class ScalableTopicController {
      * {@code /segments/.../subscription/.../backlog} admin endpoint, which redirects to
      * the topic owner — works whether the controller and the segment colocate or not.
      *
-     * <p>Returns {@code false} if the segment topic or subscription is not yet loaded
+     * <p>Returns {@code null} if the segment topic or subscription is not yet loaded
      * (the admin endpoint replies 404). The next poll will succeed once the consumer's
      * subscribe lands the topic on its owning broker.
      *
@@ -1187,29 +1187,25 @@ public class ScalableTopicController {
      * segment endpoints can't address. If that topic no longer exists (deleted out of band,
      * e.g. by the inactive-topic GC), nothing is left to read on it: it counts as drained.
      */
-    private CompletableFuture<Boolean> isSegmentDrained(SegmentInfo segment, String subscription) {
+    private CompletableFuture<Long> getSegmentBacklog(SegmentInfo segment, String subscription) {
         if (segment.isLegacy()) {
             return legacySubscriptionBacklogs(segment).thenApply(backlogs -> backlogs
-                    .map(bySubscription -> {
-                        Long backlog = bySubscription.get(subscription);
-                        // No cursor: the subscription hasn't attached to the legacy topic yet.
-                        return backlog != null && backlog <= 0;
-                    })
-                    .orElse(true));
+                    // No cursor: the subscription hasn't attached to the legacy topic yet.
+                    .map(bySubscription -> bySubscription.get(subscription))
+                    .orElse(backlogs.isPresent() ? null : 0L));
         }
         String segmentTopicName = toSegmentPersistentName(segment);
         try {
             return brokerService.getPulsar().getAdminClient()
                     .scalableTopics()
                     .getSegmentSubscriptionBacklogAsync(segmentTopicName, subscription)
-                    .thenApply(backlog -> backlog != null && backlog <= 0)
                     .exceptionally(ex -> {
                         Throwable cause =
                                 org.apache.pulsar.common.util.FutureUtil.unwrapCompletionException(ex);
                         if (cause instanceof org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException) {
                             // Topic or subscription not loaded yet — try again on the
                             // next poll. The consumer's subscribe will materialize it.
-                            return false;
+                            return null;
                         }
                         throw org.apache.pulsar.common.util.FutureUtil.wrapToCompletionException(cause);
                     });
@@ -2020,7 +2016,7 @@ public class ScalableTopicController {
         // group must be marked before its first assignment is computed: it never shares a
         // segment between members.
         if (consumerType == ScalableConsumerType.STREAM) {
-            coordinator.installDrainChecker(this::isSegmentDrained);
+            coordinator.installDrainChecker(this::getSegmentBacklog);
         } else if (consumerType == ScalableConsumerType.CHECKPOINT) {
             coordinator.markCheckpointGroup();
         }

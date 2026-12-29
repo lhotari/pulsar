@@ -20,6 +20,8 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.apache.pulsar.broker.ServiceConfiguration.DEFAULT_DRAIN_POLL_INITIAL_SECONDS;
 import static org.apache.pulsar.broker.ServiceConfiguration.DEFAULT_DRAIN_POLL_MAX_SECONDS;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.util.concurrent.RateLimiter;
 import io.github.merlimat.slog.Logger;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -28,6 +30,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -37,8 +40,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import lombok.Getter;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
@@ -123,6 +128,12 @@ public class SubscriptionCoordinator {
      */
     private static final long[] EARLY_DRAIN_CHECK_TIMES_MS = {250, 500, 1000};
 
+    /** The longest pause before an additional check while a backlog falls. See {@link #scheduleProgressCheck}. */
+    private static final long MAX_PAUSE_WITH_PROGRESS_MS = 30_000;
+
+    /** Additional checks of all subscriptions in this broker: a permit for each segment that a check asks for. */
+    private static final RateLimiter PROGRESS_CHECK_PERMITS = RateLimiter.create(500);
+
     @Getter
     private final String subscriptionName;
     private final TopicName topicName;
@@ -158,6 +169,18 @@ public class SubscriptionCoordinator {
     private long drainPollCount;
     /** An early check found a drained segment, which the next regular poll counts as its own progress. */
     private boolean drainedEarly;
+
+    private record Backlog(long entries, long atNanos) {
+    }
+
+    /** Per undrained segment, the last answer to a regular poll or an additional check, and to a regular poll alone. */
+    private final Map<Long, Backlog> lastBacklogs = new HashMap<>();
+    private final Map<Long, Backlog> lastPolledBacklogs = new HashMap<>();
+    private ScheduledFuture<?> progressCheckTask;
+    @VisibleForTesting
+    RateLimiter progressCheckPermits = PROGRESS_CHECK_PERMITS;
+    @VisibleForTesting
+    LongSupplier nanoTime = System::nanoTime;
     private boolean closed;
     /**
      * Drain checker installed on the coordinator. Mutable: starts null on the
@@ -512,6 +535,9 @@ public class SubscriptionCoordinator {
             drainPollTask.cancel(false);
             drainPollTask = null;
         }
+        if (progressCheckTask != null) {
+            progressCheckTask.cancel(false);
+        }
         sessions.values().forEach(ConsumerSession::cancelGraceTimer);
     }
 
@@ -654,7 +680,7 @@ public class SubscriptionCoordinator {
         if (toCheck.isEmpty()) {
             return;
         }
-        findDrained(toCheck).thenAccept(drained -> {
+        findDrained(toCheck, new ConcurrentHashMap<>()).thenAccept(drained -> {
             synchronized (this) {
                 if (closed || pollCount != drainPollCount) {
                     // The regular poll has asked since then: its answer is the newer one.
@@ -733,18 +759,21 @@ public class SubscriptionCoordinator {
             }
             foundEarly = drainedEarly;
             drainedEarly = false;
+            drainPollCount++;
             toCheck = undrainedSealedSegments();
             if (toCheck.isEmpty()) {
                 // Every sealed segment is already drained — no need to keep polling. The
                 // poller re-arms when onLayoutChange / registerConsumer adds new work.
                 drainBackoff.reset();
+                lastBacklogs.clear();
+                lastPolledBacklogs.clear();
                 return;
             }
             drainPollInProgress = true;
-            drainPollCount++;
         }
 
-        findDrained(toCheck).whenComplete((newlyDrained, ex) -> {
+        Map<Long, Backlog> backlogs = new ConcurrentHashMap<>();
+        findDrained(toCheck, backlogs).whenComplete((newlyDrained, ex) -> {
             try {
                 // markSegmentsDrained resets the backoff for us.
                 markSegmentsDrained(newlyDrained);
@@ -759,30 +788,107 @@ public class SubscriptionCoordinator {
                     // Re-arm: undrained sealed segments still pending → keep polling, but
                     // with the next (longer) backoff if no progress was made this round.
                     ensureDrainPollerRunning();
+                    long pauseMs = pauseByProgress(backlogs, lastBacklogs);
+                    long pauseSincePollMs = pauseByProgress(backlogs, lastPolledBacklogs);
+                    if (pauseSincePollMs > 0) {
+                        scheduleProgressCheck(pauseMs > 0 ? pauseMs : pauseSincePollMs);
+                    }
                 }
             }
         });
     }
 
     /**
-     * Ask the drain checker about the given segments. Completes with the IDs of the drained ones when all checks have
-     * completed; a segment whose check failed isn't among them.
+     * Check all undrained segments once more before the next regular poll, whose pause can have grown to many minutes.
+     * A regular poll starts a series of these additional checks if a backlog has fallen since the poll before, and the
+     * next poll ends it. While backlogs fall, the pause between two checks is half of the shortest estimated time until
+     * a segment is drained. Otherwise it doubles.
+     *
+     * <p>The additional checks never cancel or postpone a regular poll that is scheduled, and it counts their finds as
+     * its own, with the same effect on later polls as in {@link #scheduleEarlyDrainCheck}. If the permits of earlier
+     * checks aren't paid back yet, nothing is sent, and the next attempt follows after the same pause.
      */
-    private CompletableFuture<Set<Long>> findDrained(List<SegmentInfo> segments) {
+    private void scheduleProgressCheck(long pauseMs) {
+        if (closed) {
+            return;
+        }
+        if (progressCheckTask != null) {
+            progressCheckTask.cancel(false);
+        }
+        long pollCount = drainPollCount;
+        long delayMs = (long) (pauseMs * ThreadLocalRandom.current().nextDouble(0.95, 1.05));
+        progressCheckTask = scheduler.schedule(() -> checkProgress(pauseMs, pollCount), delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void checkProgress(long pauseMs, long pollCount) {
+        List<SegmentInfo> toCheck;
+        synchronized (this) {
+            toCheck = undrainedSealedSegments();
+            if (closed || sessions.isEmpty() || pollCount != drainPollCount || toCheck.isEmpty()) {
+                return;
+            }
+            if (!progressCheckPermits.tryAcquire(toCheck.size())) {
+                scheduleProgressCheck(pauseMs);
+                return;
+            }
+        }
+        Map<Long, Backlog> backlogs = new ConcurrentHashMap<>();
+        findDrained(toCheck, backlogs).thenAccept(drained -> {
+            synchronized (this) {
+                if (closed || pollCount != drainPollCount) {
+                    // The regular poll has asked since then: its answer is the newer one.
+                    return;
+                }
+                if (addDrainedSegments(drained)) {
+                    drainedEarly = true;
+                }
+                long nextPauseMs = pauseByProgress(backlogs, lastBacklogs);
+                scheduleProgressCheck(nextPauseMs > 0 ? nextPauseMs : Math.min(2 * pauseMs, drainMaxDelay.toMillis()));
+            }
+        });
+    }
+
+    /**
+     * Half of the shortest estimated time until a segment is drained, within bounds, or 0 if no backlog has fallen
+     * since the previous answers. Replaces these by the new ones; a segment without an answer keeps its previous one.
+     */
+    private long pauseByProgress(Map<Long, Backlog> backlogs, Map<Long, Backlog> previous) {
+        double remainingNanos = Double.POSITIVE_INFINITY;
+        for (Map.Entry<Long, Backlog> answer : backlogs.entrySet()) {
+            Backlog now = answer.getValue();
+            Backlog before = previous.put(answer.getKey(), now);
+            if (before != null && now.entries < before.entries) {
+                remainingNanos = Math.min(remainingNanos, (double) now.entries * (now.atNanos - before.atNanos)
+                        / (before.entries - now.entries));
+            }
+        }
+        previous.keySet().removeIf(id -> drainedSegmentIds.contains(id)
+                || !currentLayout.getAllSegments().containsKey(id));
+        return remainingNanos == Double.POSITIVE_INFINITY ? 0 : Math.max(drainInitialDelay.toMillis(),
+                (long) Math.min(remainingNanos / 2_000_000, MAX_PAUSE_WITH_PROGRESS_MS));
+    }
+
+    /**
+     * Ask the drain checker about the given segments. Completes with the IDs of the drained ones when all checks have
+     * completed; a segment whose check failed isn't among them. The backlogs of the others are added to the given map.
+     */
+    private CompletableFuture<Set<Long>> findDrained(List<SegmentInfo> segments, Map<Long, Backlog> backlogs) {
         Set<Long> drainedIds = ConcurrentHashMap.newKeySet();
         CompletableFuture<?>[] futures = new CompletableFuture<?>[segments.size()];
         for (int i = 0; i < segments.size(); i++) {
             SegmentInfo seg = segments.get(i);
-            futures[i] = drainChecker.isDrained(seg, subscriptionName)
-                    .handle((drained, ex) -> {
+            futures[i] = drainChecker.getBacklog(seg, subscriptionName)
+                    .handle((backlog, ex) -> {
                         if (ex != null) {
                             // Log at debug — drain checks happen often and transient errors
                             // (e.g., topic still being looked up) shouldn't spam.
                             log.debug().attr("segmentId", seg.segmentId())
                                     .exceptionMessage(ex)
                                     .log("Drain check failed; will retry next poll");
-                        } else if (Boolean.TRUE.equals(drained)) {
+                        } else if (backlog != null && backlog <= 0) {
                             drainedIds.add(seg.segmentId());
+                        } else if (backlog != null) {
+                            backlogs.put(seg.segmentId(), new Backlog(backlog, nanoTime.getAsLong()));
                         }
                         return null;
                     });
