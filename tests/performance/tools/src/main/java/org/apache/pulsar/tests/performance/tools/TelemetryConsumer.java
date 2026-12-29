@@ -378,6 +378,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         // The broker's stop to wait for, or whose recovery to wait for
         private int brokerRestart;
         private long brokerStoppedEpochMs;
+        // With splits of scalable topics; null without them
+        private final SegmentReceipts segments;
         // When a late application's last pod was open; 0 before that, and for one that joined at the start
         private volatile long openedEpochMs;
         // With applications.deliveryGapMillis; null without it
@@ -412,6 +414,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             pods = new ArrayList<>(scenario.podsPerApplication());
             Integer deliveryGapMillis = scenario.applications().deliveryGapMillis();
             gaps = deliveryGapMillis != null ? new DeliveryGaps(deliveryGapMillis) : null;
+            segments = scenario.splits() != null ? new SegmentReceipts() : null;
             sourceGaps = scenario.behaviors().brokerRestarts() != null
                     ? new SourceGaps(scenario.catchUpSources(), scenario.measurementMessageCount()) : null;
             IotScenario.PodCrash crash = scenario.behaviors().podCrash();
@@ -772,6 +775,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             tracker.writeViolationSamples(output.resolve("ordering-violations.txt"));
             tracker.writeRepublishedSamples(output.resolve("republished-duplicates.txt"));
             restarts.write(output.resolve(PodRestartLog.FILE_NAME));
+            if (segments != null) {
+                segments.write(output.resolve(SegmentReceipts.FILE_NAME));
+            }
             if (sourceGaps != null) {
                 sourceGaps.write(output.resolve(SourceGaps.FILE_NAME));
             }
@@ -796,6 +802,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + "  \"joinSeconds\": " + scenario.joinSeconds(index) + ",\n"
                     + "  \"joinEpochMs\": " + catchUp.joinEpochMs() + ",\n"
                     + "  \"openedEpochMs\": " + openedEpochMs + ",\n"
+                    + "  \"tracksCatchUp\": " + catchUp.tracks() + ",\n"
                     + "  \"catchUpTopics\": " + catchUp.topics() + ",\n"
                     + "  \"caughtUpTopics\": " + catchUp.caughtUpTopics() + ",\n"
                     + "  \"firstCaughtUpEpochMs\": " + catchUp.firstCaughtUpEpochMs() + ",\n"
@@ -1074,7 +1081,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
 
         // Records a valid message, whichever client received it: the checks of its device's sequence, and its latency
         // and the receipt times unless it is a duplicate, whose delivery isn't the one that the application waited for
-        private void recordReceipt(Message<byte[]> message, TelemetryMessage.Decoded decoded, long receivedEpochMs,
+        // and returns whether it was the first receipt
+        private boolean recordReceipt(Message<byte[]> message, TelemetryMessage.Decoded decoded, long receivedEpochMs,
                                    int podIndex) {
             long latencyMillis = receivedEpochMs - deliveryDue(message, receivedEpochMs);
             boolean first = tracker.received(decoded.deviceId(), decoded.sequence(), message.getMessageId(),
@@ -1099,6 +1107,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 catchUp.received(message.getTopicName(), message.getPublishTime(), receivedEpochMs,
                         tracker::uniqueMessages);
             }
+            return first;
         }
 
         // Processes a message of a scalable topic, and returns whether it is valid
@@ -1107,7 +1116,10 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             try {
                 TelemetryMessage.Decoded decoded = decode(message);
                 if (transactionalDelivery == null || transactionalDelivery.received(decoded)) {
-                    recordReceipt(message, decoded, receivedEpochMs, podIndex);
+                    boolean first = recordReceipt(message, decoded, receivedEpochMs, podIndex);
+                    if (segments != null && first && decoded.measurement()) {
+                        segments.received(message.getTopicName(), receivedEpochMs);
+                    }
                 }
                 return true;
             } catch (RuntimeException error) {

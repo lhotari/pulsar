@@ -123,6 +123,7 @@ final class ScalablePod implements Pod {
         for (int topic = 0; topic < pod.receivers.size(); topic++) {
             Receiver receiver = pod.receivers.get(topic);
             for (int i = 0; i < scenario.applications().receiveThreads(); i++) {
+                ReceivePace pace = ReceivePace.of(scenario, applicationIndex);
                 CompletableFuture<Void> ended = new CompletableFuture<>();
                 Thread thread = new Thread(() -> {
                     try {
@@ -130,7 +131,7 @@ final class ScalablePod implements Pod {
                             pod.receiveBatches(client, receiver, scenario.applications().acknowledgmentBatch(),
                                     process, receipts, batches, failed);
                         } else {
-                            pod.receive(receiver, process, receipts, failed);
+                            pod.receive(receiver, process, receipts, pace, failed);
                         }
                     } finally {
                         ended.complete(null);
@@ -241,9 +242,15 @@ final class ScalablePod implements Pod {
     }
 
     private void receive(Receiver receiver, Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
-                         ReceiptGate receipts, Consumer<Throwable> failed) {
+                         ReceiptGate receipts, ReceivePace pace, Consumer<Throwable> failed) {
         try {
             while (!closing) {
+                if (pace != null) {
+                    pace.await(() -> closing);
+                    if (closing) {
+                        return;
+                    }
+                }
                 Message<byte[]> message;
                 try {
                     message = receiver.receive();
