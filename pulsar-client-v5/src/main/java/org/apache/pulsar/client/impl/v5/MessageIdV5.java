@@ -123,7 +123,8 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
                        Map<String, Map<Long, MessageId>> multiTopicVector) {
         this.v4MessageId = Objects.requireNonNull(v4MessageId);
         this.segmentId = segmentId;
-        this.positionVector = Map.copyOf(positionVector);
+        // A SegmentVector is immutable as well
+        this.positionVector = positionVector instanceof SegmentVector ? positionVector : Map.copyOf(positionVector);
         this.parentTopic = parentTopic;
         this.multiTopicVector = multiTopicVector;
     }

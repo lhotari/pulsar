@@ -112,6 +112,11 @@ final class ScalableStreamConsumer<T>
      */
     private final ConcurrentHashMap<Long, org.apache.pulsar.client.api.MessageId> latestDelivered =
             new ConcurrentHashMap<>();
+    /**
+     * The snapshot of {@link #latestDelivered} in the last message's id, or null if a segment was removed since.
+     * Guarded by {@link #deliveryLock}.
+     */
+    private Map<Long, org.apache.pulsar.client.api.MessageId> lastPositionVector;
 
     /**
      * Makes publishing a message's position, snapshotting the position vector and enqueueing the message one step.
@@ -384,9 +389,7 @@ final class ScalableStreamConsumer<T>
         }
 
         // Ack each segment up to the position recorded in the vector
-        for (var entry : id.positionVector().entrySet()) {
-            ackSegmentUpTo(entry.getKey(), entry.getValue(), null);
-        }
+        id.positionVector().forEach((segmentId, position) -> ackSegmentUpTo(segmentId, position, null));
     }
 
     @Override
@@ -395,9 +398,7 @@ final class ScalableStreamConsumer<T>
             throw new IllegalArgumentException("Expected MessageIdV5, got: " + messageId.getClass());
         }
         var v4Txn = TransactionV5.unwrap(txn);
-        for (var entry : id.positionVector().entrySet()) {
-            ackSegmentUpTo(entry.getKey(), entry.getValue(), v4Txn);
-        }
+        id.positionVector().forEach((segmentId, position) -> ackSegmentUpTo(segmentId, position, v4Txn));
     }
 
     /**
@@ -840,7 +841,7 @@ final class ScalableStreamConsumer<T>
                             sharedSegmentUnacked.remove(segmentId);
                             lastCumulativeAcked.remove(segmentId);
                             resetAckWatermark(segmentId);
-                            latestDelivered.remove(segmentId);
+                            removeLatestDelivered(segmentId);
                             segmentReceiveEpoch.remove(segmentId);
                             pendingTransactionalAcks.remove(segmentId);
                         }));
@@ -872,7 +873,7 @@ final class ScalableStreamConsumer<T>
                             sharedSegmentUnacked.remove(seg.segmentId());
                             lastCumulativeAcked.remove(seg.segmentId());
                             resetAckWatermark(seg.segmentId());
-                            latestDelivered.remove(seg.segmentId());
+                            removeLatestDelivered(seg.segmentId());
                             pendingTransactionalAcks.remove(seg.segmentId());
                         });
                 futures.add(registerSegmentConsumer(seg.segmentId(), id ->
@@ -1085,6 +1086,13 @@ final class ScalableStreamConsumer<T>
         loops.forEach(Runnable::run);
     }
 
+    private void removeLatestDelivered(long segmentId) {
+        synchronized (deliveryLock) {
+            latestDelivered.remove(segmentId);
+            lastPositionVector = null;
+        }
+    }
+
     /**
      * Async receive loop for a single segment consumer. Each received message:
      * 1. Updates {@link #latestDelivered} for this segment
@@ -1115,8 +1123,8 @@ final class ScalableStreamConsumer<T>
                     deliveries.delivered(v4MsgId);
                 }
                 // Update the latest delivered position for this segment
-                var previous = latestDelivered.put(segmentId,
-                        deliveries != null ? new SharedSegmentPosition(v4MsgId, deliveries) : v4MsgId);
+                var position = deliveries != null ? new SharedSegmentPosition(v4MsgId, deliveries) : v4MsgId;
+                var previous = latestDelivered.put(segmentId, position);
                 if (previous != null && previous.compareTo(v4MsgId) >= 0) {
                     // Delivery went backwards: the broker is redelivering (reconnect, seek, nack).
                     // Acks issued before it may never have reached the broker, so forget what this
@@ -1130,9 +1138,13 @@ final class ScalableStreamConsumer<T>
                     unacked.add(v4MsgId);
                 }
 
-                // Snapshot the position vector (all segments, including this one). Already immutable,
-                // so MessageIdV5's own defensive Map.copyOf() returns it as is instead of copying again.
-                Map<Long, org.apache.pulsar.client.api.MessageId> positionVector = Map.copyOf(latestDelivered);
+                // Snapshot the position vector (all segments, including this one). Unless the consumer's segments
+                // have changed, only this segment's position differs from the last snapshot.
+                Map<Long, org.apache.pulsar.client.api.MessageId> positionVector =
+                        previous != null && lastPositionVector != null
+                                ? SegmentVector.with(lastPositionVector, segmentId, position)
+                                : SegmentVector.copyOf(latestDelivered);
+                lastPositionVector = positionVector;
 
                 // Create the V5 message with the position vector embedded in the ID
                 var message = new MessageV5<>(v4Msg, new MessageIdV5(v4MsgId, segmentId, positionVector));
@@ -1176,7 +1188,7 @@ final class ScalableStreamConsumer<T>
                 sharedSegmentDeliveries.remove(segmentId);
                 lastCumulativeAcked.remove(segmentId);
                             resetAckWatermark(segmentId);
-                latestDelivered.remove(segmentId);
+                removeLatestDelivered(segmentId);
                 segmentReceiveEpoch.remove(segmentId);
                 pendingTransactionalAcks.remove(segmentId);
                 v4Consumer.closeAsync();

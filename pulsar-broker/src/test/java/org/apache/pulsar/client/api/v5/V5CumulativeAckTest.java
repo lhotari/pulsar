@@ -287,6 +287,123 @@ public class V5CumulativeAckTest extends V5ClientBaseTest {
     }
 
     /**
+     * The same across a merge: the ids of the two parents stay valid, and acking the last message of the merged
+     * segment leaves no backlog.
+     */
+    @Test
+    public void testCumulativeAckCrossesMergedParentsToChild() throws Exception {
+        String topic = newScalableTopic(2);
+        String subscription = "cum-ack-merge-sub";
+
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create();
+        @Cleanup
+        StreamConsumer<String> consumer = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName(subscription)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+        int batch = 30;
+        for (int i = 0; i < batch; i++) {
+            producer.newMessage().key("k-" + i).value("parent-" + i).send();
+        }
+        MessageId lastOfParents = receiveAll(consumer, "parent-", batch);
+        consumer.acknowledgeCumulative(lastOfParents);
+
+        var parents = admin.scalableTopics().getMetadata(topic).getSegments().values().stream()
+                .filter(segment -> segment.isActive()).map(segment -> segment.getSegmentId()).sorted().toList();
+        assertEquals(parents.size(), 2);
+        admin.scalableTopics().mergeSegments(topic, parents.get(0), parents.get(1));
+        for (int i = 0; i < batch; i++) {
+            producer.newMessage().key("k-" + i).value("child-" + i).send();
+        }
+        MessageId lastOfChild = receiveAll(consumer, "child-", batch);
+
+        // An id from before the merge covers nothing of the merged segment
+        consumer.acknowledgeCumulative(lastOfParents);
+        consumer.close();
+        @Cleanup
+        StreamConsumer<String> second = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName(subscription)
+                .subscribe();
+        MessageId lastAgain = receiveAll(second, "child-", batch);
+        assertEquals(lastAgain, lastOfChild);
+        second.acknowledgeCumulative(lastAgain);
+        second.close();
+
+        @Cleanup
+        StreamConsumer<String> third = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName(subscription)
+                .subscribe();
+        assertNull(third.receive(Duration.ofSeconds(1)), "all messages are acked");
+    }
+
+    /**
+     * An id that was saved and restored covers the same messages of all segments, also for another consumer of the
+     * subscription. The segments are owned whole here.
+     */
+    @Test
+    public void testCumulativeAckWithARestoredIdCoversAllSegments() throws Exception {
+        String topic = newScalableTopic(4);
+        String subscription = "cum-ack-restored-sub";
+
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create();
+        @Cleanup
+        StreamConsumer<String> consumer = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName(subscription)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+        int batch = 40;
+        for (int i = 0; i < batch; i++) {
+            producer.newMessage().key("k-" + i).value("saved-" + i).send();
+        }
+        byte[] saved = receiveAll(consumer, "saved-", batch).toByteArray();
+        for (int i = 0; i < batch; i++) {
+            producer.newMessage().key("k-" + i).value("later-" + i).send();
+        }
+        receiveAll(consumer, "later-", batch);
+        consumer.close();
+
+        @Cleanup
+        StreamConsumer<String> second = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName(subscription)
+                .subscribe();
+        second.acknowledgeCumulative(MessageId.fromByteArray(saved));
+        second.close();
+
+        @Cleanup
+        StreamConsumer<String> third = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName(subscription)
+                .subscribe();
+        receiveAll(third, "later-", batch);
+        assertNull(third.receive(Duration.ofSeconds(1)), "the restored id must cover all messages before it");
+    }
+
+    /** Receives the messages with the values {@code prefix0} and so on, in any order, and returns the last id. */
+    private static MessageId receiveAll(StreamConsumer<String> consumer, String prefix, int count) throws Exception {
+        Set<String> expected = new HashSet<>();
+        for (int i = 0; i < count; i++) {
+            expected.add(prefix + i);
+        }
+        Set<String> received = new HashSet<>();
+        MessageId last = null;
+        for (int i = 0; i < count; i++) {
+            Message<String> msg = consumer.receive(Duration.ofSeconds(10));
+            assertNotNull(msg, "missed message #" + i + " of " + prefix);
+            received.add(msg.value());
+            last = msg.id();
+        }
+        assertEquals(received, expected);
+        return last;
+    }
+
+    /**
      * A transactional cumulative ack that is aborted must not count as done: an ordinary ack of
      * the very same position afterwards still has to advance the cursor.
      */
