@@ -25,7 +25,7 @@ package org.apache.pulsar.common.scalable;
  * metadata store under {@code .../segments/{segmentId}/load}, and read by the controller
  * leader's auto-scaling evaluator. To keep write volume bounded, the owning broker only
  * rewrites this record when one of the rates changes by more than a significant threshold
- * (default ±25%) since the last write — see {@code SegmentLoadReporter}.
+ * (default ±25%), and by more than a small amount, since the last write — see {@code SegmentLoadReporter}.
  *
  * <p>The record carries no timestamp of its own: the metadata store exposes the record's
  * last-modified time via its {@code Stat}, and the controller uses that for the "cold for

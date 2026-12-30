@@ -21,6 +21,8 @@ package org.apache.pulsar.broker.service.scalable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.DoubleSupplier;
+import java.util.function.Supplier;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.scalable.SegmentOwnerMetrics.LoadReportResult;
 import org.apache.pulsar.common.naming.TopicName;
@@ -31,21 +33,23 @@ import org.apache.pulsar.common.util.FutureUtil;
  * Writes per-segment {@link SegmentLoadStats} to the metadata store on behalf of the broker
  * that owns a segment's {@code segment://} topic (PIP-483).
  *
- * <p>To keep metadata write volume bounded, a sample is persisted only when it differs
- * materially from the last value this broker wrote for that segment — i.e. some rate moved
- * by more than the configured relative threshold (default 25%), or crossed to/from zero. A
- * steady-state segment therefore writes once and then stays quiet; the controller's
- * windowing relies on the stored record's {@code Stat} modification time staying put while
- * load is unchanged.
+ * <p>To keep metadata write volume bounded, a sample is persisted only when it differs materially from the last
+ * value this broker wrote for that segment — i.e. some rate moved by more than the configured relative
+ * threshold (default 25%), or crossed to/from zero, and by more than 1% of the broker's merge limit for it.
+ * Without the second condition, a segment with a few messages a minute would be written again and again, since
+ * chance alone changes its rate by more than the relative threshold, and its record would never get old enough
+ * for a merge. A steady-state segment therefore writes once and then stays quiet; the controller's windowing
+ * relies on the stored record's {@code Stat} modification time staying put while load is unchanged.
  *
- * <p><b>Known blind spot</b> — the materiality band is anchored at the last <em>written</em>
- * value, not at the policy thresholds. A true rate that settles inside the band never
- * produces a new record, so a segment can sustain up to {@code threshold} beyond a split or
- * merge threshold indefinitely without the controller seeing it. This is path-dependent
- * (whether a given load triggers depends on what was last written) but one-directional: it
- * can only delay an action, never cause a spurious one, and its magnitude is bounded by the
- * configured threshold. Accepted as the cost of bounded write volume; operators wanting
- * tighter tracking lower {@code scalableTopicLoadReportRateChangeThreshold}.
+ * <p><b>Known blind spot</b> — the materiality band is anchored at the last <em>written</em> value, not at the
+ * policy thresholds. A true rate that settles inside the band never produces a new record, so a segment can
+ * sustain up to {@code threshold}, or the minimum change if that is larger, beyond a split or merge threshold
+ * indefinitely without the controller seeing it. This is path-dependent (whether a given load triggers depends
+ * on what was last written), and its magnitude is bounded by the configured threshold and the minimum change.
+ * With the default threshold, the minimum change is the larger one for limits of a namespace or topic below
+ * four times its value (40 messages per second in by default). Accepted as the cost of bounded write volume;
+ * operators wanting tighter tracking lower {@code scalableTopicLoadReportRateChangeThreshold}, down to the
+ * minimum change.
  *
  * <p>This class owns only the materiality decision and the last-written cache. Sampling the
  * live {@code TopicStats} and scheduling the periodic sweep are wired in by the broker.
@@ -55,24 +59,31 @@ public class SegmentLoadReporter {
     private final ScalableTopicResources resources;
     /** Re-read on every sample so the broker config knob is honored dynamically. */
     private final DoubleSupplier rateChangeThreshold;
+    /** The change that a rate needs besides, for each of the four. Re-read on every sample, too. */
+    private final Supplier<SegmentLoadStats> minChange;
     private final SegmentOwnerMetrics metrics;
 
     /** Last value written per load-record path, so we can skip immaterial updates. */
     private final ConcurrentHashMap<String, SegmentLoadStats> lastWritten = new ConcurrentHashMap<>();
 
-    public SegmentLoadReporter(ScalableTopicResources resources, DoubleSupplier rateChangeThreshold) {
-        this(resources, rateChangeThreshold, null);
-    }
-
     public SegmentLoadReporter(ScalableTopicResources resources, DoubleSupplier rateChangeThreshold,
-                               SegmentOwnerMetrics metrics) {
+                               Supplier<SegmentLoadStats> minChange, SegmentOwnerMetrics metrics) {
         this.resources = resources;
         this.rateChangeThreshold = rateChangeThreshold;
+        this.minChange = minChange;
         this.metrics = metrics;
     }
 
     public SegmentLoadReporter(ScalableTopicResources resources, double rateChangeThreshold) {
-        this(resources, () -> rateChangeThreshold);
+        this(resources, () -> rateChangeThreshold, () -> SegmentLoadStats.ZERO, null);
+    }
+
+    /** 1% of the broker's merge limits. */
+    public static SegmentLoadStats minChange(ServiceConfiguration conf) {
+        return new SegmentLoadStats(conf.getScalableTopicMergeMsgRateInThreshold() / 100,
+                conf.getScalableTopicMergeBytesRateInThreshold() / 100.0,
+                conf.getScalableTopicMergeMsgRateOutThreshold() / 100,
+                conf.getScalableTopicMergeBytesRateOutThreshold() / 100.0);
     }
 
     /**
@@ -103,18 +114,19 @@ public class SegmentLoadReporter {
     private CompletableFuture<Boolean> report(TopicName topic, long segmentId, SegmentLoadStats current) {
         String path = resources.segmentLoadPath(topic, segmentId);
         double threshold = rateChangeThreshold.getAsDouble();
+        SegmentLoadStats min = minChange.get();
         SegmentLoadStats last = lastWritten.get(path);
         if (last == null) {
             return resources.getSegmentLoadAsync(topic, segmentId).thenCompose(stored -> {
                 stored.ifPresent(result -> lastWritten.putIfAbsent(path, result.getValue()));
                 SegmentLoadStats baseline = lastWritten.get(path);
-                if (baseline != null && !isMaterialChange(baseline, current, threshold)) {
+                if (baseline != null && !isMaterialChange(baseline, current, threshold, min)) {
                     return CompletableFuture.completedFuture(false);
                 }
                 return write(topic, segmentId, path, current);
             });
         }
-        if (!isMaterialChange(last, current, threshold)) {
+        if (!isMaterialChange(last, current, threshold, min)) {
             return CompletableFuture.completedFuture(false);
         }
         return write(topic, segmentId, path, current);
@@ -152,20 +164,22 @@ public class SegmentLoadReporter {
 
     /**
      * True if any of the four rates changed by more than {@code threshold} (relative), or
-     * crossed to/from zero.
+     * crossed to/from zero, and by more than its minimum change.
      */
     static boolean isMaterialChange(SegmentLoadStats last, SegmentLoadStats current,
-                                    double threshold) {
-        return changed(last.msgRateIn(), current.msgRateIn(), threshold)
-                || changed(last.byteRateIn(), current.byteRateIn(), threshold)
-                || changed(last.msgRateOut(), current.msgRateOut(), threshold)
-                || changed(last.byteRateOut(), current.byteRateOut(), threshold);
+                                    double threshold, SegmentLoadStats min) {
+        return changed(last.msgRateIn(), current.msgRateIn(), threshold, min.msgRateIn())
+                || changed(last.byteRateIn(), current.byteRateIn(), threshold, min.byteRateIn())
+                || changed(last.msgRateOut(), current.msgRateOut(), threshold, min.msgRateOut())
+                || changed(last.byteRateOut(), current.byteRateOut(), threshold, min.byteRateOut());
     }
 
-    private static boolean changed(double last, double current, double threshold) {
+    private static boolean changed(double last, double current, double threshold, double min) {
+        if (Math.abs(current - last) <= min) {
+            return false;
+        }
         if (last == 0.0) {
-            // Any move off zero (a segment going from idle to active) is always material;
-            // staying at zero is not.
+            // From zero, any larger move is material
             return current != 0.0;
         }
         return Math.abs(current - last) / last > threshold;
