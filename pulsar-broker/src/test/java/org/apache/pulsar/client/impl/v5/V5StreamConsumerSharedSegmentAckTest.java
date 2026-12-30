@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.service.scalable.StreamSegmentOwnersTest;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
@@ -47,6 +48,7 @@ import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
 import org.awaitility.Awaitility;
 import org.testng.annotations.DataProvider;
@@ -86,7 +88,6 @@ public class V5StreamConsumerSharedSegmentAckTest extends V5ClientBaseTest {
         otherTopic = newUnscaledTopic();
         producer = track(client.newProducer(Schema.string()).topic(sharedTopic).create());
         otherProducer = track(client.newProducer(Schema.string()).topic(otherTopic).create());
-        // The controller assigns segments in the order of the names, so A is the first to lose one
         a = track(consumer().consumerName("z").namespace(getNamespace()).subscribe());
         b = track(consumer().consumerName("b").topic(sharedTopic).subscribe());
         awaitSubscription(sharedTopic, SubType.Key_Shared, 2);
@@ -207,9 +208,10 @@ public class V5StreamConsumerSharedSegmentAckTest extends V5ClientBaseTest {
         Transaction aborted = client.newTransaction();
         a.acknowledgeCumulative(receivedOfA.id(), aborted);
         if (segmentIsReleased) {
-            // Four consumers can share the segment.
+            // Four consumers can share the segment, and these four come before A.
             List<StreamConsumer<String>> others = new ArrayList<>();
-            for (String name : List.of("c", "d", "e")) {
+            String registeredName = "z-" + TopicName.get(sharedTopic).getLocalName();
+            for (String name : StreamSegmentOwnersTest.namesAhead(sharedTopic, 0, registeredName)) {
                 others.add(track(consumer().consumerName(name).topic(sharedTopic).subscribe()));
             }
             Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() ->

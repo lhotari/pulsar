@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -35,6 +36,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -43,12 +45,15 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.TransportCnx;
+import org.apache.pulsar.common.api.proto.ScalableConsumerAssignment;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.awaitility.Awaitility;
@@ -558,6 +563,148 @@ public class SubscriptionCoordinatorTest {
                 segmentIds(findByName(result2, "consumer-b")));
     }
 
+    /** The assignment of a STREAM group depends on its members only, not on how the coordinator learned of them. */
+    @Test
+    public void testStreamAssignmentIsTheSameWithEveryLeader() throws Exception {
+        SubscriptionCoordinator first = coordinatorDrainedOnlyByTest(new ArrayList<>());
+        for (String name : List.of("a", "b", "c")) {
+            first.registerConsumer(name, 1L, openCnx()).get();
+        }
+        assertThat(assignedTo(first, "a")).containsExactlyInAnyOrder(0L, 1L);
+        assertThat(assignedTo(first, "b")).containsExactly(3L);
+        assertThat(assignedTo(first, "c")).containsExactly(2L);
+
+        SubscriptionCoordinator second = coordinatorDrainedOnlyByTest(new ArrayList<>());
+        second.restoreConsumers(List.of("c", "a", "b"));
+        second.registerConsumer("b", 1L, openCnx()).get();
+        assertThat(second.currentAssignment()).isEqualTo(first.currentAssignment());
+    }
+
+    /**
+     * During an upgrade, a cut-off broker of the older version still leads for two of four consumers and has dealt the
+     * segments in turn. A segment that nobody reads then is read again once the new leader's grace period is over,
+     * without the old leader stopping.
+     */
+    @Test
+    public void testGracePeriodEndsThePauseWithAnOldLeaderThatDealsInTurn() throws Exception {
+        List<String> names = List.of("a", "b", "away-1", "away-2");
+        // It doesn't know the group's type, so it deals in turn, as brokers of older versions do
+        SubscriptionCoordinator oldLeader = coordinator;
+        for (String name : names) {
+            oldLeader.registerConsumer(name, 1L, openCnx()).get();
+        }
+        Set<Long> readFromOldLeader = new HashSet<>(assignedTo(oldLeader, "away-1"));
+        readFromOldLeader.addAll(assignedTo(oldLeader, "away-2"));
+        assertThat(readFromOldLeader).containsExactlyInAnyOrder(1L, 2L);
+
+        List<Runnable> graceTimers = new ArrayList<>();
+        SubscriptionCoordinator newLeader = coordinatorDrainedOnlyByTest(graceTimers);
+        newLeader.restoreConsumers(names);
+        assertThat(graceTimers).hasSize(4);
+        TransportCnx cnxOfA = openCnx();
+        TransportCnx cnxOfB = openCnx();
+        assertThat(segmentIds(findByName(newLeader.registerConsumer("a", 2L, cnxOfA).get(), "a")))
+                .containsExactly(2L);
+        assertThat(segmentIds(findByName(newLeader.registerConsumer("b", 3L, cnxOfB).get(), "b")))
+                .as("nobody reads segment 0: a had it from the old leader, and the new one assigns it to away-2")
+                .containsExactly(3L);
+        clearInvocations(cnxOfA, cnxOfB);
+
+        // The grace period of the consumers that stayed away, in the order of the restored names
+        graceTimers.get(2).run();
+        graceTimers.get(3).run();
+
+        // Segments 1 and 2 are still read by the old leader's consumers, until those release them
+        List<Long> sent = new ArrayList<>(lastAssignmentSentTo(cnxOfA));
+        sent.addAll(lastAssignmentSentTo(cnxOfB));
+        assertThat(sent).as("segments that the new leader has assigned to a and b")
+                .containsExactlyInAnyOrder(0L, 1L, 2L, 3L);
+        assertThat(oldLeader.getConsumers()).as("consumers of the old leader").hasSize(4)
+                .allMatch(ConsumerSession::isConnected);
+    }
+
+    /** A CHECKPOINT group gets its segments in turn, sorted by range and name, also after a failover. */
+    @Test
+    public void testCheckpointGroupKeepsTheOrderInTurn() throws Exception {
+        for (boolean restored : List.of(false, true)) {
+            SubscriptionCoordinator c = new SubscriptionCoordinator("test-sub", topicName, initialLayout, resources,
+                    mock(ScheduledExecutorService.class), GRACE_PERIOD);
+            if (restored) {
+                c.restoreConsumers(List.of("c", "a", "b"));
+                assertThat(assignedTo(c, "a")).as("before the type is known").containsExactlyInAnyOrder(0L, 3L);
+            }
+            c.markCheckpointGroup();
+            for (String name : List.of("b", "c", "a")) {
+                c.registerConsumer(name, 1L, openCnx()).get();
+            }
+            assertThat(assignedTo(c, "a")).containsExactlyInAnyOrder(0L, 3L);
+            assertThat(assignedTo(c, "b")).containsExactly(1L);
+            assertThat(assignedTo(c, "c")).containsExactly(2L);
+        }
+    }
+
+    /**
+     * After a failover, consumers of both types come back to the same subscription. The one that came first has its
+     * assignment from before the group counted as a CHECKPOINT group, so it is sent the new one.
+     */
+    @Test
+    public void testStreamConsumerIsToldWhenItsGroupBecomesACheckpointGroup() throws Exception {
+        // The drain checker comes with the first STREAM consumer, as after a failover
+        SubscriptionCoordinator c = new SubscriptionCoordinator("test-sub", topicName, initialLayout, resources,
+                mock(ScheduledExecutorService.class), GRACE_PERIOD);
+        c.restoreConsumers(List.of("a", "b", "c"));
+        c.installDrainChecker((segment, sub) -> CompletableFuture.completedFuture(false));
+        TransportCnx cnxOfB = openCnx();
+        assertThat(segmentIds(findByName(c.registerConsumer("b", 1L, cnxOfB).get(), "b"))).containsExactly(3L);
+        clearInvocations(cnxOfB);
+
+        c.markCheckpointGroup();
+        assertThat(lastAssignmentSentTo(cnxOfB)).containsExactly(1L);
+        clearInvocations(cnxOfB);
+        assertThat(segmentIds(findByName(c.registerConsumer("a", 2L, openCnx()).get(), "a"))).containsExactly(0L, 3L);
+        c.markCheckpointGroup();
+        assertThat(segmentIds(findByName(c.registerConsumer("c", 3L, openCnx()).get(), "c"))).containsExactly(2L);
+        verify(cnxOfB, never()).sendScalableConsumerAssignment(anyLong(), any());
+    }
+
+    /** Segments with different numbers of entry-buckets, in another order by range than by id, and idle consumers. */
+    @Test
+    public void testStreamGroupSharesSegmentsUpToTheirBuckets() throws Exception {
+        // Segment 1 has 2 buckets. Segments 2 and 3, from the split, have 1 each and come before it by range.
+        SegmentLayout layout = SegmentLayout.fromMetadata(ScalableTopicController.createInitialMetadata(2, 4, Map.of()))
+                .splitSegment(0, 0L);
+        SubscriptionCoordinator c = new SubscriptionCoordinator("test-sub", topicName, layout, resources,
+                mock(ScheduledExecutorService.class), GRACE_PERIOD,
+                (segment, sub) -> CompletableFuture.completedFuture(false),
+                Duration.ofMillis(50), Duration.ofSeconds(5));
+        c.markSegmentsDrained(Set.of(0L));
+        assertThat(segmentIds(findByName(c.registerConsumer("a", 1L, openCnx()).get(), "a")))
+                .as("in the order of the hash ranges").containsExactly(2L, 3L, 1L);
+        for (String name : List.of("b", "c", "d", "e", "f")) {
+            c.registerConsumer(name, 1L, openCnx()).get();
+        }
+
+        assertThat(assignedTo(c, "a")).containsExactly(2L);
+        assertThat(assignedTo(c, "b")).isEmpty();
+        assertThat(assignedTo(c, "c")).containsExactly(3L);
+        assertThat(assignedTo(c, "d")).isEmpty();
+        assertThat(assignedTo(c, "e")).containsExactly(1L);
+        assertThat(assignedTo(c, "f")).containsExactly(1L);
+        Map<ConsumerSession, ConsumerAssignment> assignment = c.currentAssignment();
+        List<HashRange> buckets = List.of(HashRange.of(0x0000, 0x7FFF), HashRange.of(0x8000, 0xFFFF));
+        assertThat(findByName(assignment, "e").assignedSegments().get(0).bucketRanges()).isEqualTo(buckets);
+        assertThat(findByName(assignment, "f").assignedSegments().get(0).bucketRanges()).isEqualTo(buckets);
+        assertThat(findByName(assignment, "a").assignedSegments().get(0).bucketRanges()).isEmpty();
+    }
+
+    /** The segments of the last assignment that was sent to the consumer without its asking. */
+    private static List<Long> lastAssignmentSentTo(TransportCnx cnx) {
+        ArgumentCaptor<ScalableConsumerAssignment> sent = ArgumentCaptor.forClass(ScalableConsumerAssignment.class);
+        verify(cnx, atLeastOnce()).sendScalableConsumerAssignment(anyLong(), sent.capture());
+        ScalableConsumerAssignment last = sent.getValue();
+        return IntStream.range(0, last.getSegmentsCount()).mapToObj(i -> last.getSegmentAt(i).getSegmentId()).toList();
+    }
+
     // --- Session lifecycle tests ---
 
     @Test
@@ -964,6 +1111,18 @@ public class SubscriptionCoordinatorTest {
     /** A coordinator with parent-drain ordering, whose segments only drain through markSegmentsDrained. */
     private SubscriptionCoordinator coordinatorDrainedOnlyByTest() {
         return new SubscriptionCoordinator("test-sub", topicName, initialLayout, resources, scheduler,
+                Duration.ofMillis(200), (segment, sub) -> CompletableFuture.completedFuture(false),
+                Duration.ofMillis(50), Duration.ofSeconds(5));
+    }
+
+    /** As above, with the grace timers and drain polls collected in {@code timers} instead of started. */
+    private SubscriptionCoordinator coordinatorDrainedOnlyByTest(List<Runnable> timers) {
+        ScheduledExecutorService collecting = mock(ScheduledExecutorService.class);
+        when(collecting.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+            timers.add(invocation.getArgument(0));
+            return mock(ScheduledFuture.class);
+        });
+        return new SubscriptionCoordinator("test-sub", topicName, initialLayout, resources, collecting,
                 Duration.ofMillis(200), (segment, sub) -> CompletableFuture.completedFuture(false),
                 Duration.ofMillis(50), Duration.ofSeconds(5));
     }

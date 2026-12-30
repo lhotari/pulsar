@@ -460,7 +460,13 @@ public class SubscriptionCoordinator {
      * Called on every CHECKPOINT register, before the registration computes the assignment.
      */
     synchronized void markCheckpointGroup() {
+        boolean wasStreamGroup = canShareSegmentsByEntryBucket();
         checkpointGroup = true;
+        if (wasStreamGroup && !closed && !sessions.isEmpty()) {
+            // A subscription with consumers of both types: those that have an assignment of a STREAM
+            // group need the new one, as the two are computed differently.
+            rebalanceAndNotify(null);
+        }
     }
 
     /**
@@ -813,8 +819,10 @@ public class SubscriptionCoordinator {
     /**
      * Compute a balanced assignment of segments to consumers.
      *
-     * <p>Strategy: sort segments by hash range, then segment id (tiebreak), sort consumers by
-     * name, then "segments first, entry-buckets absorb the surplus" (see the inline comment).
+     * <p>Strategy: "segments first, entry-buckets absorb the surplus" (see the inline comment)
+     * decides how many consumers each segment gets. Which ones, {@link StreamSegmentOwners} decides
+     * for a STREAM group, so that few segments move when the group or the layout changes. Other
+     * groups get them in turn, with the segments sorted by hash range and the consumers by name.
      * Deterministic: the same inputs always produce the same output, so a new leader recomputing
      * assignments after failover gets the same result as the old leader.
      *
@@ -864,66 +872,36 @@ public class SubscriptionCoordinator {
         // segments, each whole segment goes to a single consumer for efficient single-active
         // (Exclusive) dispatch — no per-bucket pending tracking; empty bucketRanges signals the client
         // to subscribe Exclusive. Only when consumers outnumber segments does the controller fan
-        // segments out by entry-bucket: each owner of a shared segment takes a contiguous slice of its
-        // buckets and subscribes Key_Shared STICKY declaring exactly those ranges. A segment absorbs at
+        // segments out by entry-bucket: several consumers share a segment. A segment absorbs at
         // most bucketCount() consumers; consumers beyond the topic's total bucket capacity stay idle.
         // A CHECKPOINT group never fans out: each member reads a segment through its own Reader, so a
         // shared segment would be read in full by every sharer. Its surplus members stay idle.
-        int segmentCount = sortedSegments.size();
-        int consumerCount = sortedConsumers.size();
-        if (consumerCount <= segmentCount || checkpointGroup) {
-            int consumerIndex = 0;
-            for (SegmentInfo segment : sortedSegments) {
-                // A legacy segment of a migrated topic is read from the persistent:// topic it wraps.
-                String segmentTopic = SegmentTopicName.backingTopicName(topicName, segment);
-                ConsumerSession consumer = sortedConsumers.get(consumerIndex % sortedConsumers.size());
-                assignmentLists.get(consumer).add(new ConsumerAssignment.AssignedSegment(
-                        segment.segmentId(), segment.hashRange(), segmentTopic, List.of()));
-                consumerIndex++;
+        int[] ownerCounts = ownerCounts(sortedSegments, sortedConsumers.size());
+        // Only for a group that is known to be a STREAM group: a CHECKPOINT group keeps the order in turn
+        int[][] owners = canShareSegmentsByEntryBucket()
+                ? StreamSegmentOwners.select(topicName.toString(),
+                        sortedSegments.stream().mapToLong(SegmentInfo::segmentId).toArray(),
+                        sortedConsumers.stream().map(ConsumerSession::getConsumerName).toList(), ownerCounts)
+                : ownersInTurn(sortedConsumers.size(), ownerCounts);
+        for (int i = 0; i < ownerCounts.length; i++) {
+            SegmentInfo segment = sortedSegments.get(i);
+            // Shared segment: every attached consumer subscribes Key_Shared declaring the
+            // segment's full (immutable) bucket boundary list — WHO owns WHICH bucket is
+            // decided broker-side by the segment dispatcher's deterministic spread, and
+            // bucket handoffs on membership changes drain broker-side too. The controller
+            // only directs membership.
+            List<HashRange> boundaries = ownerCounts[i] > 1
+                    ? EntryBucketSplits.ranges(segment.entryBucketSplits()) : List.of();
+            // A legacy segment of a migrated topic is read from the persistent:// topic it wraps.
+            ConsumerAssignment.AssignedSegment assigned = new ConsumerAssignment.AssignedSegment(
+                    segment.segmentId(), segment.hashRange(),
+                    SegmentTopicName.backingTopicName(topicName, segment), boundaries);
+            for (int owner : owners[i]) {
+                assignmentLists.get(sortedConsumers.get(owner)).add(assigned);
             }
-        } else {
-            // Per-segment owner counts: one each, then hand the surplus to segments that still have
-            // bucket capacity, round-robin in segment order.
-            int[] owners = new int[segmentCount];
-            Arrays.fill(owners, 1);
-            int surplus = consumerCount - segmentCount;
-            boolean anyCapacityLeft = true;
-            while (surplus > 0 && anyCapacityLeft) {
-                anyCapacityLeft = false;
-                for (int i = 0; i < segmentCount && surplus > 0; i++) {
-                    if (owners[i] < sortedSegments.get(i).bucketCount()) {
-                        owners[i]++;
-                        surplus--;
-                        anyCapacityLeft = true;
-                    }
-                }
-            }
-            int consumerIndex = 0;
-            for (int i = 0; i < segmentCount; i++) {
-                SegmentInfo segment = sortedSegments.get(i);
-                String segmentTopic = SegmentTopicName.backingTopicName(topicName, segment);
-                int k = owners[i];
-                if (k == 1) {
-                    ConsumerSession consumer = sortedConsumers.get(consumerIndex++);
-                    assignmentLists.get(consumer).add(new ConsumerAssignment.AssignedSegment(
-                            segment.segmentId(), segment.hashRange(), segmentTopic, List.of()));
-                } else {
-                    // Shared segment: every attached consumer subscribes Key_Shared declaring the
-                    // segment's full (immutable) bucket boundary list — WHO owns WHICH bucket is
-                    // decided broker-side by the segment dispatcher's deterministic spread, and
-                    // bucket handoffs on membership changes drain broker-side too. The controller
-                    // only directs membership.
-                    List<HashRange> boundaries = EntryBucketSplits.ranges(segment.entryBucketSplits());
-                    for (int c = 0; c < k; c++) {
-                        ConsumerSession consumer = sortedConsumers.get(consumerIndex++);
-                        assignmentLists.get(consumer).add(new ConsumerAssignment.AssignedSegment(
-                                segment.segmentId(), segment.hashRange(), segmentTopic, boundaries));
-                    }
-                }
-            }
-            // Consumers past consumerIndex found no segment with spare bucket capacity: they keep an
-            // empty assignment (idle) until the layout or the group changes.
         }
+        // Consumers that no segment had spare bucket capacity for keep an empty assignment (idle)
+        // until the layout or the group changes.
 
         Map<ConsumerSession, ConsumerAssignment> result = new LinkedHashMap<>();
         for (var entry : assignmentLists.entrySet()) {
@@ -931,6 +909,39 @@ public class SubscriptionCoordinator {
                     layout.getEpoch(), entry.getValue()));
         }
         return result;
+    }
+
+    /** How many consumers each segment gets: one, and more while consumers and bucket capacity are left. */
+    private int[] ownerCounts(List<SegmentInfo> segments, int consumerCount) {
+        int[] owners = new int[segments.size()];
+        Arrays.fill(owners, 1);
+        // Hand the surplus to segments that still have bucket capacity, round-robin in segment order.
+        int surplus = checkpointGroup ? 0 : consumerCount - segments.size();
+        boolean anyCapacityLeft = true;
+        while (surplus > 0 && anyCapacityLeft) {
+            anyCapacityLeft = false;
+            for (int i = 0; i < owners.length && surplus > 0; i++) {
+                if (owners[i] < segments.get(i).bucketCount()) {
+                    owners[i]++;
+                    surplus--;
+                    anyCapacityLeft = true;
+                }
+            }
+        }
+        return owners;
+    }
+
+    /** For each segment, the indexes of its owners. */
+    private static int[][] ownersInTurn(int consumerCount, int[] ownerCounts) {
+        int[][] owners = new int[ownerCounts.length][];
+        int consumerIndex = 0;
+        for (int i = 0; i < owners.length; i++) {
+            owners[i] = new int[ownerCounts[i]];
+            for (int n = 0; n < owners[i].length; n++) {
+                owners[i][n] = consumerIndex++ % consumerCount;
+            }
+        }
+        return owners;
     }
 
     private Map<ConsumerSession, ConsumerAssignment> rebalanceAndNotify(RebalanceReason reason) {
