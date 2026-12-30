@@ -52,8 +52,13 @@ import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.systopic.NamespaceEventsSystemTopicFactory;
 import org.apache.pulsar.broker.systopic.SystemTopicClient;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.events.ActionType;
 import org.apache.pulsar.common.events.EventType;
@@ -62,6 +67,7 @@ import org.apache.pulsar.common.events.TopicPoliciesEvent;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.AutoSubscriptionCreationOverride;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
@@ -1200,5 +1206,71 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
                 .describedAs("no read inside a stale-read window took the retry branch, so the correct policy above"
                         + " came from somewhere other than the behaviour under test")
                 .isPositive();
+    }
+
+    @Test(timeOut = 60_000)
+    public void testSubscribeToExistingSubscriptionAfterServiceIsClosed() throws Exception {
+        final String topic = "persistent://" + NAMESPACE1 + "/test" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, "sub", MessageId.earliest);
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).create();
+        producer.send("message");
+
+        // A broker that is shutting down closes the service first, and serves its topics until they are unloaded.
+        pulsar.getTopicPoliciesService().close();
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscribe();
+        final Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(message);
+        assertEquals("message", message.getValue());
+
+        // The subscription of a reader isn't durable.
+        @Cleanup
+        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic).startMessageId(MessageId.earliest)
+                .create();
+        assertNotNull(reader.readNext(10, TimeUnit.SECONDS));
+    }
+
+    @Test(timeOut = 60_000)
+    public void testSubscribeToMissingSubscriptionAfterServiceIsClosed() throws Exception {
+        final String topic = "persistent://" + NAMESPACE1 + "/test" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topic);
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).create();
+
+        pulsar.getTopicPoliciesService().close();
+
+        // Whether the subscription may be created isn't known without the policies. The client retries until its
+        // timeout.
+        @Cleanup
+        PulsarClient client = PulsarClient.builder().serviceUrl(lookupUrl.toString())
+                .operationTimeout(5, TimeUnit.SECONDS).lookupTimeout(5, TimeUnit.SECONDS).build();
+        Assertions.assertThatThrownBy(() -> client.newConsumer().topic(topic).subscriptionName("sub").subscribe())
+                .isInstanceOf(PulsarClientException.class)
+                .hasMessageContaining("is closed");
+        assertFalse(pulsar.getBrokerService().getTopicReference(topic).orElseThrow().getSubscriptions()
+                .containsKey("sub"));
+    }
+
+    @Test(timeOut = 60_000)
+    public void testSubscribeWhenTopicPolicyForbidsCreatingSubscriptions() throws Exception {
+        final String topic = "persistent://" + NAMESPACE1 + "/test" + UUID.randomUUID();
+        final TopicName topicName = TopicName.get(topic);
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, "existing", MessageId.earliest);
+        admin.topicPolicies().setAutoSubscriptionCreation(topic,
+                AutoSubscriptionCreationOverride.builder().allowAutoSubscriptionCreation(false).build());
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(
+                pulsar.getBrokerService().isAllowAutoSubscriptionCreationAsync(topicName).get()).isFalse());
+
+        Assertions.assertThatThrownBy(
+                        () -> pulsarClient.newConsumer().topic(topic).subscriptionName("missing").subscribe())
+                .isInstanceOf(PulsarClientException.SubscriptionNotFoundException.class);
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("existing").subscribe();
+        assertTrue(consumer.isConnected());
     }
 }

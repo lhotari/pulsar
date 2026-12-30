@@ -2554,10 +2554,19 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                         new ConsumerBusyException("Topic reached max consumers limit");
                                 return FutureUtil.failedFuture(t);
                             }
-                            return service.isAllowAutoSubscriptionCreationAsync(topicName)
+                            // Only creating a durable subscription of a persistent topic needs the policies. Don't ask
+                            // for them otherwise: a broker that is shutting down has closed the topic policies service,
+                            // but still serves its topics until their bundles are unloaded.
+                            boolean existedBefore = topic.getSubscriptions().containsKey(subscriptionName);
+                            CompletableFuture<Boolean> isAllowedAutoSubscriptionCreationFuture =
+                                    isDurable && topic.isPersistent() && !existedBefore
+                                            ? service.isAllowAutoSubscriptionCreationAsync(topicName)
+                                            : CompletableFuture.completedFuture(true);
+                            return isAllowedAutoSubscriptionCreationFuture
                                     .thenCompose(isAllowedAutoSubscriptionCreation -> {
-                                        boolean subscriptionExists =
-                                                topic.getSubscriptions().containsKey(subscriptionName);
+                                        // It can have been created while the policies were read.
+                                        boolean subscriptionExists = existedBefore
+                                                || topic.getSubscriptions().containsKey(subscriptionName);
                                         // If subscription is as "a/b". The url of HTTP API that defined as
                                         // "{tenant}/{namespace}/{topic}/{subscription}" will be like below:
                                         // "public/default/tp/a/b", then the broker will assume it is a topic that
