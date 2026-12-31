@@ -664,6 +664,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                 CompletableFuture<Void> completableFuture = new CompletableFuture<>();
         //Wait TB recover completely.
         getTransactionBufferFuture().thenRun(() -> {
+            checkNoAppendQueued(txnID);
             ByteBuf commitMarker = Markers.newTxnCommitMarker(-1L, txnID.getMostSigBits(),
                     txnID.getLeastSigBits());
             try {
@@ -710,8 +711,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                 CompletableFuture<Void> completableFuture = new CompletableFuture<>();
         //Wait TB recover completely.
         getTransactionBufferFuture().thenRun(() -> {
-            //no message sent, need not to add abort mark by txn timeout.
-            if (!checkIfReady()) {
+            if (!checkIfMarkerNeededForAbort(txnID)) {
                 completableFuture.complete(null);
                 return;
             }
@@ -755,6 +755,40 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             return null;
         });
         return completableFuture;
+    }
+
+    /**
+     * Without a snapshot, the abort needs no marker, since the first snapshot is taken before the first message of a
+     * transaction is written. This doesn't hold if that snapshot couldn't be stored or has been removed.
+     * After the buffer is closed, the abort fails: the next owner of the topic finds the open transaction again.
+     */
+    private boolean checkIfMarkerNeededForAbort(TxnID txnID) {
+        // The messages that waited for the first snapshot go to the ledger under this lock, after the state is ready
+        synchronized (pendingAppendingTxnBufferTasks) {
+            checkNoAppendQueued(txnID);
+            // Read once, since the buffer can be closed at any time
+            return switch (getState()) {
+                case Ready -> true;
+                case NoSnapshot, FirstSnapshotting -> false;
+                default -> throw new CompletionException(
+                        new BrokerServiceException.ServiceUnitNotReadyException("Topic is closed"));
+            };
+        }
+    }
+
+    /**
+     * Fails while a message of the transaction waits for the first snapshot: it would be written after the marker and
+     * open the transaction again. The transaction coordinator repeats the request.
+     */
+    private void checkNoAppendQueued(TxnID txnID) {
+        synchronized (pendingAppendingTxnBufferTasks) {
+            for (PendingAppendTask task : pendingAppendingTxnBufferTasks) {
+                if (task instanceof PendingAppendingTxnBufferTask txnTask && txnTask.txnId.equals(txnID)) {
+                    throw new CompletionException(new BrokerServiceException.ServiceUnitNotReadyException(
+                            "A message of the transaction " + txnID + " waits for the first snapshot"));
+                }
+            }
+        }
     }
 
     private void checkAppendMarkerException(ManagedLedgerException exception) {
