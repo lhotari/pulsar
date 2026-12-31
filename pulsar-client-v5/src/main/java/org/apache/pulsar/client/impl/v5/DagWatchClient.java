@@ -85,6 +85,7 @@ final class DagWatchClient implements DagWatchSession, AutoCloseable {
      */
     private final Object attachLock = new Object();
     private volatile boolean usingProxy = false;
+    private volatile boolean proxyBackendTls = false;
     /** Canonical topic://t/n/x identity returned by the broker. Resolved on the first
      *  update; used as the parent topic when computing segment:// URIs for real DAGs. */
     private volatile TopicName resolvedTopicName;
@@ -112,13 +113,21 @@ final class DagWatchClient implements DagWatchSession, AutoCloseable {
      * @return a future that completes with the initial layout
      */
     CompletableFuture<ClientSegmentLayout> start() {
-        v4Client.getConnection(topicName.toString())
+        connect()
                 .thenAccept(this::attach)
                 .exceptionally(ex -> {
                     initialLayoutFuture.completeExceptionally(ex);
                     return null;
                 });
         return initialLayoutFuture;
+    }
+
+    /** Connect to any broker for the topic, keeping what the lookup says about a proxy. */
+    private CompletableFuture<ClientCnx> connect() {
+        return v4Client.getConnectionWithLookup(topicName.toString()).thenApply(connected -> {
+            proxyBackendTls = connected.lookupResult().isProxyBackendTls();
+            return connected.cnx();
+        });
     }
 
     /**
@@ -297,7 +306,7 @@ final class DagWatchClient implements DagWatchSession, AutoCloseable {
         if (closed) {
             return;
         }
-        v4Client.getConnection(topicName.toString())
+        connect()
                 .thenAccept(this::attach)
                 .exceptionally(ex -> {
                     log.warn().exceptionMessage(ex)
@@ -310,6 +319,11 @@ final class DagWatchClient implements DagWatchSession, AutoCloseable {
     /** Whether the DAG-watch connection was established through a proxy. */
     boolean isUsingProxy() {
         return usingProxy;
+    }
+
+    /** Behind a proxy: whether the proxy connects to the brokers with TLS. */
+    boolean isProxyBackendTls() {
+        return proxyBackendTls;
     }
 
     ClientSegmentLayout currentLayout() {

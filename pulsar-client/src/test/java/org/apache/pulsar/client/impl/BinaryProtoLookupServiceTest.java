@@ -66,6 +66,7 @@ import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.BaseCommand.Type;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace.Mode;
+import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse;
 import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.lookup.GetTopicsResult;
 import org.apache.pulsar.common.naming.NamespaceName;
@@ -84,6 +85,7 @@ public class BinaryProtoLookupServiceTest {
     private BinaryProtoLookupService lookup;
     private TopicName topicName;
     private ExecutorService internalExecutor;
+    private ClientCnx brokerCnx;
 
     @AfterMethod
     public void cleanup() throws Exception {
@@ -100,6 +102,7 @@ public class BinaryProtoLookupServiceTest {
         CompletableFuture<LookupDataResult> lookupFuture2 = CompletableFuture.completedFuture(lookupResult2);
 
         ClientCnx clientCnx = mock(ClientCnx.class);
+        brokerCnx = clientCnx;
         AtomicInteger lookupInvocationCounter = new AtomicInteger();
         doAnswer(invocation -> {
             ByteBuf byteBuf = invocation.getArgument(0);
@@ -207,6 +210,25 @@ public class BinaryProtoLookupServiceTest {
         });
         lookup.getPartitionedTopicMetadata(topicName, true, true).get();
         assertEquals(successCommand.get().getType(), Type.PARTITIONED_METADATA);
+    }
+
+    /** The scheme of the URL that a proxy answers with says whether it uses TLS with the brokers. */
+    @Test
+    public void testProxyBackendTlsIsReadFromTheSchemeInAnyCase() throws Exception {
+        for (String url : List.of("pulsar+ssl://broker:6651", "PULSAR+SSL://broker:6651", "pulsar://broker:6650")) {
+            var response = new CommandLookupTopicResponse()
+                    .setResponse(CommandLookupTopicResponse.LookupType.Connect)
+                    .setBrokerServiceUrl(url)
+                    .setBrokerServiceUrlTls(url)
+                    .setProxyThroughServiceUrl(true);
+            var answer = CompletableFuture.completedFuture(new LookupDataResult(response));
+            doAnswer(invocation -> {
+                invocation.<ByteBuf>getArgument(0).release();
+                return answer;
+            }).when(brokerCnx).newLookup(any(ByteBuf.class), anyLong());
+
+            assertEquals(lookup.getBroker(topicName).get().isProxyBackendTls(), !url.startsWith("pulsar:"), url);
+        }
     }
 
     private static LookupDataResult createLookupDataResult(String brokerUrl, boolean redirect) throws Exception {

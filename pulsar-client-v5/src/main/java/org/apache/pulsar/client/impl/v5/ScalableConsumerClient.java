@@ -183,30 +183,10 @@ final class ScalableConsumerClient implements ScalableConsumerSession, AutoClose
 
         DagWatchClient watch = new DagWatchClient(v4Client, topicName, createIfMissing);
         watch.start()
-                .thenCompose(layout -> {
-                    if (watch.isUsingProxy()) {
-                        // Behind a proxy the controller's advertised address isn't reachable
-                        // directly. Pair to any broker through the proxy; that broker forwards the
-                        // subscribe to the controller and relays assignment updates back.
-                        log.debug().log("Connecting through proxy to any broker for subscribe");
-                        return v4Client.getAnyBrokerProxyConnection();
-                    }
-                    String controllerUrl = layout.controllerBrokerUrl();
-                    if (controllerUrl == null || controllerUrl.isEmpty()) {
-                        // Controller leader election hasn't completed yet (or the broker
-                        // doesn't advertise the URL). Fall back to the configured
-                        // service URL — any broker will forward the subscribe request
-                        // to the controller via getOrCreateController.
-                        log.info()
-                                .log("Layout has no controller URL; connecting to service URL");
-                        return v4Client.getConnectionToServiceUrl();
-                    }
-                    URI uri = URI.create(controllerUrl);
-                    InetSocketAddress addr = InetSocketAddress.createUnresolved(
-                            uri.getHost(), uri.getPort());
-                    return v4Client.getConnection(addr, addr,
-                            v4Client.getCnxPool().genRandomKeyToSelectCon());
-                })
+                .thenCompose(layout -> closed
+                        ? CompletableFuture.failedFuture(
+                                new PulsarClientException.AlreadyClosedException("Session closed"))
+                        : connectToController(watch, layout))
                 .whenComplete((cnx, ex) -> {
                     // Close the watch session as soon as we have the controller URL —
                     // the controller pushes assignment updates directly, so we don't
@@ -256,6 +236,34 @@ final class ScalableConsumerClient implements ScalableConsumerSession, AutoClose
                     return null;
                 });
         return result;
+    }
+
+    /**
+     * Connect to the controller leader that the layout names: only the leader serves a subscribe. Behind a proxy
+     * the connection goes through the proxy, and the URL's scheme follows the proxy's connections to the brokers.
+     */
+    private CompletableFuture<ClientCnx> connectToController(DagWatchClient watch, ClientSegmentLayout layout) {
+        String plainUrl = layout.controllerBrokerUrl();
+        String tlsUrl = layout.controllerBrokerUrlTls();
+        boolean proxied = watch.isUsingProxy();
+        String url = null;
+        if (plainUrl != null || tlsUrl != null) {
+            boolean tls = proxied ? watch.isProxyBackendTls() : v4Client.getConfiguration().isUseTls();
+            url = tls ? tlsUrl : plainUrl;
+        }
+        if (url == null || url.isEmpty()) {
+            return connectToAnyBroker(proxied);
+        }
+        URI uri = URI.create(url);
+        InetSocketAddress address = InetSocketAddress.createUnresolved(uri.getHost(), uri.getPort());
+        int key = v4Client.getCnxPool().genRandomKeyToSelectCon();
+        return proxied ? v4Client.getProxyConnection(address, key) : v4Client.getConnection(address, address, key);
+    }
+
+    /** The leader isn't elected yet, or the broker advertises no URL of the wanted kind. */
+    private CompletableFuture<ClientCnx> connectToAnyBroker(boolean proxied) {
+        log.info().log("Layout has no controller URL; connecting to any broker");
+        return proxied ? v4Client.getAnyBrokerProxyConnection() : v4Client.getConnectionToServiceUrl();
     }
 
     @Override

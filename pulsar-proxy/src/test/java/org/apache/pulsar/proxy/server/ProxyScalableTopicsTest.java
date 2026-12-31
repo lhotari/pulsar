@@ -40,8 +40,8 @@ import org.testng.annotations.Test;
  * <ul>
  *   <li>the DAG-watch lookup and per-segment producer/consumer connections ride the proxy's
  *       transparent (direct) mode via ordinary {@code topic://} / {@code segment://} lookups;</li>
- *   <li>the consumer's controller subscribe isn't tied to a specific broker, so it's sent over an
- *       any-broker connection that the proxy pairs to a broker it selects.</li>
+ *   <li>a {@code STREAM} or {@code CHECKPOINT} consumer's subscribe needs the controller leader, which the
+ *       client reaches by name through the proxy; see {@link ProxyScalableTopicsControllerLeaderTest}.</li>
  * </ul>
  */
 public class ProxyScalableTopicsTest extends ProxyMultiBrokerBaseTest {

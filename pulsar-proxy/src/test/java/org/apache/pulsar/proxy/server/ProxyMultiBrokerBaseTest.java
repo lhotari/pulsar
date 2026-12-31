@@ -63,6 +63,7 @@ public abstract class ProxyMultiBrokerBaseTest extends MultiBrokerBaseTest {
     @Override
     protected void additionalSetup() throws Exception {
         var proxyConfig = initializeProxyConfig();
+        customizeProxyConfig(proxyConfig);
         proxyClientAuthentication = AuthenticationFactory.create(proxyConfig.getBrokerClientAuthenticationPlugin(),
                 proxyConfig.getBrokerClientAuthenticationParameters());
         proxyClientAuthentication.start();
@@ -87,6 +88,9 @@ public abstract class ProxyMultiBrokerBaseTest extends MultiBrokerBaseTest {
 
         proxiedAdmin = PulsarAdmin.builder().serviceHttpUrl(getProxyHttpServiceUrl()).build();
         proxiedAdmin = customizeProxiedAdmin(proxiedAdmin);
+    }
+
+    protected void customizeProxyConfig(ProxyConfiguration proxyConfig) {
     }
 
     protected PulsarAdmin customizeProxiedAdmin(PulsarAdmin proxiedAdmin) {
@@ -124,5 +128,9 @@ public abstract class ProxyMultiBrokerBaseTest extends MultiBrokerBaseTest {
 
     public String getProxyServiceUrl() {
         return proxyService.getServiceUrl();
+    }
+
+    public String getProxyServiceUrlTls() {
+        return proxyService.getServiceUrlTls();
     }
 }
