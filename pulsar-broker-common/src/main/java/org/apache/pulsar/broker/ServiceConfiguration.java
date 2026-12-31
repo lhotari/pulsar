@@ -648,6 +648,16 @@ public class ServiceConfiguration implements PulsarConfiguration {
             + " terminationGracePeriodSeconds in Kubernetes, that limit has to be longer than this time."
     )
     private long brokerShutdownTimeoutMs = 60000;
+    @FieldContext(
+        category = CATEGORY_SERVER,
+        dynamic = true,
+        minValue = 1,
+        doc = "The maximum number of bundles that the broker unloads at the same time when it shuts down. The bundles"
+            + " have to be unloaded within brokerShutdownTimeoutMs. A lower value spreads the reconnecting clients"
+            + " and the topic loading of the other brokers over a longer time; 1 unloads one bundle after another."
+            + " The extensible load manager hands over its bundles before that, without this limit."
+    )
+    private int brokerShutdownMaxConcurrentUnload = 32;
 
     @FieldContext(
         category = CATEGORY_SERVER,

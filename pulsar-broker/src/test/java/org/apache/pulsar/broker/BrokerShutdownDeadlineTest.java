@@ -21,8 +21,12 @@ package org.apache.pulsar.broker;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -38,9 +42,11 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerImpl;
+import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.Producer;
@@ -170,6 +176,49 @@ public class BrokerShutdownDeadlineTest {
         for (int i = 0; i < 8; i++) {
             assertServedWithin(Duration.ofSeconds(10), otherBroker, namespace + "/topic-" + i);
         }
+    }
+
+    /** 16 bundles take a second each, and the shutdown has 8 seconds for unloading them and closing the services. */
+    @Test(timeOut = 180_000)
+    public void bundlesAreUnloadedConcurrently() throws Exception {
+        AtomicInteger maxUnloading = new AtomicInteger();
+        PulsarService broker = startBrokerWithSlowBundles(4, maxUnloading);
+
+        closeAsync(broker).get(10, TimeUnit.SECONDS);
+
+        assertThat(maxUnloading).hasValue(4);
+    }
+
+    @Test(timeOut = 180_000)
+    public void bundlesUnloadedOneByOneDoNotFitInTheTimeout() throws Exception {
+        AtomicInteger maxUnloading = new AtomicInteger();
+        PulsarService broker = startBrokerWithSlowBundles(1, maxUnloading);
+
+        assertThatThrownBy(() -> closeAsync(broker).get(12, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class);
+        assertThat(maxUnloading).hasValue(1);
+    }
+
+    private PulsarService startBrokerWithSlowBundles(int maxConcurrentUnload, AtomicInteger maxUnloading)
+            throws Exception {
+        PulsarService broker = startBroker(ModularLoadManagerImpl.class.getName(), bookkeeper.getZookeeperPort());
+        broker.getConfiguration().setBrokerShutdownTimeoutMs(10_000);
+        broker.getConfiguration().setBrokerShutdownMaxConcurrentUnload(maxConcurrentUnload);
+        createNamespace(broker, 16);
+        for (int i = 0; broker.getNamespaceService().getOwnedServiceUnits().stream()
+                .filter(bundle -> bundle.getNamespaceObject().toString().equals(namespace)).count() < 16; i++) {
+            broker.getAdminClient().lookups().lookupTopic(namespace + "/topic-" + i);
+        }
+        NamespaceService namespaceService = spy(broker.getNamespaceService());
+        AtomicInteger unloading = new AtomicInteger();
+        doAnswer(invocation -> {
+            maxUnloading.accumulateAndGet(unloading.incrementAndGet(), Math::max);
+            CompletableFuture<?> future = (CompletableFuture<?>) invocation.callRealMethod();
+            return future.thenRunAsync(() -> { }, CompletableFuture.delayedExecutor(1, TimeUnit.SECONDS))
+                    .whenComplete((__, ___) -> unloading.decrementAndGet());
+        }).when(namespaceService).unloadNamespaceBundle(any(), anyLong(), any(), anyBoolean());
+        broker.setNsService(namespaceService);
+        return broker;
     }
 
     /** A new client can publish through the other broker long before the first broker's session expires. */

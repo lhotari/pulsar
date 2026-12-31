@@ -79,6 +79,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
@@ -1437,8 +1438,9 @@ public class BrokerService implements Closeable {
      * <ul>
      * <li>First it makes current broker unavailable and isolates from the clusters so, it will not serve any new
      * requests.</li>
-     * <li>Second it starts unloading namespace bundle one by one without closing the connection in order to avoid
-     * disruption for other namespacebundles which are sharing the same connection from the same client.</li>
+     * <li>Second it starts unloading namespace bundles, at most brokerShutdownMaxConcurrentUnload at the same time,
+     * without closing the connection in order to avoid disruption for other namespacebundles which are sharing the
+     * same connection from the same client.</li>
      * </ul>
      */
     public void unloadNamespaceBundlesGracefully() {
@@ -1479,36 +1481,22 @@ public class BrokerService implements Closeable {
             if (serviceUnits != null) {
                 RateLimiter rateLimiter = maxConcurrentUnload > 0 ? RateLimiter.create(maxConcurrentUnload) : null;
                 AtomicInteger skippedBundles = new AtomicInteger();
-                serviceUnits.forEach(su -> {
-                    if (su != null) {
-                        try {
-                            if (rateLimiter != null && !rateLimiter.tryAcquire(1,
-                                    pulsar.getRemainingServiceCloseNanos(), TimeUnit.NANOSECONDS)) {
-                                skippedBundles.incrementAndGet();
-                                return;
-                            }
-                            long remaining = pulsar.getRemainingServiceCloseNanos();
-                            if (remaining <= 0) {
-                                skippedBundles.incrementAndGet();
-                                return;
-                            }
-                            long timeout = Math.min(remaining, MILLISECONDS.toNanos(
-                                    pulsar.getConfiguration().getNamespaceBundleUnloadingTimeoutMs()));
-                            pulsar.getNamespaceService().unloadNamespaceBundle(su, timeout, TimeUnit.NANOSECONDS,
-                                    closeWithoutWaitingClientDisconnect).get(timeout, TimeUnit.NANOSECONDS);
-                        } catch (Exception e) {
-                            if (e instanceof ExecutionException
-                                    && e.getCause() instanceof ServiceUnitNotReadyException) {
-                                log.warn()
-                                        .attr("su", su)
-                                        .exceptionMessage(e)
-                                        .log("Failed to unload namespace bundle");
-                            } else {
-                                log.warn().attr("su", su).exception(e).log("Failed to unload namespace bundle");
-                            }
+                // Threads instead of asynchronous calls, since starting to unload a bundle can block
+                ExecutorService unloadExecutor = Executors.newFixedThreadPool(
+                        Math.max(1, Math.min(serviceUnits.size(),
+                                pulsar.getConfiguration().getBrokerShutdownMaxConcurrentUnload())),
+                        new DefaultThreadFactory("pulsar-shutdown-unload", true));
+                try {
+                    serviceUnits.forEach(su -> unloadExecutor.execute(() -> {
+                        if (!unloadNamespaceBundleAtShutdown(su, rateLimiter, closeWithoutWaitingClientDisconnect)) {
+                            skippedBundles.incrementAndGet();
                         }
-                    }
-                });
+                    }));
+                    unloadExecutor.shutdown();
+                    unloadExecutor.awaitTermination(pulsar.getRemainingServiceCloseNanos(), TimeUnit.NANOSECONDS);
+                } finally {
+                    skippedBundles.addAndGet(unloadExecutor.shutdownNow().size());
+                }
                 double closeTopicsTimeSeconds =
                         TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - closeTopicsStartTime))
                                 / 1000.0;
@@ -1536,6 +1524,38 @@ public class BrokerService implements Closeable {
             }
             unloaded = true;
         }
+    }
+
+    /** Returns false if the bundle isn't unloaded because the shutdown's time for it is over. */
+    private boolean unloadNamespaceBundleAtShutdown(NamespaceBundle su, RateLimiter rateLimiter,
+                                                    boolean closeWithoutWaitingClientDisconnect) {
+        try {
+            if (rateLimiter != null && !rateLimiter.tryAcquire(1,
+                    pulsar.getRemainingServiceCloseNanos(), TimeUnit.NANOSECONDS)) {
+                return false;
+            }
+            long remaining = pulsar.getRemainingServiceCloseNanos();
+            if (remaining <= 0 || Thread.currentThread().isInterrupted()) {
+                return false;
+            }
+            // The bundle can have moved to another broker while it waited for its turn. The extensible load manager
+            // would unload it there.
+            if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)
+                    && !pulsar.getNamespaceService().isServiceUnitOwned(su)) {
+                return true;
+            }
+            long timeout = Math.min(remaining, MILLISECONDS.toNanos(
+                    pulsar.getConfiguration().getNamespaceBundleUnloadingTimeoutMs()));
+            pulsar.getNamespaceService().unloadNamespaceBundle(su, timeout, TimeUnit.NANOSECONDS,
+                    closeWithoutWaitingClientDisconnect).get(timeout, TimeUnit.NANOSECONDS);
+        } catch (Exception e) {
+            if (e instanceof ExecutionException && e.getCause() instanceof ServiceUnitNotReadyException) {
+                log.warn().attr("su", su).exceptionMessage(e).log("Failed to unload namespace bundle");
+            } else {
+                log.warn().attr("su", su).exception(e).log("Failed to unload namespace bundle");
+            }
+        }
+        return true;
     }
 
     public CompletableFuture<Optional<Topic>> getTopicIfExists(final String topic) {
