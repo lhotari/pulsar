@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.CustomLog;
@@ -72,6 +73,10 @@ public class PulsarMockLedgerHandle extends LedgerHandle {
     final AtomicInteger asyncCloseCount = new AtomicInteger(0);
     // Like LedgerHandle, whose close is final even when it fails: a later close replays the failure instead of retrying
     private volatile Throwable closeFailure;
+    // Set while the ledger stores adds without responding to them, see failCloseAndAddsInFlight
+    private volatile Throwable programmedCloseFailure;
+    // Fail the stored adds that got no response
+    private final Queue<Runnable> addsInFlight = new ConcurrentLinkedQueue<>();
     // Count for total length of the entries
     final AtomicLong totalLengthCounter = new AtomicLong(0);
 
@@ -95,6 +100,15 @@ public class PulsarMockLedgerHandle extends LedgerHandle {
                 bk::getReadHandleInterceptor, totalLengthCounter);
     }
 
+    /**
+     * From now on, adds are stored but get no response until the ledger is closed, which fails them and then fails
+     * itself. This is how a LedgerHandle behaves when it can't write the closed state to the metadata: it has already
+     * failed the adds in flight, and recovering the ledger finds the ones that reached the bookies.
+     */
+    public void failCloseAndAddsInFlight(int rc) {
+        programmedCloseFailure = BKException.create(rc);
+    }
+
     @Override
     public void asyncClose(CloseCallback cb, Object ctx) {
         asyncCloseCount.incrementAndGet();
@@ -102,6 +116,14 @@ public class PulsarMockLedgerHandle extends LedgerHandle {
         CompletableFuture<Void> closeResult;
         if (previousFailure != null) {
             closeResult = FutureUtils.exception(previousFailure);
+        } else if (programmedCloseFailure != null) {
+            closeResult = CompletableFuture.runAsync(() -> {
+                fenced = true;
+                Runnable failAdd;
+                while ((failAdd = addsInFlight.poll()) != null) {
+                    failAdd.run();
+                }
+            }, bk.executor).thenCompose(ignore -> FutureUtils.exception(programmedCloseFailure));
         } else {
             closeResult = bk.getProgrammedFailure().thenComposeAsync((res) -> {
                 fenced = true;
@@ -237,6 +259,9 @@ public class PulsarMockLedgerHandle extends LedgerHandle {
                         fenced = true;
                         cb.addComplete(PulsarMockBookKeeper.getExceptionCode(exception),
                                        PulsarMockLedgerHandle.this, LedgerHandle.INVALID_ENTRY_ID, ctx);
+                    } else if (programmedCloseFailure != null) {
+                        addsInFlight.add(() -> cb.addComplete(BKException.Code.LedgerClosedException,
+                                PulsarMockLedgerHandle.this, entryId, ctx));
                     } else {
                         long responseDelayMillis = bk.getNextAddEntryResponseDelayMillis();
                         if (responseDelayMillis > 0) {
