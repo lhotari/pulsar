@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Getter;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
@@ -86,6 +87,43 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
     private final AtomicBoolean layoutWritten = new AtomicBoolean();
     private final ScalableTopicMetrics metrics;
     private final ScalableTopicMetrics.Request request;
+
+    private static final long MAX_RELOAD_DELAY_SECONDS = 60;
+
+    /** Counts the starts and ends of metadata reads. Guarded by this, as the fields up to failedReloads. */
+    private long clock;
+    /** Whether the metadata has changed since the last read for a notification started. */
+    private boolean reloadWanted;
+    private int unfinishedReads;
+    /** How many of the unfinished reads have exceeded the operation timeout. */
+    private int overdueReads;
+    /** The start of the latest read that was answered. */
+    private long answeredStart;
+    /** The start of the latest read without an answer that the scheduled retry stands in for. */
+    private long retriedStart;
+    /** The scheduled retry, or null. */
+    private CompletableFuture<Void> retry;
+    private int failedReloads;
+
+    /** What {@link #start} builds its response from. */
+    private volatile Snapshot initialSnapshot;
+    /** What the layout sent last was built from. This and the next field are only used by the event loop. */
+    private Snapshot sentSnapshot;
+    private boolean layoutSent;
+
+    private static final class MetadataRead {
+        private final long start;
+        private long end;
+        private boolean overdue;
+
+        private MetadataRead(long start) {
+            this.start = start;
+        }
+    }
+
+    /** The topic's metadata as it was at some time between start and end, or empty if there was none. */
+    private record Snapshot(long start, long end, Optional<ScalableTopicMetadata> metadata) {
+    }
 
     public DagWatchSession(long sessionId,
                            TopicName topicName,
@@ -157,10 +195,11 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
         // and we don't accumulate stale store-level listeners over time.
         resources.registerPathListener(this);
 
-        return resources.getScalableTopicMetadataAsync(topicName, true)
-                .thenCompose(optMd -> {
-                    if (optMd.isPresent()) {
-                        return buildResponse(optMd.get());
+        return readMetadata(topicName, beginRead())
+                .thenCompose(snapshot -> {
+                    initialSnapshot = snapshot;
+                    if (snapshot.metadata().isPresent()) {
+                        return buildResponse(snapshot.metadata().get());
                     }
                     if (topicName.getDomain() == TopicDomain.persistent) {
                         return buildSyntheticResponse();
@@ -177,6 +216,145 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
                     return CompletableFuture.failedFuture(
                             new IllegalStateException("Scalable topic not found: " + topicName));
                 });
+    }
+
+    private synchronized MetadataRead beginRead() {
+        unfinishedReads++;
+        return new MetadataRead(++clock);
+    }
+
+    private CompletableFuture<Snapshot> readMetadata(TopicName topic, MetadataRead read) {
+        CompletableFuture<Optional<ScalableTopicMetadata>> metadata;
+        try {
+            metadata = resources.getScalableTopicMetadataAsync(topic, true);
+        } catch (RuntimeException e) {
+            metadata = CompletableFuture.failedFuture(e);
+        }
+        // Nothing else is sure to end a read that the metadata store doesn't answer.
+        metadata.handle((__, ___) -> true)
+                .completeOnTimeout(false, resources.getOperationTimeoutSec(), TimeUnit.SECONDS)
+                .thenAccept(ended -> {
+                    if (!ended) {
+                        readOverdue(read);
+                    }
+                });
+        return metadata.handle((result, failure) -> {
+            long end = readEnded(read, failure == null);
+            if (failure != null) {
+                throw FutureUtil.wrapToCompletionException(failure);
+            }
+            return new Snapshot(read.start, end, result);
+        });
+    }
+
+    private long readEnded(MetadataRead read, boolean answered) {
+        long end;
+        synchronized (this) {
+            end = ++clock;
+            read.end = end;
+            unfinishedReads--;
+            if (read.overdue) {
+                overdueReads--;
+            }
+            if (answered) {
+                answeredStart = Math.max(answeredStart, read.start);
+                if (answeredStart >= retriedStart) {
+                    failedReloads = 0;
+                    cancelRetry();
+                }
+            }
+        }
+        reloadIfWanted();
+        return end;
+    }
+
+    private void readOverdue(MetadataRead read) {
+        boolean anotherFollows;
+        synchronized (this) {
+            if (read.end > 0) {
+                return;
+            }
+            read.overdue = true;
+            overdueReads++;
+            anotherFollows = reloadWanted;
+        }
+        log.warn().log("The metadata store hasn't answered a read of the topic's metadata in time");
+        if (anotherFollows) {
+            reloadIfWanted();
+        } else {
+            reloadLater(read);
+        }
+    }
+
+    /**
+     * Read the changed metadata once the reads before have ended or exceeded the operation timeout. So at most one more
+     * unanswered read is added in that time.
+     */
+    private void reloadIfWanted() {
+        MetadataRead read;
+        synchronized (this) {
+            if (!reloadWanted || closed || unfinishedReads > overdueReads) {
+                return;
+            }
+            reloadWanted = false;
+            read = beginRead();
+        }
+        CompletableFuture<Snapshot> snapshot = readMetadata(topicName, read);
+        snapshot.whenComplete((ignored, error) -> {
+            if (error != null) {
+                recordWatchUpdate(false);
+                reloadLater(read);
+            }
+        });
+        snapshot.thenAccept(result -> {
+            if (result.metadata().isPresent()) {
+                onMetadataChanged(result);
+            }
+        });
+    }
+
+    /**
+     * Read again after a delay, as the read has failed or isn't answered: the notification has been used up, and no
+     * other one might follow. There is one retry at a time. It isn't needed anymore once this read or a later one is
+     * answered.
+     */
+    private void reloadLater(MetadataRead read) {
+        long delaySeconds;
+        synchronized (this) {
+            if (closed || read.start <= answeredStart) {
+                return;
+            }
+            retriedStart = Math.max(retriedStart, read.start);
+            if (retry != null) {
+                return;
+            }
+            delaySeconds = Math.min(1L << Math.min(failedReloads++, 6), MAX_RELOAD_DELAY_SECONDS);
+            retry = CompletableFuture.runAsync(this::retryReload,
+                    CompletableFuture.delayedExecutor(delaySeconds, TimeUnit.SECONDS));
+        }
+        log.warn().attr("delaySeconds", delaySeconds).log("Reading the topic's metadata again after a delay");
+    }
+
+    private void retryReload() {
+        synchronized (this) {
+            retry = null;
+        }
+        reload();
+    }
+
+    private synchronized void cancelRetry() {
+        if (retry != null) {
+            // Its task doesn't run then.
+            retry.cancel(false);
+            retry = null;
+        }
+    }
+
+    private void reload() {
+        synchronized (this) {
+            reloadWanted = true;
+        }
+        reloadIfWanted();
     }
 
     /**
@@ -205,13 +383,16 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
                                     return CompletableFuture.<ScalableTopicLayoutResponse>failedFuture(ex);
                                 }
                                 log.info().log("Auto-created scalable topic");
-                                return resources.getScalableTopicMetadataAsync(scalableTopicName, true)
-                                        .thenCompose(opt -> opt.isPresent()
-                                                ? buildResponse(opt.get())
-                                                : CompletableFuture.failedFuture(
-                                                        new IllegalStateException(
-                                                                "Scalable topic not found after "
-                                                                        + "auto-create: " + topicName)));
+                                return readMetadata(scalableTopicName, beginRead())
+                                        .thenCompose(snapshot -> {
+                                            initialSnapshot = snapshot;
+                                            return snapshot.metadata().isPresent()
+                                                    ? buildResponse(snapshot.metadata().get())
+                                                    : CompletableFuture.failedFuture(
+                                                            new IllegalStateException(
+                                                                    "Scalable topic not found after "
+                                                                            + "auto-create: " + topicName));
+                                        });
                             });
                 });
     }
@@ -306,31 +487,27 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
             return;
         }
         // Metadata changed — reload and push update
-        CompletableFuture<Optional<ScalableTopicMetadata>> metadata;
-        try {
-            metadata = resources.getScalableTopicMetadataAsync(topicName, true);
-        } catch (RuntimeException e) {
-            recordWatchUpdate(false);
-            throw e;
-        }
-        metadata.whenComplete((ignored, error) -> {
-            if (error != null) {
-                recordWatchUpdate(false);
-            }
-        });
-        metadata.thenAccept(optMd -> optMd.ifPresent(this::onMetadataChanged));
+        reload();
     }
 
     /**
      * Called when the metadata store watch fires (metadata changed).
      */
     public void onMetadataChanged(ScalableTopicMetadata newMetadata) {
+        long now;
+        synchronized (this) {
+            now = ++clock;
+        }
+        onMetadataChanged(new Snapshot(now, now, Optional.of(newMetadata)));
+    }
+
+    private void onMetadataChanged(Snapshot snapshot) {
         if (closed) {
             return;
         }
         CompletableFuture<ScalableTopicLayoutResponse> response;
         try {
-            response = buildResponse(newMetadata);
+            response = buildResponse(snapshot.metadata().orElseThrow());
         } catch (RuntimeException e) {
             recordWatchUpdate(false);
             throw e;
@@ -340,15 +517,51 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
                 recordWatchUpdate(false);
             }
         });
-        response.thenAccept(this::pushUpdate);
+        // On the event loop, where the order of the checks is the order of the writes.
+        response.thenAcceptAsync(update -> {
+            if (claimSend(snapshot)) {
+                pushUpdate(update);
+            }
+        }, cnx.ctx().executor());
+    }
+
+    /**
+     * Whether the layout built from the snapshot can be sent. The client must not get an earlier layout after a later
+     * one: a producer would go back to sealed segments. The snapshot is only sure to be the later one if its read
+     * started after the read of the layout sent last had ended. Called on the event loop, right before the layout is
+     * sent.
+     *
+     * <p>The client still gets the newest layout. If the read started before that of the layout sent last, any change
+     * that only this snapshot has came later than both starts. Its notification causes another read. If the read
+     * started later, but before the other one had ended, it can be the one that such a notification has caused, so
+     * the metadata is read again.
+     */
+    private boolean claimSend(Snapshot snapshot) {
+        if (sentSnapshot == null || snapshot.start() > sentSnapshot.end()) {
+            sentSnapshot = snapshot;
+            return true;
+        }
+        log.debug().log("Skipping a layout that can be earlier than the one sent last");
+        if (snapshot.start() > sentSnapshot.start()) {
+            reload();
+        }
+        return false;
+    }
+
+    /** Whether the client has got a layout, so that the session works. Called on the event loop. */
+    public boolean isLayoutSent() {
+        return layoutSent;
     }
 
     /**
      * Push the initial snapshot, completing the lookup request only when its write completes.
-     * Initial snapshots are not watch updates.
+     * Initial snapshots are not watch updates. If the client has already got a later layout, that one completes the
+     * request. Called on the connection's event loop.
      */
     public void pushInitialResponse(ScalableTopicLayoutResponse response) {
-        pushResponse(response, true);
+        if (initialSnapshot == null || claimSend(initialSnapshot)) {
+            pushResponse(response, true);
+        }
     }
 
     /**
@@ -369,7 +582,15 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
             // via persistent://... or short-form know the resolved name.
             ChannelFuture write = cnx.ctx().writeAndFlush(Commands.newScalableTopicUpdate(
                     sessionId, resolvedTopicName, dag));
-            write.addListener(future -> responseWritten(initial, future.isSuccess()));
+            layoutSent = true;
+            write.addListener(future -> {
+                responseWritten(initial, future.isSuccess());
+                if (!future.isSuccess()) {
+                    // The client doesn't have the layout, but this session counts it as sent. With a new connection,
+                    // the client starts a new session.
+                    cnx.ctx().close();
+                }
+            });
         } catch (RuntimeException e) {
             responseWritten(initial, false);
             throw e;
@@ -462,6 +683,7 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
 
     public void close() {
         closed = true;
+        cancelRetry();
         completeInitialRequest(false);
         stopMetricsTracking();
         // Drop ourselves from the resources' fan-out so the per-event dispatch skips
