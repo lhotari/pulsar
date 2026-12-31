@@ -222,16 +222,23 @@ public class TopicTransactionBufferAbortTest extends SharedPulsarBaseTest {
     }
 
     @Test
-    public void testAbortAfterFailedFirstSnapshot() throws Exception {
+    public void testEndAfterFailedFirstSnapshot() throws Exception {
         TopicTransactionBuffer buffer = newBuffer(
                 CompletableFuture.failedFuture(new IllegalStateException("no snapshot")));
         TxnID txn = new TxnID(0, 1);
-        assertThat(buffer.appendBufferToTxn(txn, 0, message())).failsWithin(10, TimeUnit.SECONDS)
-                .withThrowableThat().withMessageContaining("no snapshot");
+        CompletableFuture<Position> published = buffer.appendBufferToTxn(txn, 0, message());
+        // The message waits until the topic is closed
+        assertNotReady(buffer.abortTxn(txn, 0), "waits for the first snapshot");
+        assertNotReady(buffer.commitTxn(txn, 0), "waits for the first snapshot");
+        assertThat(published).isNotDone();
 
-        // The message isn't in the ledger, and an error would be repeated until the topic is loaded again
-        assertThat(buffer.abortTxn(txn, 0)).succeedsWithin(10, TimeUnit.SECONDS);
+        // The topic does this when the buffer closes it after the failure, but it has another buffer in this test
         buffer.closeAsync().get(10, TimeUnit.SECONDS);
+        assertThat(published).failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableThat().withMessageContaining("Topic is closed");
+        // The message is sent again to the next buffer of the topic, so the transaction can't end before
+        assertNotReady(buffer.abortTxn(txn, 0), "Topic is closed");
+        assertNotReady(buffer.commitTxn(txn, 0), "Topic is closed");
     }
 
     @DataProvider
