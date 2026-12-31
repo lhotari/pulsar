@@ -50,6 +50,8 @@ import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.ServerCnx;
+import org.apache.pulsar.common.api.proto.BaseCommand;
+import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.SegmentInfo;
@@ -132,6 +134,22 @@ public class DagWatchSessionLookupCompatibilityTest {
     }
 
     @Test
+    public void brokerWithoutAPlainUrlHasNoEntryInTheLayout() {
+        try (Fixture fixture = new Fixture()) {
+            var tlsOnly = LookupResult.builder().type(LookupResult.Type.BrokerUrl)
+                    .brokerServiceUrlTls("pulsar+ssl://broker:6651").build();
+            when(fixture.namespace.getBrokerServiceUrlAsync(eq(SegmentTopicName.fromParent(TOPIC, LEFT, 1)), any()))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.of(tlsOnly)));
+
+            fixture.notifyChange();
+
+            var layout = fixture.layouts.remove();
+            assertThat(layout.getSegmentBrokersCount()).isEqualTo(1);
+            assertThat(layout.getSegmentBrokerAt(0).getSegmentId()).isEqualTo(2);
+        }
+    }
+
+    @Test
     public void synchronousBuildFailureStillEscapesWithoutAdditionalWork() {
         try (Fixture fixture = new Fixture()) {
             var failure = new IllegalStateException("synchronous lookup failure");
@@ -152,6 +170,7 @@ public class DagWatchSessionLookupCompatibilityTest {
         private final MetadataStore store = mock(MetadataStore.class);
         private final ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
         private final Queue<ChannelPromise> writes = new ArrayDeque<>();
+        private final Queue<ScalableTopicDAG> layouts = new ArrayDeque<>();
         private final PrometheusRegistry registry = new PrometheusRegistry();
         private final InMemoryMetricReader reader = InMemoryMetricReader.create();
         private final SdkMeterProvider provider = SdkMeterProvider.builder().registerMetricReader(reader).build();
@@ -178,6 +197,7 @@ public class DagWatchSessionLookupCompatibilityTest {
                     .thenReturn(CompletableFuture.completedFuture(Optional.of(lookup)));
             when(ctx.writeAndFlush(any())).thenAnswer(invocation -> {
                 ByteBuf command = invocation.getArgument(0);
+                layouts.add(layoutOf(command));
                 command.release();
                 ChannelPromise write = new DefaultChannelPromise(mock(Channel.class), ImmediateEventExecutor.INSTANCE);
                 writes.add(write);
@@ -185,6 +205,17 @@ public class DagWatchSessionLookupCompatibilityTest {
             });
             session = new DagWatchSession(1, TOPIC, cnx, resources, broker, false,
                     metrics.startRequest(ScalableTopicMetrics.RequestType.LOOKUP));
+        }
+
+        private static ScalableTopicDAG layoutOf(ByteBuf frame) {
+            ByteBuf read = frame.duplicate();
+            read.skipBytes(4); // total size
+            int size = (int) read.readUnsignedInt();
+            BaseCommand command = new BaseCommand();
+            command.parseFrom(read, size);
+            // copies the fields out of the frame, which is released
+            command.materialize();
+            return command.getScalableTopicUpdate().getDag();
         }
 
         private void notifyChange() {

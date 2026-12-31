@@ -514,9 +514,12 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
                     return brokerService.getPulsar().getNamespaceService()
                             .getBrokerServiceUrlAsync(segTn, lookupOptions)
                             .thenAccept(optUrl -> optUrl.ifPresent(lookupResult -> {
-                                synchronized (result) {
-                                    result.put(segment.segmentId(),
-                                            lookupResult.getLookupData().getBrokerUrl());
+                                // The layout names plain URLs only: a broker without one has no entry.
+                                String brokerUrl = lookupResult.getLookupData().getBrokerUrl();
+                                if (brokerUrl != null) {
+                                    synchronized (result) {
+                                        result.put(segment.segmentId(), brokerUrl);
+                                    }
                                 }
                             }));
                 })
