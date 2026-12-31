@@ -96,7 +96,8 @@ public class MetadataPendingAckStore implements PendingAckStore {
     private final Set<CompletableFuture<Void>> appendsInProgress = new HashSet<>();
 
     private final CompletableFuture<Void> recoveryFuture = new CompletableFuture<>();
-    private volatile AutoCloseable eventSubscription;
+    /** Guarded by {@link #lock}. */
+    private AutoCloseable eventSubscription;
     private volatile PendingAckHandleImpl handle;
     private volatile boolean closed;
 
@@ -112,13 +113,26 @@ public class MetadataPendingAckStore implements PendingAckStore {
     @Override
     public void replayAsync(PendingAckHandleImpl pendingAckHandle, ExecutorService executorService) {
         this.handle = pendingAckHandle;
+        AutoCloseable subscribed;
         try {
-            this.eventSubscription = txnStore.subscribeSubscriptionEvents(
+            subscribed = txnStore.subscribeSubscriptionEvents(
                     segmentName, subscriptionName, path -> triggerReconcile());
         } catch (MetadataStoreException e) {
             recoveryFuture.completeExceptionally(e);
             pendingAckHandle.exceptionHandleFuture(e);
             return;
+        }
+        boolean closedMeanwhile;
+        synchronized (lock) {
+            closedMeanwhile = closed;
+            if (!closedMeanwhile) {
+                eventSubscription = subscribed;
+            }
+        }
+        if (closedMeanwhile) {
+            // closeAsync() had no subscription to close yet. The recovery goes on: it is what fails the handle's
+            // future and runs the requests that the handle has queued.
+            closeQuietly(subscribed);
         }
 
         // Scan all ack op records for this (segment, sub) and seed openTxns from the headers.
@@ -368,6 +382,12 @@ public class MetadataPendingAckStore implements PendingAckStore {
                 return;
             }
             applied.complete(null);
+            if (h != null && h.checkIfClose() && subscription.getCursor().isDurable()) {
+                // A closed handle can report success without having applied anything, so leave the records to the
+                // next owner of the subscription. A handle never leaves the closed state: if it isn't closed here, it
+                // wasn't when it handled the txn. A non-durable subscription has no next owner.
+                return;
+            }
             // Successful handle call → clean up the ack op records on disk.
             txnStore.deleteAckOpsForSegmentSubscriptionAndTxn(segmentName, subscriptionName, txnIdKey)
                     .exceptionally(cleanupErr -> {
@@ -398,11 +418,17 @@ public class MetadataPendingAckStore implements PendingAckStore {
     }
 
     private void closeSubscriptionQuietly() {
-        AutoCloseable h = eventSubscription;
-        if (h == null) {
-            return;
+        AutoCloseable h;
+        synchronized (lock) {
+            h = eventSubscription;
+            eventSubscription = null;
         }
-        eventSubscription = null;
+        if (h != null) {
+            closeQuietly(h);
+        }
+    }
+
+    private void closeQuietly(AutoCloseable h) {
         try {
             h.close();
         } catch (Throwable t) {
