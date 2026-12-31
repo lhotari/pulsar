@@ -63,6 +63,19 @@ public final class TxnPaths {
     public static final String TXN_SUBSCRIPTION_EVENTS_PREFIX = "/txn/subscription-events";
 
     /**
+     * Path prefix for per-segment notification events that can't overlap with those of another segment, see
+     * {@link #segmentOutcomesParent}. {@code /txn/segment-outcomes/&lt;segment&gt;:-&lt;seq&gt;}.
+     */
+    public static final String TXN_SEGMENT_OUTCOMES_PREFIX = "/txn/segment-outcomes";
+
+    /**
+     * Path prefix for per-(segment, subscription) notification events that can't overlap with those of another
+     * subscription, see {@link #subscriptionOutcomesParent}.
+     * {@code /txn/subscription-outcomes/&lt;segment&gt;:&lt;sub&gt;:-&lt;seq&gt;}.
+     */
+    public static final String TXN_SUBSCRIPTION_OUTCOMES_PREFIX = "/txn/subscription-outcomes";
+
+    /**
      * Path prefix for per-segment durable visibility state. Holds the segment's watermark
      * record and one aborted-txn record per aborted txn with still-readable data in the
      * segment. All records co-locate via {@code partitionKey = segmentKey(segment)}.
@@ -187,6 +200,25 @@ public final class TxnPaths {
      */
     public static String subscriptionEventsParent(String segment, String subscription) {
         return TXN_SUBSCRIPTION_EVENTS_PREFIX + "/" + ackIndexKey(segment, subscription);
+    }
+
+    /**
+     * @return {@code /txn/segment-outcomes/<encoded-segment>:} — parent path for the events of {@code segment},
+     *     used instead of {@link #segmentEventsParent} once all brokers subscribe to both. The encoded name has no
+     *     {@code :}, so with one at its end no parent can be the start of another one's records, which it can be for
+     *     {@link #segmentEventsParent}: {@code a} and {@code a-1}.
+     */
+    public static String segmentOutcomesParent(String segment) {
+        return TXN_SEGMENT_OUTCOMES_PREFIX + "/" + segmentKey(segment) + ":";
+    }
+
+    /**
+     * @return {@code /txn/subscription-outcomes/<encoded-segment>:<encoded-sub>:} — parent path for the events of
+     *     (segment, sub), used instead of {@link #subscriptionEventsParent} for the reason given in
+     *     {@link #segmentOutcomesParent}
+     */
+    public static String subscriptionOutcomesParent(String segment, String subscription) {
+        return TXN_SUBSCRIPTION_OUTCOMES_PREFIX + "/" + ackIndexKey(segment, subscription) + ":";
     }
 
     /**

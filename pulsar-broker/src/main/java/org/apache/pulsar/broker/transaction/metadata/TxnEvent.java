@@ -32,7 +32,13 @@ import lombok.NoArgsConstructor;
  *   /txn/subscription-events/&lt;segment&gt;:&lt;sub&gt;-&lt;seq&gt;  partitionKey=&lt;segment&gt;:&lt;sub&gt;
  * </pre>
  *
- * <p>Each participant subscribes to its own ordered stream via {@code subscribeSequence} and
+ * <p>With {@code transactionCoordinatorScalableTopicsOutcomePathsEnabled}, it is appended to these instead:
+ * <pre>
+ *   /txn/segment-outcomes/&lt;segment&gt;:-&lt;seq&gt;            partitionKey=&lt;segment&gt;
+ *   /txn/subscription-outcomes/&lt;segment&gt;:&lt;sub&gt;:-&lt;seq&gt;  partitionKey=&lt;segment&gt;:&lt;sub&gt;
+ * </pre>
+ *
+ * <p>Each participant subscribes to its own ordered streams via {@code subscribeSequence} and
  * applies the decision locally — see PIP-473's notification mechanism for the protocol.
  */
 @Data

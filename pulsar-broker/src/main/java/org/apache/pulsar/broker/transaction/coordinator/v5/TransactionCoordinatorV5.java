@@ -135,7 +135,8 @@ public class TransactionCoordinatorV5 {
 
     public TransactionCoordinatorV5(PulsarService pulsar) {
         this.pulsar = pulsar;
-        this.txnStore = new TxnMetadataStore(pulsar.getLocalMetadataStore());
+        this.txnStore = new TxnMetadataStore(pulsar.getLocalMetadataStore(),
+                () -> pulsar.getConfiguration().isTransactionCoordinatorScalableTopicsOutcomePathsEnabled());
         var config = pulsar.getConfiguration();
         this.partitionCount = config.getTransactionCoordinatorScalableTopicsParallelism();
         this.timeoutSweepIntervalMs = TimeUnit.SECONDS.toMillis(

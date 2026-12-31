@@ -24,6 +24,7 @@
         <classes>
             <class name="org.apache.pulsar.tests.integration.upgrade.PulsarUpgradeDowngradeTest" />
             <class name="org.apache.pulsar.tests.integration.upgrade.PulsarStandaloneUpgradeTest" />
+            <class name="org.apache.pulsar.tests.integration.upgrade.V5TransactionMixedVersionsTest" />
         </classes>
     </test>
 </suite>
