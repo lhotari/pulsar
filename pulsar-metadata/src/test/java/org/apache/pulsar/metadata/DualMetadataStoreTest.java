@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletionException;
@@ -43,6 +44,7 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.Notification;
+import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
@@ -209,6 +211,13 @@ public class DualMetadataStoreTest extends BaseMetadataStoreTest {
         Optional<GetResult> readResult = store.get(path).join();
         assertTrue(readResult.isPresent());
         assertEquals(new String(readResult.get().getValue(), StandardCharsets.UTF_8), "test-data");
+
+        // Records of a sequence are kept: the number can be from the source store, also after the migration
+        Set<Option> partitionKey = Set.of(new Option.PartitionKey(prefix));
+        String record = store.put(prefix + "/sequence", data, Optional.empty(), Set.of(new Option.PartitionKey(prefix),
+                new Option.SequenceKeysDeltas(List.of(1L)))).join().getPath();
+        store.deleteSequenceRange(prefix + "/sequence", 0, 1000, partitionKey).join();
+        assertTrue(targetStore.get(record, partitionKey).join().isPresent());
     }
 
     @Test

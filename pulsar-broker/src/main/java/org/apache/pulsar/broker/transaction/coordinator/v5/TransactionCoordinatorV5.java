@@ -31,6 +31,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -112,6 +113,8 @@ public class TransactionCoordinatorV5 {
 
     private final PulsarService pulsar;
     private final TxnMetadataStore txnStore;
+    /** Deletes old transaction events. */
+    private final ExecutorService trimExecutor = TxnMetadataStore.newTrimExecutor(1000);
     private final int partitionCount;
 
     private final long timeoutSweepIntervalMs;
@@ -136,7 +139,8 @@ public class TransactionCoordinatorV5 {
     public TransactionCoordinatorV5(PulsarService pulsar) {
         this.pulsar = pulsar;
         this.txnStore = new TxnMetadataStore(pulsar.getLocalMetadataStore(),
-                () -> pulsar.getConfiguration().isTransactionCoordinatorScalableTopicsOutcomePathsEnabled());
+                () -> pulsar.getConfiguration().isTransactionCoordinatorScalableTopicsOutcomePathsEnabled(),
+                trimExecutor);
         var config = pulsar.getConfiguration();
         this.partitionCount = config.getTransactionCoordinatorScalableTopicsParallelism();
         this.timeoutSweepIntervalMs = TimeUnit.SECONDS.toMillis(
@@ -249,6 +253,7 @@ public class TransactionCoordinatorV5 {
             cancelAssignmentSessionListener = null;
         }
         assignmentLeaders.close();
+        trimExecutor.shutdownNow();
         if (sweepExecutor != null) {
             sweepExecutor.shutdownNow();
             sweepExecutor = null;

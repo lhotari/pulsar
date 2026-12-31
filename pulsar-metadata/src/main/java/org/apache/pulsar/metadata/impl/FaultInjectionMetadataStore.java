@@ -165,6 +165,17 @@ public class FaultInjectionMetadataStore implements MetadataStoreExtended {
     }
 
     @Override
+    public CompletableFuture<Void> deleteSequenceRange(String prefix, long startInclusive, long endExclusive,
+                                                       Set<Option> opts) {
+        Optional<MetadataStoreException> ex = programmedFailure(OperationType.DELETE, prefix);
+        if (ex.isPresent()) {
+            return FutureUtil.failedFuture(ex.get());
+        }
+
+        return store.deleteSequenceRange(prefix, startInclusive, endExclusive, opts);
+    }
+
+    @Override
     public Runnable registerCancellableListener(Consumer<Notification> listener) {
         return store.registerCancellableListener(listener);
     }

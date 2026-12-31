@@ -327,6 +327,15 @@ public final class TxnPaths {
         return colon < 0 ? null : name.substring(0, colon);
     }
 
+    /** @return the number at the end of the path of a sequence record, {@code <parent>-<paddedSeq>}, or -1 if none. */
+    public static long sequenceOfPath(String path) {
+        try {
+            return Long.parseLong(path.substring(path.lastIndexOf('-') + 1));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
     /** @return {@code value} formatted as a zero-padded fixed-width decimal for use as a range-scan index key. */
     public static String longKey(long value) {
         // value is always non-negative here (ledger/entry ids, epoch millis), and a long never

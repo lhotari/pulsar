@@ -40,7 +40,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -49,6 +51,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.tuple.MutablePair;
@@ -59,6 +62,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnIds;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
+import org.apache.pulsar.broker.transaction.metadata.TxnPaths;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -340,6 +344,72 @@ public class MetadataPendingAckStoreTest {
         }
         verify(handle, times(2)).commitTxn(any(), any(), eq(0L));
         verify(handle, never()).abortTxn(any(), any(), eq(0L));
+    }
+
+    @DataProvider
+    public Object[][] participants() {
+        return new Object[][] {{"unloaded"}, {"slow"}};
+    }
+
+    /**
+     * The coordinator deletes old events: the one of this outcome is gone when the participant is loaded again, or
+     * when a slow subscription delivers the next event. Any later event does, and a loaded participant needs none.
+     *
+     * <p>Shows only that the store passes the outcome to its handle, not that the acks are applied: the recovery
+     * doesn't give a new handle the positions of the acks.
+     */
+    @Test(dataProvider = "participants")
+    public void outcomeWhoseEventWasDeleted_isPassedToTheHandle(String participant) throws Exception {
+        Map<String, Consumer<String>> listeners = new ConcurrentHashMap<>();
+        MetadataStore withheld = spy(store);
+        doAnswer(invocation -> {
+            listeners.put(invocation.getArgument(0), invocation.getArgument(1));
+            return (AutoCloseable) () -> { };
+        }).when(withheld).subscribeSequence(any(), any(), any());
+        MetadataPendingAckStore ackStore = openStore(new TxnMetadataStore(withheld));
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        ackStore.appendIndividualAck(txnId, Collections.singletonList(
+                MutablePair.of(PositionFactory.create(3, 5), 1))).get();
+        if (participant.equals("unloaded")) {
+            ackStore.closeAsync().get(5, TimeUnit.SECONDS);
+        }
+
+        commitHeader(txnId);
+        TxnMetadataStore coordinator = new TxnMetadataStore(store, () -> true);
+        for (int i = 1; i <= 4; i++) {
+            // The later ones are of other transactions
+            coordinator.publishSubscriptionEvent(SEGMENT, SUB,
+                    new TxnEvent(TxnIds.toKey(new TxnID(1, i)), TxnState.COMMITTED)).get();
+        }
+        String parent = TxnPaths.subscriptionOutcomesParent(SEGMENT, SUB);
+        String latest = deleteOlderEvents(parent);
+        verify(handle, never()).commitTxn(any(), any(), anyLong());
+
+        if (participant.equals("unloaded")) {
+            openStore(new TxnMetadataStore(withheld));
+        } else {
+            listeners.get(parent).accept(latest);
+        }
+
+        Awaitility.await().untilAsserted(() -> {
+            verify(handle).commitTxn(eq(txnId), any(), eq(0L));
+            List<TxnOp> remaining = new ArrayList<>();
+            txnStore.listAcksBySegmentSubscription(SEGMENT, SUB, collectOps(remaining)).get();
+            assertThat(remaining).isEmpty();
+        });
+    }
+
+    /** Deletes all events of the participant but the latest, whose path is returned. */
+    private String deleteOlderEvents(String parent) throws Exception {
+        String directory = parent.substring(0, parent.lastIndexOf('/'));
+        List<String> events = store.getChildren(directory).get().stream().map(name -> directory + "/" + name)
+                .filter(path -> path.startsWith(parent + "-")).sorted().toList();
+        assertThat(events).hasSize(4);
+        for (String event : events.subList(0, 3)) {
+            store.delete(event, Optional.empty()).get();
+        }
+        return events.get(3);
     }
 
     @Test

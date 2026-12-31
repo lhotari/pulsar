@@ -31,6 +31,7 @@ import io.oxia.client.api.exceptions.AlreadyClosedException;
 import io.oxia.client.api.exceptions.KeyAlreadyExistsException;
 import io.oxia.client.api.exceptions.UnexpectedVersionIdException;
 import io.oxia.client.api.options.DeleteOption;
+import io.oxia.client.api.options.DeleteRangeOption;
 import io.oxia.client.api.options.GetOption;
 import io.oxia.client.api.options.GetSequenceUpdatesOption;
 import io.oxia.client.api.options.ListOption;
@@ -145,6 +146,10 @@ public class OxiaMetadataStore extends AbstractMetadataStore {
                     new org.apache.pulsar.metadata.api.Notification(
                             NotificationType.Deleted, keyDeleted.key()));
             notifyParentChildrenChanged(keyDeleted.key());
+        } else if (notification instanceof Notification.KeyRangeDelete rangeDelete) {
+            // Of deleteSequenceRange: no other operation of this store deletes a range
+            invalidateChildRange(rangeDelete.startKeyInclusive(), rangeDelete.endKeyExclusive());
+            notifyParentChildrenChanged(rangeDelete.startKeyInclusive());
         } else {
             log.warn().attr("notification", notification).log("Unknown notification type");
         }
@@ -429,6 +434,35 @@ public class OxiaMetadataStore extends AbstractMetadataStore {
     public AutoCloseable subscribeSequence(String prefix, Consumer<String> listener, Set<Option> opts) {
         Closeable handle = client.getSequenceUpdates(prefix, listener, sequenceUpdatesOptions(opts));
         return handle::close;
+    }
+
+    @Override
+    public CompletableFuture<Void> deleteSequenceRange(String prefix, long startInclusive, long endExclusive,
+                                                       Set<Option> opts) {
+        String partitionKey = OptionsHelper.partitionKey(opts);
+        if (partitionKey == null) {
+            // Oxia would delete the range on every shard
+            return CompletableFuture.failedFuture(
+                    new MetadataStoreException("Deleting a range of a sequence requires its partition key"));
+        }
+        if (!isValidPath(prefix) || startInclusive < 0 || endExclusive < startInclusive) {
+            return CompletableFuture.failedFuture(new MetadataStoreException("Invalid range of the sequence " + prefix
+                    + ": " + startInclusive + " to " + endExclusive));
+        }
+        if (startInclusive == endExclusive) {
+            return CompletableFuture.completedFuture(null);
+        }
+        String start = sequenceKey(prefix, startInclusive);
+        String end = sequenceKey(prefix, endExclusive);
+        return client.deleteRange(start, end, Set.of(DeleteRangeOption.PartitionKey(partitionKey)))
+                // Before the delete is confirmed, as for a single one: the notification can come later
+                .thenRun(() -> invalidateChildRange(start, end))
+                .exceptionallyCompose(this::convertException);
+    }
+
+    /** The key that Oxia gives a record of a sequence with one delta. The digits don't depend on the locale. */
+    private static String sequenceKey(String prefix, long number) {
+        return prefix + "-" + StringUtils.leftPad(Long.toString(number), 20, '0');
     }
 
     @Override
