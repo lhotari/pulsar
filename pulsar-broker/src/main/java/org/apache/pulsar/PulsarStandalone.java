@@ -436,7 +436,12 @@ public class PulsarStandalone implements AutoCloseable {
             }
 
             if (broker != null) {
-                broker.close();
+                try {
+                    broker.close();
+                } catch (Exception e) {
+                    // the storage has to be closed nevertheless
+                    log.error().exception(e).log("Broker shutdown failed");
+                }
                 broker = null;
             }
 

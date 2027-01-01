@@ -160,7 +160,8 @@ public class ExtensibleLoadManagerCloseTest {
 
         // Reduce these timeout configs to avoid failed tests being blocked too long
         config.setMetadataStoreOperationTimeoutSeconds(5);
-        config.setNamespaceBundleUnloadingTimeoutMs(5000);
+        // Less than the time for the shutdown: when all brokers close at once, there can be a bundle that none takes
+        config.setNamespaceBundleUnloadingTimeoutMs(2000);
         return config;
     }
 
@@ -248,6 +249,7 @@ public class ExtensibleLoadManagerCloseTest {
 
         final var start = System.currentTimeMillis();
         final var closeFuture = broker.closeAsync();
+        Awaitility.await().until(() -> !loadManager.running());
         closing.countDown();
         closeFuture.get();
         final var closeTimeMs = System.currentTimeMillis() - start;

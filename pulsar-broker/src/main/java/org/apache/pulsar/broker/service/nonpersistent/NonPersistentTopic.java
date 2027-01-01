@@ -195,6 +195,10 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
 
     @Override
     public void publishMessage(ByteBuf data, PublishContext callback) {
+        if (brokerService.pulsar().isServingStopped()) {
+            callback.completed(new TopicFencedException("fenced"), -1, -1);
+            return;
+        }
         if (isExceedMaximumMessageSize(data.readableBytes(), callback)) {
             callback.completed(new NotAllowedException("Exceed maximum message size")
                     , -1, -1);

@@ -46,12 +46,15 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -66,7 +69,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -233,7 +235,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     private NamespaceService nsService = null;
     private ManagedLedgerStorage managedLedgerStorage = null;
     private LeaderElectionService leaderElectionService = null;
-    private BrokerService brokerService = null;
+    private volatile BrokerService brokerService = null;
     private WebService webService = null;
     private WebSocketService webSocketService = null;
     private TopicPoliciesService topicPoliciesService = TopicPoliciesService.DISABLED;
@@ -314,13 +316,13 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     private PulsarPrometheusMetricsServlet metricsServlet;
     private List<PrometheusRawMetricsProvider> pendingMetricsProviders;
 
-    private MetadataStoreExtended localMetadataStore;
+    private volatile MetadataStoreExtended localMetadataStore;
     private PulsarMetadataEventSynchronizer localMetadataSynchronizer;
     private CoordinationService coordinationService;
     private TransactionBufferSnapshotServiceFactory transactionBufferSnapshotServiceFactory;
-    private MetadataStore configurationMetadataStore;
+    private volatile MetadataStore configurationMetadataStore;
     private PulsarMetadataEventSynchronizer configMetadataSynchronizer;
-    private boolean shouldShutdownConfigurationMetadataStore;
+    private volatile boolean shouldShutdownConfigurationMetadataStore;
 
     private PulsarResources pulsarResources;
     private PulsarResourcesExtended pulsarResourcesExtended;
@@ -346,8 +348,16 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     private volatile State state;
 
     private final ReentrantLock mutex = new ReentrantLock();
-    private final Condition isClosedCondition = mutex.newCondition();
-    private volatile CompletableFuture<Void> closeFuture;
+    private final Object shutdownLock = new Object();
+    // guarded by shutdownLock for writes; null until the shutdown starts
+    private volatile BrokerShutdown shutdown;
+    private final CompletableFuture<OptionalLong> shutdownStartedFuture = new CompletableFuture<>();
+    private final CompletableFuture<Void> closeFuture = new CompletableFuture<>();
+    // Set for good before the shutdown gives up bundles that it hasn't unloaded, which other brokers can acquire then:
+    // this broker doesn't publish, load topics or acquire bundles anymore from then on
+    @Getter
+    private volatile boolean servingStopped;
+    private final Map<MetadataStore, CompletableFuture<Void>> metadataStoreCloseFutures = new IdentityHashMap<>();
     // completes when the broker service has closed; guarded by mutex
     private CompletableFuture<Void> brokerServiceCloseFuture = CompletableFuture.completedFuture(null);
     // key is listener name, value is pulsar address and pulsar ssl address
@@ -475,14 +485,78 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     }
 
     /**
-     * Close the session to the metadata service.
+     * Stop serving and close the sessions to the metadata stores that belong to this broker.
      * <p>
-     * This will immediately release all the resource locks held by this broker on the coordination service.
+     * This will immediately release all the resource locks held by this broker on the coordination service. The
+     * bundles of the extensible load manager aren't held by such locks: the leader broker assigns them to other
+     * brokers once this broker's registration is gone.
+     * <p>
+     * Waits only for as long as a shutdown reserves for closing the sessions.
      *
      * @throws Exception if the close operation fails
      */
     public void closeMetadataServiceSession() throws Exception {
-        localMetadataStore.close();
+        closeMetadataSessions().get(BrokerShutdown.sessionCloseNanos(config.getBrokerShutdownTimeoutMs()),
+                TimeUnit.NANOSECONDS);
+    }
+
+    /** Refuses everything that only the owner of a bundle may do, also if this broker still seems to own it. */
+    public void stopServing() {
+        servingStopped = true;
+    }
+
+    /**
+     * Stops serving and starts closing the metadata stores, without waiting for either and without taking a lock that
+     * a blocked start or shutdown can hold. A store is closed only once, also if its close is still going on.
+     */
+    private CompletableFuture<Void> closeMetadataSessions() {
+        stopServing();
+        BrokerService broker = brokerService;
+        if (broker != null) {
+            BrokerShutdown.newDaemonThread("pulsar-connections-close", broker::closeListenersAndConnections).start();
+        }
+        List<CompletableFuture<Void>> closeFutures = new ArrayList<>();
+        closeFutures.add(closeMetadataStore("local", localMetadataStore, this::closeLocalMetadataStore));
+        if (shouldShutdownConfigurationMetadataStore) {
+            closeFutures.add(closeConfigurationMetadataStore());
+        }
+        return FutureUtil.waitForAll(closeFutures);
+    }
+
+    private CompletableFuture<Void> closeConfigurationMetadataStore() {
+        MetadataStore store = configurationMetadataStore;
+        return closeMetadataStore("configuration", store, () -> {
+            store.close();
+            return CompletableFuture.completedFuture(null);
+        });
+    }
+
+    private CompletableFuture<Void> closeMetadataStore(String name, MetadataStore store,
+                                                       Callable<CompletableFuture<Void>> close) {
+        if (store == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        synchronized (metadataStoreCloseFutures) {
+            return metadataStoreCloseFutures.computeIfAbsent(store, __ -> {
+                CompletableFuture<Void> future = new CompletableFuture<>();
+                future.whenComplete((ignore, e) -> {
+                    if (e != null) {
+                        log.warn().attr("store", name).exception(e).log("Failed to close metadata store");
+                    } else {
+                        log.info().attr("store", name).log("Closed metadata store");
+                    }
+                });
+                // on a thread of its own, so that a store that doesn't close can't hold up another one
+                BrokerShutdown.newDaemonThread("pulsar-metadata-store-close-" + name, () -> {
+                    try {
+                        FutureUtil.completeAfter(future, close.call());
+                    } catch (Throwable t) {
+                        future.completeExceptionally(t);
+                    }
+                }).start();
+                return future;
+            });
+        }
     }
 
     private void closeLeaderElectionService() throws Exception {
@@ -532,31 +606,110 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     /**
      * Close the current pulsar service.
      *
-     * @param waitForWebServiceToStop if true, waits for the web service to stop before returning from this method.
+     * @param waitForWebServiceToStop if true, waits for the web service to stop before completing the future.
      * @return a future which will be completed when the service is fully closed.
      */
     public CompletableFuture<Void> closeAsync(boolean waitForWebServiceToStop) {
+        return closeAsync(waitForWebServiceToStop, 0, true);
+    }
+
+    /**
+     * Close the current pulsar service. The returned future completes within brokerShutdownTimeoutMs, if that is
+     * positive. The last part of that time is reserved for closing the metadata store sessions: if unloading the
+     * bundles and closing the services takes longer, the sessions are closed without waiting for them.
+     *
+     * @param waitForWebServiceToStop if true, waits for the web service to stop before completing the future.
+     * @param maxConcurrentUnloadPerSec how many bundles are unloaded per second at most, 0 for no limit.
+     * @param forcedTerminateTopic if true, unloads the topics without waiting for their clients to disconnect.
+     * @return a future which will be completed when the service is fully closed. It is the same one for all calls;
+     * only the parameters of the first call are used.
+     */
+    public CompletableFuture<Void> closeAsync(boolean waitForWebServiceToStop, int maxConcurrentUnloadPerSec,
+                                              boolean forcedTerminateTopic) {
+        synchronized (shutdownLock) {
+            if (shutdown != null) {
+                return closeFuture;
+            }
+            shutdown = new BrokerShutdown(config.getBrokerShutdownTimeoutMs(), closeFuture,
+                    this::closeMetadataSessions, this::setClosed);
+        }
+        closeFuture.whenComplete((__, t) -> {
+            setClosed(); // also when the caller cancelled the future
+            if (t == null) {
+                log.info("Closed");
+            } else if (t instanceof CancellationException) {
+                log.info("Closed (shutdown cancelled)");
+            } else if (t instanceof TimeoutException) {
+                log.info("Closed (shutdown timeout)");
+            } else {
+                log.warn().exception(t).log("Closed with errors");
+            }
+        });
+        shutdown.start(() -> closeServices(waitForWebServiceToStop, maxConcurrentUnloadPerSec, forcedTerminateTopic));
+        shutdownStartedFuture.complete(shutdown.deadlineNanos());
+        return closeFuture;
+    }
+
+    private void setClosed() {
+        synchronized (shutdownLock) {
+            state = State.Closed;
+        }
+    }
+
+    /**
+     * Completes when the shutdown starts, with the {@link System#nanoTime()} at which its time is over, or with an
+     * empty value if it has no deadline. The process entry point uses it to end the process.
+     */
+    public CompletableFuture<OptionalLong> getShutdownStartedFuture() {
+        return shutdownStartedFuture;
+    }
+
+    /**
+     * The time that the shutdown leaves for unloading bundles and closing services, in nanoseconds.
+     * {@link Long#MAX_VALUE} if there is no deadline or no shutdown.
+     */
+    public long getRemainingServiceCloseNanos() {
+        BrokerShutdown current = shutdown;
+        return current == null ? Long.MAX_VALUE : current.remainingServiceCloseNanos();
+    }
+
+    private CompletableFuture<Void> closeServices(boolean waitForWebServiceToStop, int maxConcurrentUnloadPerSec,
+                                                  boolean forcedTerminateTopic) {
         mutex.lock();
         boolean loadManagerStopAttempted = false;
         try {
             // Close protocol handler before unloading namespace bundles because protocol handlers might maintain
             // Pulsar clients that could send lookup requests that affect unloading.
-            if (protocolHandlers != null) {
-                protocolHandlers.close();
-                protocolHandlers = null;
-            }
-            if (closeFuture != null) {
-                return closeFuture;
+            // A failure must not prevent the unloading. It's reported when everything else has been closed.
+            Exception earlyFailure = null;
+            try {
+                if (protocolHandlers != null) {
+                    protocolHandlers.close();
+                    protocolHandlers = null;
+                }
+            } catch (Exception e) {
+                log.warn().exception(e).log("Protocol handlers closing failed");
+                earlyFailure = e;
             }
             log.info("Closing PulsarService");
-            if (topicPoliciesService != null) {
-                topicPoliciesService.close();
+            try {
+                if (topicPoliciesService != null) {
+                    topicPoliciesService.close();
+                }
+            } catch (Exception e) {
+                log.warn().exception(e).log("TopicPoliciesService closing failed");
+                earlyFailure = e;
             }
             if (brokerService != null) {
-                brokerService.unloadNamespaceBundlesGracefully();
+                brokerService.unloadNamespaceBundlesGracefully(maxConcurrentUnloadPerSec, forcedTerminateTopic);
             }
             // It only tells the Pulsar clients that this service is not ready to serve for the lookup requests
-            state = State.Closing;
+            synchronized (shutdownLock) {
+                // the shutdown can have ended by now, because its time was over
+                if (state != State.Closed) {
+                    state = State.Closing;
+                }
+            }
 
             HealthChecker healthCheckerToClose;
             // Under the lock of getHealthChecker(), to also close a checker that is still being created
@@ -638,6 +791,9 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             executorServicesShutdown.shutdown(loadManagerExecutor);
 
             List<CompletableFuture<Void>> asyncCloseFutures = new ArrayList<>();
+            if (earlyFailure != null) {
+                asyncCloseFutures.add(FutureUtil.failedFuture(new PulsarServerException(earlyFailure)));
+            }
             if (this.brokerService != null) {
                 CompletableFuture<Void> brokerCloseFuture = this.brokerService.closeAsync();
                 if (this.transactionMetadataStoreService != null) {
@@ -667,7 +823,16 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 this.bkClientFactory = null;
             }
 
-            closeLeaderElectionService();
+            try {
+                closeLeaderElectionService();
+            } catch (Exception e) {
+                // Expected when the time is over: the leader's node is gone with the session. The rest has to be
+                // closed.
+                if (!servingStopped) {
+                    throw e;
+                }
+                log.warn().exceptionMessage(e).log("LeaderElectionService closing failed");
+            }
 
             if (transactionBufferSnapshotServiceFactory != null) {
                 transactionBufferSnapshotServiceFactory.close();
@@ -728,12 +893,13 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 }
             }
 
-            asyncCloseFutures.add(closeLocalMetadataStore());
+            // BrokerShutdown waits for the stores, in the time that is reserved for them
+            closeMetadataStore("local", localMetadataStore, this::closeLocalMetadataStore);
             if (configMetadataSynchronizer != null) {
                 asyncCloseFutures.add(configMetadataSynchronizer.closeAsync());
             }
-            if (configurationMetadataStore != null && shouldShutdownConfigurationMetadataStore) {
-                configurationMetadataStore.close();
+            if (shouldShutdownConfigurationMetadataStore) {
+                closeConfigurationMetadataStore();
             }
 
             if (transactionExecutorProvider != null) {
@@ -795,27 +961,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             // add timeout handling for closing executors
             asyncCloseFutures.add(executorServicesShutdown.handle());
 
-            closeFuture = addTimeoutHandling(FutureUtil.waitForAllAndSupportCancel(asyncCloseFutures));
-            closeFuture.handle((v, t) -> {
-                if (t == null) {
-                    log.info("Closed");
-                } else if (t instanceof CancellationException) {
-                    log.info("Closed (shutdown cancelled)");
-                } else if (t instanceof TimeoutException) {
-                    log.info("Closed (shutdown timeout)");
-                } else {
-                    log.warn().exception(t).log("Closed with errors");
-                }
-                mutex.lock();
-                try {
-                    state = State.Closed;
-                    isClosedCondition.signalAll();
-                } finally {
-                    mutex.unlock();
-                }
-                return null;
-            });
-            return closeFuture;
+            return FutureUtil.waitForAllAndSupportCancel(asyncCloseFutures);
         } catch (Exception e) {
             PulsarServerException pse;
             if (e instanceof CompletionException && e.getCause() instanceof MetadataStoreException) {
@@ -828,7 +974,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             }
             // Unloading keeps the load manager alive when another broker is available. Stop it before
             // shutting down the shared client resources, without replacing the original shutdown failure.
-            if (state == State.Closing && !loadManagerStopAttempted) {
+            if (!isRunning() && !loadManagerStopAttempted) {
                 LoadManager loadManager = this.loadManager.get();
                 if (loadManager != null) {
                     try {
@@ -883,28 +1029,6 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 ioEventLoopGroup.shutdownGracefully(0, timeoutMs, TimeUnit.MILLISECONDS));
     }
 
-    private CompletableFuture<Void> addTimeoutHandling(CompletableFuture<Void> future) {
-        long brokerShutdownTimeoutMs = getConfiguration().getBrokerShutdownTimeoutMs();
-        if (brokerShutdownTimeoutMs <= 0) {
-            return future;
-        }
-        ScheduledExecutorService shutdownExecutor = Executors.newSingleThreadScheduledExecutor(
-                new ExecutorProvider.ExtendedThreadFactory(getClass().getSimpleName() + "-shutdown"));
-        FutureUtil.addTimeoutHandling(future,
-                Duration.ofMillis(brokerShutdownTimeoutMs),
-                shutdownExecutor, () -> FutureUtil.createTimeoutException("Timeout in close", getClass(), "close"));
-        future.handle((v, t) -> {
-            if (t instanceof TimeoutException) {
-                log.info().attr("timeoutMs", brokerShutdownTimeoutMs).log("Shutdown timed out");
-                log.info(ThreadDumpUtil.buildThreadDiagnosticString());
-            }
-            // shutdown the shutdown executor
-            shutdownExecutor.shutdownNow();
-            return null;
-        });
-        return future;
-    }
-
     /**
      * Get the current service configuration.
      *
@@ -948,7 +1072,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
         mutex.lock();
         try {
-            if (state != State.Init) {
+            if (state != State.Init || shutdown != null) {
                 throw new PulsarServerException("Cannot start the service once it was stopped");
             }
 
@@ -1016,6 +1140,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                     : null;
             localMetadataStore = createLocalMetadataStore(localMetadataSynchronizer,
                     openTelemetry.getOpenTelemetryService().getOpenTelemetry());
+            checkNotShutDown();
             metadataStoreListenerCleanups.add(
                     localMetadataStore.registerCancellableSessionListener(this::handleMetadataSessionEvent));
 
@@ -1032,6 +1157,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 configurationMetadataStore = localMetadataStore;
                 shouldShutdownConfigurationMetadataStore = false;
             }
+            checkNotShutDown();
             pulsarResources = newPulsarResources();
 
             orderedExecutor = newOrderedExecutor();
@@ -1236,7 +1362,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                     .attr("configOverrides", PulsarConfigurationLoader.runtimeConfigurationOverrides(config))
                     .log("Messaging service is ready");
 
-            state = State.Started;
+            synchronized (shutdownLock) {
+                checkNotShutDown();
+                state = State.Started;
+            }
         } catch (Exception e) {
             log.error().exception(e).log("Failed to start Pulsar service");
             PulsarServerException startException = PulsarServerException.from(e);
@@ -1244,6 +1373,17 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             throw startException;
         } finally {
             mutex.unlock();
+            if (servingStopped) {
+                // the shutdown can't have closed a store that was created later
+                closeMetadataSessions();
+            }
+        }
+    }
+
+    /** A shutdown waits for the start to finish, but only until its time is over. */
+    private void checkNotShutDown() throws PulsarServerException {
+        if (servingStopped) {
+            throw new PulsarServerException("The broker was shut down before it had started");
         }
     }
 
@@ -1616,14 +1756,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
      * Block until the service is finally closed.
      */
     public void waitUntilClosed() throws InterruptedException {
-        mutex.lock();
-
         try {
-            while (state != State.Closed) {
-                isClosedCondition.await();
-            }
-        } finally {
-            mutex.unlock();
+            closeFuture.get();
+        } catch (ExecutionException | CancellationException e) {
+            // closed nevertheless: close() reports the failure
         }
     }
 
@@ -1730,7 +1866,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
      */
     public boolean isRunning() {
         State s = this.state;
-        return s == State.Started || s == State.Init;
+        return !servingStopped && (s == State.Started || s == State.Init);
     }
 
     /**

@@ -638,7 +638,14 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         category = CATEGORY_SERVER,
         dynamic = true,
-        doc = "Time to wait for broker graceful shutdown. After this time elapses, the process will be killed"
+        doc = "Time in milliseconds for the graceful shutdown of the broker: unloading its bundles and closing its"
+            + " services. The last 20% of it, at most 5 seconds, is reserved for closing the metadata store sessions."
+            + " When the rest is used up, the bundles that aren't unloaded yet are released by closing the sessions,"
+            + " so increase the value if the broker needs more time to unload its bundles. With the extensible load"
+            + " manager, the leader broker releases them. After this time elapses, the process is terminated, unless"
+            + " it also runs a functions worker, a bookie or the auto-recovery. A value of 0 or below means that"
+            + " there is no limit. When something else limits the shutdown, such as"
+            + " terminationGracePeriodSeconds in Kubernetes, that limit has to be longer than this time."
     )
     private long brokerShutdownTimeoutMs = 60000;
 

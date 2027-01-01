@@ -90,6 +90,7 @@ import org.apache.pulsar.broker.loadbalance.impl.SimpleResourceAllocationPolicie
 import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceEphemeralData;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -525,6 +526,9 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
     public CompletableFuture<Optional<BrokerLookupData>> assign(Optional<ServiceUnitId> topic,
                                                                 ServiceUnitId serviceUnit,
                                                                 LookupOptions options) {
+        if (pulsar.isServingStopped()) {
+            return FutureUtil.failedFuture(new ServiceUnitNotReadyException("The broker is shutting down"));
+        }
 
         final String bundle = serviceUnit.toString();
 

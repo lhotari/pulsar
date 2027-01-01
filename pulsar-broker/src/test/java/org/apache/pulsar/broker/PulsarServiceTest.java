@@ -39,9 +39,10 @@ import static org.testng.AssertJUnit.assertSame;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
-import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -708,29 +709,33 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
                 .isLessThan(500);
     }
 
+    private static boolean isShutdownBlockedBy(Thread lockOwner) {
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        return Arrays.stream(threads.getThreadInfo(threads.getAllThreadIds())).anyMatch(threadInfo ->
+                threadInfo != null
+                        && threadInfo.getThreadName().equals("pulsar-shutdown")
+                        && threadInfo.getThreadState() == Thread.State.BLOCKED
+                        && threadInfo.getLockOwnerId() == lockOwner.threadId());
+    }
+
     @Test
     public void testCloseClosesInternalAdminClientBeingCreated() throws Exception {
         setup();
         PulsarAdmin adminClient = mock(PulsarAdmin.class);
         PulsarAdminBuilder adminClientBuilder = mock(PulsarAdminBuilder.class);
-        Thread closingThread = new Thread(pulsar::closeAsync, "closing-broker");
+        AtomicReference<CompletableFuture<Void>> closeFuture = new AtomicReference<>();
         // The broker starts closing while getAdminClient() creates the client under the service's lock, and the
         // creation ends once the close waits for that lock
         doAnswer(invocation -> {
             Thread creatingThread = Thread.currentThread();
-            closingThread.start();
-            Awaitility.await().until(() -> {
-                ThreadInfo threadInfo = ManagementFactory.getThreadMXBean().getThreadInfo(closingThread.threadId());
-                return threadInfo != null
-                        && threadInfo.getThreadState() == Thread.State.BLOCKED
-                        && threadInfo.getLockOwnerId() == creatingThread.threadId();
-            });
+            closeFuture.set(pulsar.closeAsync());
+            Awaitility.await().until(() -> isShutdownBlockedBy(creatingThread));
             return adminClient;
         }).when(adminClientBuilder).build();
         brokerAdminClientBuilder = adminClientBuilder;
 
         assertThat(pulsar.getAdminClient()).isSameAs(adminClient);
-        assertThat(closingThread.join(Duration.ofSeconds(30))).as("close finished").isTrue();
+        assertThat(closeFuture.get()).as("close finished").succeedsWithin(Duration.ofSeconds(30));
         verify(adminClient).close();
     }
 
@@ -743,23 +748,18 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
             monitorHeldOnClose.set(Thread.holdsLock(pulsar));
             return null;
         }).when(healthCheckerClient).close();
-        Thread closingThread = new Thread(pulsar::closeAsync, "closing-broker");
+        AtomicReference<CompletableFuture<Void>> closeFuture = new AtomicReference<>();
         // The broker starts closing while getHealthChecker() creates the health checker under the service's lock,
         // and the creation ends once the close waits for that lock
         healthCheckerClientFactory = customizer -> {
             Thread creatingThread = Thread.currentThread();
-            closingThread.start();
-            Awaitility.await().until(() -> {
-                ThreadInfo threadInfo = ManagementFactory.getThreadMXBean().getThreadInfo(closingThread.threadId());
-                return threadInfo != null
-                        && threadInfo.getThreadState() == Thread.State.BLOCKED
-                        && threadInfo.getLockOwnerId() == creatingThread.threadId();
-            });
+            closeFuture.set(pulsar.closeAsync());
+            Awaitility.await().until(() -> isShutdownBlockedBy(creatingThread));
             return healthCheckerClient;
         };
 
         pulsar.getHealthChecker();
-        assertThat(closingThread.join(Duration.ofSeconds(30))).as("close finished").isTrue();
+        assertThat(closeFuture.get()).as("close finished").succeedsWithin(Duration.ofSeconds(30));
         verify(healthCheckerClient).close();
         assertThat(monitorHeldOnClose.get()).isFalse();
     }
