@@ -51,6 +51,7 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -114,7 +115,6 @@ import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
 import org.awaitility.Awaitility;
-import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -741,10 +741,17 @@ public class ScalableTopicControllerTest {
         controller.initialize().get();
         controller.splitSegment(0).get();
 
-        var poll = ArgumentCaptor.forClass(Runnable.class);
-        var delay = ArgumentCaptor.forClass(Long.class);
-        doReturn(mock(ScheduledFuture.class)).when(executor)
-                .schedule(poll.capture(), delay.capture(), eq(TimeUnit.MILLISECONDS));
+        List<Runnable> polls = new ArrayList<>();
+        List<Long> delays = new ArrayList<>();
+        doAnswer(call -> {
+            long delayMs = call.getArgument(1);
+            // The early checks, which aren't configurable, come within the first second.
+            if (delayMs > 1000) {
+                polls.add(call.getArgument(0));
+                delays.add(delayMs);
+            }
+            return mock(ScheduledFuture.class);
+        }).when(executor).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
         when(scalableTopics.getSegmentSubscriptionBacklogAsync(anyString(), eq("sub")))
                 .thenReturn(CompletableFuture.completedFuture(100L))
                 .thenReturn(CompletableFuture.completedFuture(10L))
@@ -755,10 +762,10 @@ public class ScalableTopicControllerTest {
         // Falling backlog still backs off to the cap. Observing zero resets the next delay.
         long[] expectedDelaysMs = {3000, 6000, 8000, 8000, 3000};
         for (int i = 0; i < expectedDelaysMs.length; i++) {
-            assertThat(poll.getAllValues()).hasSize(i + 1);
+            assertThat(polls).hasSize(i + 1);
             long expectedMs = expectedDelaysMs[i];
-            assertThat(delay.getValue()).isBetween(expectedMs * 95 / 100, expectedMs * 105 / 100);
-            poll.getValue().run();
+            assertThat(delays.get(i)).isBetween(expectedMs * 95 / 100, expectedMs * 105 / 100);
+            polls.get(i).run();
         }
         verify(scalableTopics, times(4)).getSegmentSubscriptionBacklogAsync(anyString(), eq("sub"));
     }

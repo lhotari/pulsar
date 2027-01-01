@@ -116,6 +116,13 @@ public class SubscriptionCoordinator {
      */
     private static final Duration DEFAULT_DRAIN_MAX_DELAY = Duration.ofSeconds(DEFAULT_DRAIN_POLL_MAX_SECONDS);
 
+    /**
+     * When segments are checked ahead of the first regular poll, in milliseconds after a layout change sealed them
+     * or after the first consumer joined. Consumers that keep up drain a sealed segment within some 100 ms, and get
+     * nothing from its children until the controller notices. See {@link #scheduleEarlyDrainCheck}.
+     */
+    private static final long[] EARLY_DRAIN_CHECK_TIMES_MS = {250, 500, 1000};
+
     @Getter
     private final String subscriptionName;
     private final TopicName topicName;
@@ -147,6 +154,10 @@ public class SubscriptionCoordinator {
     private final Backoff drainBackoff;
     private ScheduledFuture<?> drainPollTask;
     private boolean drainPollInProgress;
+    /** The number of regular drain polls started. An early check that a poll has overtaken is outdated. */
+    private long drainPollCount;
+    /** An early check found a drained segment, which the next regular poll counts as its own progress. */
+    private boolean drainedEarly;
     private boolean closed;
     /**
      * Drain checker installed on the coordinator. Mutable: starts null on the
@@ -273,12 +284,16 @@ public class SubscriptionCoordinator {
                         if (!cnx.isActive()) {
                             session.markDisconnected();
                         }
+                        boolean firstConsumer = sessions.isEmpty();
                         ConsumerSession previous = sessions.put(consumerName, session);
                         Map<ConsumerSession, ConsumerAssignment> result = rebalanceAndNotify(
                                 previous == null ? RebalanceReason.CONSUMER_JOIN : null);
-                        // First consumer (or rejoining one) — kick off drain checks at the
-                        // shortest delay rather than whatever long backoff we'd accumulated
-                        // while idle.
+                        if (firstConsumer) {
+                            // This coordinator doesn't know yet which segments the group has drained.
+                            scheduleEarlyDrainCheck(sealedSegmentIds(currentLayout), 0);
+                        }
+                        // Kick off drain checks at the shortest delay rather than whatever long
+                        // backoff we'd accumulated while idle.
                         resetAndRearmDrainPoll();
                         return result;
                     }
@@ -416,13 +431,16 @@ public class SubscriptionCoordinator {
     /**
      * Handle a layout change (split/merge). Recompute and push assignments to connected
      * consumers, then make sure the drain poller is running so any new sealed segments
-     * get noticed quickly (backoff reset → next check fires at the initial delay).
+     * get noticed quickly (early checks of the segments that this change sealed, and a backoff
+     * reset → the next check of all sealed segments fires at the initial delay).
      */
     public synchronized CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> onLayoutChange(
             SegmentLayout newLayout) {
         if (closed) {
             return CompletableFuture.completedFuture(Map.of());
         }
+        Set<Long> newlySealed = sealedSegmentIds(newLayout);
+        newlySealed.removeAll(sealedSegmentIds(currentLayout));
         this.currentLayout = newLayout;
         if (sessions.isEmpty()) {
             segmentAssignments.clear();
@@ -430,6 +448,7 @@ public class SubscriptionCoordinator {
             return CompletableFuture.completedFuture(Map.of());
         }
         Map<ConsumerSession, ConsumerAssignment> result = rebalanceAndNotify(RebalanceReason.LAYOUT_CHANGE);
+        scheduleEarlyDrainCheck(newlySealed, 0);
         // New sealed segments may have appeared — restart drain checks from the
         // initial delay rather than continuing whatever long backoff we'd settled into.
         resetAndRearmDrainPoll();
@@ -451,6 +470,9 @@ public class SubscriptionCoordinator {
         if (!sessions.isEmpty()) {
             // Restoring STREAM ordering on reconnect is not a membership or layout change.
             rebalanceAndNotify(null);
+            // This withheld the children of all sealed segments, also of those that the previous
+            // leader knew to be drained.
+            scheduleEarlyDrainCheck(sealedSegmentIds(currentLayout), 0);
         }
         resetAndRearmDrainPoll();
     }
@@ -570,22 +592,96 @@ public class SubscriptionCoordinator {
         if (closed) {
             return;
         }
+        if (addDrainedSegments(segmentIds)) {
+            // Progress: a sealed segment is now drained. Reset the backoff and re-arm so
+            // the next poll lands at the initial delay — once one parent drains, others
+            // on the same DAG branch often follow shortly.
+            resetAndRearmDrainPoll();
+        }
+    }
+
+    /** Returns whether one of the segments wasn't known to be drained. */
+    private boolean addDrainedSegments(Set<Long> segmentIds) {
         boolean changed = false;
         for (long id : segmentIds) {
             if (drainedSegmentIds.add(id)) {
                 changed = true;
             }
         }
-        if (changed) {
-            // Progress: a sealed segment is now drained. Reset the backoff and re-arm so
-            // the next poll lands at the initial delay — once one parent drains, others
-            // on the same DAG branch often follow shortly.
-            if (!sessions.isEmpty()) {
-                log.info().attr("drained", segmentIds).log("Sealed segments drained, rebalancing");
-                rebalanceAndNotify(RebalanceReason.SEGMENT_DRAINED);
-            }
-            resetAndRearmDrainPoll();
+        if (changed && !sessions.isEmpty()) {
+            log.info().attr("drained", segmentIds).log("Sealed segments drained, rebalancing");
+            rebalanceAndNotify(RebalanceReason.SEGMENT_DRAINED);
         }
+        return changed;
+    }
+
+    /**
+     * Check the given segments ahead of the regular poll, at about {@link #EARLY_DRAIN_CHECK_TIMES_MS}: each check
+     * waits for the answers of the previous one. This adds at most one request per time, undrained segment and event:
+     * only the first consumer and a layout change start it, and the latter only for the segments that it sealed.
+     *
+     * <p>The early checks don't move the first regular poll, and it counts their finds as its own. If segments that
+     * were sealed one after the other drain before it, it starts again at the initial delay once, instead of once for
+     * each. The later polls then come at other times than without the early checks, so they can find a segment that
+     * drains later sooner or later, at worst later by about one pause of the poll.
+     *
+     * <p>Legacy segments are left to the regular poll: a migration publishes its layout before it terminates the
+     * topics that they wrap, so they can still get messages for a moment.
+     */
+    private void scheduleEarlyDrainCheck(Set<Long> segmentIds, int attempt) {
+        if (closed || drainChecker == null || segmentIds.isEmpty() || attempt >= EARLY_DRAIN_CHECK_TIMES_MS.length
+                || EARLY_DRAIN_CHECK_TIMES_MS[attempt] >= drainInitialDelay.toMillis()) {
+            return;
+        }
+        long previousMs = attempt == 0 ? 0 : EARLY_DRAIN_CHECK_TIMES_MS[attempt - 1];
+        long delayMs = EARLY_DRAIN_CHECK_TIMES_MS[attempt] - previousMs;
+        long pollCount = drainPollCount;
+        // Not cancelled by close(): it finds the coordinator closed.
+        scheduler.schedule(() -> checkDrainedEarly(segmentIds, attempt, pollCount), delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void checkDrainedEarly(Set<Long> segmentIds, int attempt, long pollCount) {
+        List<SegmentInfo> toCheck;
+        synchronized (this) {
+            if (closed || sessions.isEmpty() || pollCount != drainPollCount) {
+                // From the first regular poll on, the segments are its business.
+                return;
+            }
+            toCheck = undrainedSealedSegments().stream()
+                    .filter(segment -> segmentIds.contains(segment.segmentId()) && !segment.isLegacy())
+                    .toList();
+        }
+        if (toCheck.isEmpty()) {
+            return;
+        }
+        findDrained(toCheck).thenAccept(drained -> {
+            synchronized (this) {
+                if (closed || pollCount != drainPollCount) {
+                    // The regular poll has asked since then: its answer is the newer one.
+                    return;
+                }
+                if (addDrainedSegments(drained)) {
+                    drainedEarly = true;
+                }
+                scheduleEarlyDrainCheck(segmentIds, attempt + 1);
+            }
+        });
+    }
+
+    private static Set<Long> sealedSegmentIds(SegmentLayout layout) {
+        Set<Long> sealed = new HashSet<>();
+        for (SegmentInfo segment : layout.getAllSegments().values()) {
+            if (!segment.isActive()) {
+                sealed.add(segment.segmentId());
+            }
+        }
+        return sealed;
+    }
+
+    private List<SegmentInfo> undrainedSealedSegments() {
+        return currentLayout.getAllSegments().values().stream()
+                .filter(segment -> !segment.isActive() && !drainedSegmentIds.contains(segment.segmentId()))
+                .toList();
     }
 
     /**
@@ -628,17 +724,16 @@ public class SubscriptionCoordinator {
      * the next iteration via the backoff (or stop, if there's nothing left to check).
      */
     private void pollDrainStatus() {
-        SegmentLayout layout;
         List<SegmentInfo> toCheck;
+        boolean foundEarly;
         synchronized (this) {
             drainPollTask = null;
             if (closed || drainPollInProgress || sessions.isEmpty()) {
                 return;
             }
-            layout = currentLayout;
-            toCheck = layout.getAllSegments().values().stream()
-                    .filter(seg -> !seg.isActive() && !drainedSegmentIds.contains(seg.segmentId()))
-                    .toList();
+            foundEarly = drainedEarly;
+            drainedEarly = false;
+            toCheck = undrainedSealedSegments();
             if (toCheck.isEmpty()) {
                 // Every sealed segment is already drained — no need to keep polling. The
                 // poller re-arms when onLayoutChange / registerConsumer adds new work.
@@ -646,13 +741,38 @@ public class SubscriptionCoordinator {
                 return;
             }
             drainPollInProgress = true;
+            drainPollCount++;
         }
 
-        Set<Long> newlyDrained = ConcurrentHashMap.newKeySet();
-        @SuppressWarnings("rawtypes")
-        CompletableFuture[] futures = new CompletableFuture[toCheck.size()];
-        for (int i = 0; i < toCheck.size(); i++) {
-            SegmentInfo seg = toCheck.get(i);
+        findDrained(toCheck).whenComplete((newlyDrained, ex) -> {
+            try {
+                // markSegmentsDrained resets the backoff for us.
+                markSegmentsDrained(newlyDrained);
+            } finally {
+                synchronized (SubscriptionCoordinator.this) {
+                    drainPollInProgress = false;
+                    if (foundEarly) {
+                        // Without the early check, this poll would have found the segment and started
+                        // again at the initial delay.
+                        resetAndRearmDrainPoll();
+                    }
+                    // Re-arm: undrained sealed segments still pending → keep polling, but
+                    // with the next (longer) backoff if no progress was made this round.
+                    ensureDrainPollerRunning();
+                }
+            }
+        });
+    }
+
+    /**
+     * Ask the drain checker about the given segments. Completes with the IDs of the drained ones when all checks have
+     * completed; a segment whose check failed isn't among them.
+     */
+    private CompletableFuture<Set<Long>> findDrained(List<SegmentInfo> segments) {
+        Set<Long> drainedIds = ConcurrentHashMap.newKeySet();
+        CompletableFuture<?>[] futures = new CompletableFuture<?>[segments.size()];
+        for (int i = 0; i < segments.size(); i++) {
+            SegmentInfo seg = segments.get(i);
             futures[i] = drainChecker.isDrained(seg, subscriptionName)
                     .handle((drained, ex) -> {
                         if (ex != null) {
@@ -661,29 +781,13 @@ public class SubscriptionCoordinator {
                             log.debug().attr("segmentId", seg.segmentId())
                                     .exceptionMessage(ex)
                                     .log("Drain check failed; will retry next poll");
-                            return null;
-                        }
-                        if (Boolean.TRUE.equals(drained)) {
-                            newlyDrained.add(seg.segmentId());
+                        } else if (Boolean.TRUE.equals(drained)) {
+                            drainedIds.add(seg.segmentId());
                         }
                         return null;
                     });
         }
-        CompletableFuture.allOf(futures).whenComplete((__, ex) -> {
-            try {
-                if (!newlyDrained.isEmpty()) {
-                    // markSegmentsDrained resets the backoff for us.
-                    markSegmentsDrained(new HashSet<>(newlyDrained));
-                }
-            } finally {
-                synchronized (SubscriptionCoordinator.this) {
-                    drainPollInProgress = false;
-                    // Re-arm: undrained sealed segments still pending → keep polling, but
-                    // with the next (longer) backoff if no progress was made this round.
-                    ensureDrainPollerRunning();
-                }
-            }
-        });
+        return CompletableFuture.allOf(futures).thenApply(__ -> drainedIds);
     }
 
     // --- Accessors ---
