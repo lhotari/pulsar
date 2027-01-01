@@ -237,6 +237,23 @@ public class MessageIdV5Test {
         assertEquals(decoded.multiTopicVector(), null);
     }
 
+    /** The serialized form must stay readable for other versions. The order of several topics isn't fixed. */
+    @Test
+    public void testSerializedFormIsFixed() {
+        assertEquals(ByteBufUtil.hexDump(new MessageIdV5(v4(1, 2, -1), 7L).toByteArray()),
+                "0000000000000007" + "00000006" + "080110023000" + "00000000" + "ffffffff" + "ffffffff");
+        Map<Long, MessageId> positions = Map.of(3L, v4(5, 6, -1), 1L, v4(3, 4, -1));
+        assertEquals(ByteBufUtil.hexDump(
+                        new MessageIdV5(v4(5, 6, -1), 3L, positions, "a", Map.of("a", positions)).toByteArray()),
+                "0000000000000003" + "00000006" + "080510063000"
+                        + "00000002" + "0000000000000001" + "00000006" + "080310043000"
+                        + "0000000000000003" + "00000006" + "080510063000"
+                        + "00000001" + "61"
+                        + "00000001" + "00000001" + "61"
+                        + "00000002" + "0000000000000001" + "00000006" + "080310043000"
+                        + "0000000000000003" + "00000006" + "080510063000");
+    }
+
     @Test
     public void testFromByteArrayRejectsTooShort() {
         assertThrows(java.io.IOException.class, () -> MessageIdV5.fromByteArray(new byte[3]));
