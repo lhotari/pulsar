@@ -546,6 +546,18 @@ public class NamespaceService implements AutoCloseable {
         }
         LookupRequestKey lookupRequestKey = LookupRequestKey.from(bundle, options);
 
+        CompletableFuture<Optional<LookupResult>> inProgress = targetMap.get(lookupRequestKey);
+        if (inProgress == null || inProgress.isDone()) {
+            // A known owner needs no assignment, which is the work that concurrent lookups have to share. A finished
+            // lookup that the executor hasn't removed yet can have an earlier owner.
+            Optional<NamespaceEphemeralData> owner = getOwnershipCache().getOwnerIfKnown(bundle);
+            if (owner.isPresent()) {
+                CompletableFuture<Optional<LookupResult>> future = new CompletableFuture<>();
+                resolveBrokerServiceLookupResult(options, owner.get(), future);
+                return future;
+            }
+        }
+
         AtomicBoolean started = new AtomicBoolean();
         CompletableFuture<Optional<LookupResult>> lookup = targetMap.computeIfAbsent(lookupRequestKey, (k) -> {
             started.set(true);

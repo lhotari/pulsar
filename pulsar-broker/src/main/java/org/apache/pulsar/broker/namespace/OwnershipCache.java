@@ -453,6 +453,27 @@ public class OwnershipCache {
     }
 
     /**
+     * Get the owner of the bundle if it's known without waiting, and the bundle isn't being unloaded. Unlike
+     * {@link #getOwnerAsync(NamespaceBundle)}, this never acquires the bundle.
+     */
+    Optional<NamespaceEphemeralData> getOwnerIfKnown(NamespaceBundle bundle) {
+        CompletableFuture<OwnedBundle> ownedBundleFuture = ownedBundlesCache.getIfPresent(bundle);
+        if (ownedBundleFuture != null) {
+            return isCompletedNormally(ownedBundleFuture) && ownedBundleFuture.join().isActive()
+                    ? Optional.of(selfOwnerInfo) : Optional.empty();
+        }
+        CompletableFuture<Optional<NamespaceEphemeralData>> owner =
+                lockManager.readLock(ServiceUnitUtils.path(bundle));
+        // If the store has this broker as the owner but the cache doesn't, getOwnerAsync has to acquire the bundle
+        return isCompletedNormally(owner)
+                ? owner.join().filter(data -> !data.isDisabled() && !data.equals(selfOwnerInfo)) : Optional.empty();
+    }
+
+    private static boolean isCompletedNormally(CompletableFuture<?> future) {
+        return future.isDone() && !future.isCompletedExceptionally();
+    }
+
+    /**
      * Method to get the current owner of the <code>ServiceUnit</code>.
      *
      * @param suName
