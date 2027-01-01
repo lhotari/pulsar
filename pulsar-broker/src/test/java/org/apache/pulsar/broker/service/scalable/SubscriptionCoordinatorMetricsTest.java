@@ -102,13 +102,14 @@ public class SubscriptionCoordinatorMetricsTest {
         Map<ConsumerSession, ConsumerAssignment> beforeDisconnect = coordinator.currentAssignment();
         disconnect(coordinator, "c1");
         Runnable firstExpiry = scheduled.get(scheduled.size() - 1);
-        disconnect(coordinator, "c5");
+        // The idle one
+        disconnect(coordinator, "c2");
         assertStats(coordinator, 3, 0, 2, 0);
-        disconnect(coordinator, "c5");
+        disconnect(coordinator, "c2");
         assertStats(coordinator, 3, 0, 2, 0);
 
         register(coordinator, "c1", 11);
-        register(coordinator, "c5", 15);
+        register(coordinator, "c2", 15);
         firstExpiry.run();
         assertStats(coordinator, 4, 1, 0, 0);
         assertThat(coordinator.currentAssignment()).as("reconnect preserves assignments")
@@ -282,26 +283,27 @@ public class SubscriptionCoordinatorMetricsTest {
         if (checkpoint) {
             coordinator.markCheckpointGroup();
         }
-        register(coordinator, "c1", 1);
-        TransportCnx c2 = openCnx();
-        TransportCnx c3 = openCnx();
-        coordinator.registerConsumer("c2", 2, c2).join();
-        coordinator.registerConsumer("c3", 3, c3).join();
-        clearInvocations(c2, c3);
+        // The segment goes to the first of them, by name in a CHECKPOINT group and by score in a STREAM group
+        register(coordinator, "c5", 1);
+        TransportCnx c8 = openCnx();
+        TransportCnx c9 = openCnx();
+        coordinator.registerConsumer("c8", 2, c8).join();
+        coordinator.registerConsumer("c9", 3, c9).join();
+        clearInvocations(c8, c9);
         CompletableFuture<Void> deletion = new CompletableFuture<>();
         when(resources.unregisterConsumerAsync(any(), anyString(), anyString())).thenReturn(deletion);
-        disconnect(coordinator, "c1");
+        disconnect(coordinator, "c5");
         Runnable expiry = scheduled.get(scheduled.size() - 1);
-        String reconnectName = reconnectAssignee ? "c2" : "c3";
-        TransportCnx reconnected = reconnectAssignee ? c2 : c3;
-        TransportCnx peer = reconnectAssignee ? c3 : c2;
+        String reconnectName = reconnectAssignee ? "c8" : "c9";
+        TransportCnx reconnected = reconnectAssignee ? c8 : c9;
+        TransportCnx peer = reconnectAssignee ? c9 : c8;
         disconnect(coordinator, reconnectName);
         expiry.run();
         assertStats(coordinator, 0, 1, 1, 0);
 
         coordinator.registerConsumer(reconnectName, 33, reconnected).join();
 
-        // c2's newly computed assignment must not count as active unless c2 itself was notified.
+        // c8's newly computed assignment must not count as active unless c8 itself was notified.
         assertStats(coordinator, reconnectAssignee ? 1 : 0, reconnectAssignee ? 1 : 2, 0, 0);
         verify(peer, never()).sendScalableConsumerAssignment(anyLong(), any());
         verify(reconnected).sendScalableConsumerAssignment(eq(33L),
