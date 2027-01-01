@@ -71,6 +71,7 @@ import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateMetadataStoreTableViewImpl;
 import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerImpl;
 import org.apache.pulsar.broker.namespace.OwnershipCache;
+import org.apache.pulsar.broker.service.HealthChecker;
 import org.apache.pulsar.broker.service.scalable.PrometheusSamples;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.testcontext.SpyConfig;
@@ -771,6 +772,28 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
 
         // The close has closed the client it found, so nothing would close a new one
         assertThatThrownBy(() -> pulsar.getAdminClient()).isInstanceOf(PulsarServerException.class);
+    }
+
+    /** A health check that starts or ends while the health checker closes must not hold up the close. */
+    @Test
+    public void testHealthCheckDuringCloseDoesNotDelayIt() throws Exception {
+        setup();
+        PulsarClientImpl healthCheckerClient = mock(PulsarClientImpl.class);
+        healthCheckerClientFactory = customizer -> healthCheckerClient;
+        HealthChecker healthChecker = new HealthChecker(pulsar);
+        AtomicReference<CompletableFuture<Void>> healthCheck = new AtomicReference<>();
+        doAnswer(invocation -> {
+            healthCheck.set(healthChecker.checkHealth("test"));
+            return null;
+        }).when(healthCheckerClient).close();
+
+        long startNanos = System.nanoTime();
+        healthChecker.close();
+
+        // the close waits for 10 seconds when the check can't end
+        assertThat(Duration.ofNanos(System.nanoTime() - startNanos)).isLessThan(Duration.ofSeconds(5));
+        // the client is only a mock, so the check fails
+        assertThat(healthCheck.get()).failsWithin(Duration.ofSeconds(5));
     }
 
     @DataProvider
