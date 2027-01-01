@@ -32,6 +32,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
@@ -783,6 +784,47 @@ public class ProducerImplTest {
 
         verify(client.getCnxPool()).releaseConnection(clientCnx);
         connectionFuture.completeExceptionally(new PulsarClientException("producer closed during connect"));
+    }
+
+    @DataProvider
+    public Object[][] failedCreationsOfClosedProducer() {
+        return new Object[][] {
+                // A terminated topic doesn't take producers, so there is nothing to drop at the broker
+                {new PulsarClientException.TopicTerminatedException("Topic was already terminated"), false},
+                // The broker still has, or may still register, an earlier request or this one
+                {new PulsarClientException.ServiceNotReadyException("Producer is already present on the connection"),
+                        true},
+                {new PulsarClientException.TimeoutException("request timeout"), true},
+        };
+    }
+
+    /**
+     * A producer that was closed while its creation was pending must not stay registered at the broker. The connection
+     * is shared, so it must only be closed when the broker can still have the producer.
+     */
+    @Test(dataProvider = "failedCreationsOfClosedProducer")
+    public void testFailedCreationOfClosedProducer(Exception failure, boolean connectionClosed) {
+        PulsarClientImpl client = mockedPulsarClient();
+        ConnectionPool connectionPool = mock(ConnectionPool.class);
+        when(client.getCnxPool()).thenReturn(connectionPool);
+        when(client.getConnection(Mockito.anyString(), Mockito.anyInt())).thenReturn(new CompletableFuture<>());
+        ProducerImpl<byte[]> producer = constructProducer(client, new ProducerConfigurationData());
+        ClientCnx cnx = mock(ClientCnx.class, Mockito.RETURNS_DEEP_STUBS);
+        CompletableFuture<ProducerResponse> creation = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return creation;
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+
+        CompletableFuture<Void> attempt = producer.connectionOpened(cnx);
+        producer.closeAsync().join();
+        creation.completeExceptionally(failure);
+
+        assertThat(attempt).as("the closed producer must not reconnect").isCompleted();
+        verify(cnx.channel(), times(connectionClosed ? 1 : 0)).close();
+        // Closes a connection that isn't pooled
+        verify(connectionPool, times(connectionClosed ? 0 : 1)).releaseConnection(cnx);
+        verify(cnx).removeProducer(anyLong());
     }
 
     @Test

@@ -19,7 +19,9 @@
 package org.apache.pulsar.client.impl;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
@@ -27,11 +29,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -114,5 +118,58 @@ public class ProducerReconnectionTest extends SharedPulsarBaseTest {
 
         // Verify: ref is expected.
         producer.close();
+    }
+
+    /**
+     * A terminated topic refuses the producers that reconnect to it. When one of them has been closed meanwhile, the
+     * other producers on the same connection must stay connected.
+     */
+    @Test(timeOut = 60_000)
+    public void testRefusedReconnectionOfClosedProducerKeepsSharedConnection() throws Exception {
+        final String terminatedTopic = newTopicName();
+        final String otherTopic = newTopicName();
+        admin.topics().createNonPartitionedTopic(terminatedTopic);
+        PulsarClientImpl client = (PulsarClientImpl) pulsarClient;
+        @Cleanup
+        ProducerImpl<byte[]> otherProducer = (ProducerImpl<byte[]>) client.newProducer().topic(otherTopic).create();
+        ClientCnx sharedCnx = otherProducer.getClientCnx();
+
+        ProducerBuilderImpl<byte[]> producerBuilder =
+                (ProducerBuilderImpl<byte[]>) client.newProducer().topic(terminatedTopic);
+        CompletableFuture<Producer<byte[]>> producerFuture = new CompletableFuture<>();
+        AtomicBoolean closeWhileReconnecting = new AtomicBoolean();
+        CompletableFuture<Void> refusedAttempt = new CompletableFuture<>();
+        ProducerImpl<byte[]> producer = new ProducerImpl<>(client, terminatedTopic, producerBuilder.getConf(),
+                producerFuture, -1, Schema.BYTES, null, Optional.empty()) {
+            @Override
+            public CompletableFuture<Void> connectionOpened(ClientCnx cnx) {
+                if (!closeWhileReconnecting.get()) {
+                    return super.connectionOpened(cnx);
+                }
+                // The lock delays the handling of the response until the producer has been closed
+                synchronized (this) {
+                    CompletableFuture<Void> attempt = super.connectionOpened(cnx);
+                    closeAsync();
+                    FutureUtil.completeAfter(refusedAttempt, attempt);
+                    return attempt;
+                }
+            }
+        };
+        producerFuture.get(10, TimeUnit.SECONDS);
+        assertSame(producer.getClientCnx(), sharedCnx);
+        ServerCnx serverCnx = (ServerCnx) getTopic(terminatedTopic, false).join()
+                .get().getProducers().values().iterator().next().getCnx();
+
+        closeWhileReconnecting.set(true);
+        admin.topics().terminateTopic(terminatedTopic);
+        refusedAttempt.get(10, TimeUnit.SECONDS);
+
+        otherProducer.send("1".getBytes(StandardCharsets.UTF_8));
+        assertSame(otherProducer.getClientCnx(), sharedCnx);
+        assertTrue(sharedCnx.channel().isActive());
+        assertEquals(producer.getState(), HandlerState.State.Closed);
+        // The broker keeps nothing of the refused producer
+        Awaitility.await().untilAsserted(() -> assertFalse(serverCnx.getProducers().containsKey(producer.producerId)));
+        assertTrue(getTopic(terminatedTopic, false).join().get().getProducers().isEmpty());
     }
 }

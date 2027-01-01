@@ -2387,9 +2387,15 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 cnx.removeProducer(producerId);
                 State state = getState();
                 if (state == State.Closing || state == State.Closed) {
-                    // Producer was closed while reconnecting, close the connection to make sure the broker
-                    // drops the producer on its side
-                    cnx.channel().close();
+                    if (cause instanceof PulsarClientException.TopicTerminatedException) {
+                        // The broker can't have the producer, since a terminated topic doesn't take any. Keep the
+                        // connection for the producers and consumers that share it.
+                        client.getCnxPool().releaseConnection(cnx);
+                    } else {
+                        // Producer was closed while reconnecting, close the connection to make sure the broker
+                        // drops the producer on its side
+                        cnx.channel().close();
+                    }
                     future.complete(null);
                     return null;
                 }
