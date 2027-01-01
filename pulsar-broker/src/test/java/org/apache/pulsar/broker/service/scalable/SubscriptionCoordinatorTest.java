@@ -22,9 +22,11 @@ import static org.apache.pulsar.broker.service.scalable.TransportCnxMocks.openCn
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -34,6 +36,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import com.google.common.util.concurrent.RateLimiter;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -48,8 +51,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
@@ -57,6 +62,7 @@ import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.HashRange;
+import org.apache.pulsar.common.scalable.SegmentInfo;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
@@ -240,11 +246,11 @@ public class SubscriptionCoordinatorTest {
         // Re-create the coordinator with a controllable drain checker. We start with no
         // sealed segments reported as drained.
         Set<Long> drained = ConcurrentHashMap.newKeySet();
-        SegmentDrainChecker checker = (segment, sub) ->
+        DrainedAnswer checker = (segment, sub) ->
                 CompletableFuture.completedFuture(drained.contains(segment.segmentId()));
         SubscriptionCoordinator orderedCoordinator = new SubscriptionCoordinator("test-sub",
                 topicName, initialLayout, resources, scheduler, Duration.ofMillis(200),
-                checker, Duration.ofMillis(50), Duration.ofSeconds(5));
+                drainChecker(checker), Duration.ofMillis(50), Duration.ofSeconds(5));
         try {
             orderedCoordinator.registerConsumer("consumer-1", 1L, openCnx()).get();
 
@@ -378,7 +384,7 @@ public class SubscriptionCoordinatorTest {
         assertThat(coordinator.isCheckpointGroup()).as("consumer type not yet known").isFalse();
         assertThat(coordinator.getBlockedSegmentIds()).as("ordering is disabled without a drain checker").isEmpty();
 
-        coordinator.installDrainChecker((segment, sub) -> CompletableFuture.completedFuture(false));
+        coordinator.installDrainChecker((segment, sub) -> CompletableFuture.completedFuture(1L));
         assertThat(coordinator.getBlockedSegmentIds()).as("STREAM ordering enabled")
                 .containsExactlyInAnyOrder(4L, 5L, 6L, 7L);
 
@@ -418,14 +424,14 @@ public class SubscriptionCoordinatorTest {
     @Test
     public void testFreshRegisterCancelsBackedOffPollAndRearmsImmediately() throws Exception {
         java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
-        SegmentDrainChecker checker = (segment, sub) -> {
+        DrainedAnswer checker = (segment, sub) -> {
             checks.incrementAndGet();
             return CompletableFuture.completedFuture(false);
         };
         // Initial 50ms, max 5s — exponential, several polls happen quickly.
         SubscriptionCoordinator c = new SubscriptionCoordinator("test-sub",
                 topicName, initialLayout.splitSegment(0, 0L), resources, scheduler,
-                Duration.ofMillis(200), checker, Duration.ofMillis(50), Duration.ofSeconds(5));
+                Duration.ofMillis(200), drainChecker(checker), Duration.ofMillis(50), Duration.ofSeconds(5));
         try {
             c.registerConsumer("consumer-1", 1L, openCnx()).get();
             // Let a few polls happen so the backoff grows past the initial delay.
@@ -485,7 +491,7 @@ public class SubscriptionCoordinatorTest {
         c.restoreConsumers(List.of("consumer-1", "consumer-2"));
         timer.advanceTo(5000);
 
-        c.installDrainChecker((segment, sub) -> CompletableFuture.completedFuture(true));
+        c.installDrainChecker((segment, sub) -> CompletableFuture.completedFuture(0L));
         TransportCnx cnx = openCnx();
         c.registerConsumer("consumer-1", 1L, cnx).get();
         assertFalse(c.getBlockedSegmentIds().isEmpty());
@@ -793,10 +799,312 @@ public class SubscriptionCoordinatorTest {
         assertEquals(checks.get(), 1);
     }
 
+    /** The backlog falls steadily: the segment is found drained soon after it is, not at the next regular poll. */
+    @Test
+    public void testAdditionalChecksFollowTheProgress() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer, initialLayout.splitSegment(0, 0L), permits(true),
+                (segment, sub) -> completed(steady(timer, 200_000)));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(199_999);
+        assertFalse(c.getBlockedSegmentIds().isEmpty());
+        timer.advanceTo(202_700);
+        assertTrue(c.getBlockedSegmentIds().isEmpty(), "the regular polls come after about 126 and 254 s");
+    }
+
+    @DataProvider(name = "withoutProgress")
+    public Object[][] withoutProgress() {
+        Function<VirtualTimer, Long> still = timer -> 1000L;
+        Function<VirtualTimer, Long> rising = timer -> 1000 + timer.nowMs;
+        Function<VirtualTimer, Long> unknown = timer -> null;
+        return new Object[][]{{still}, {rising}, {unknown}};
+    }
+
+    /** Without progress there are only the early checks and the polls after about 2, 6, 14, 30, 62, 126 and 254 s. */
+    @Test(dataProvider = "withoutProgress")
+    public void testNoAdditionalChecksWithoutProgress(Function<VirtualTimer, Long> backlog) throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        AtomicInteger checks = new AtomicInteger();
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer, initialLayout.splitSegment(0, 0L), permits(true),
+                (segment, sub) -> {
+                    checks.incrementAndGet();
+                    return completed(backlog.apply(timer));
+                });
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(300_000);
+        assertEquals(checks.get(), 3 + 7);
+    }
+
+    /**
+     * The backlog stands still from 150 s on. An additional check has seen its fall before the poll after 254 s does,
+     * which still starts a series: the backlog has fallen since the poll before. The pauses are 30, 60 and 120 s. The
+     * poll after 510 s sees no fall and starts none.
+     */
+    @Test
+    public void testPauseDoublesDuringAStandstill() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        List<Long> checkTimes = new ArrayList<>();
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer, initialLayout.splitSegment(0, 0L), permits(true),
+                (segment, sub) -> {
+                    checkTimes.add(timer.nowMs);
+                    return completed(1000 + Math.max(0, 150_000 - timer.nowMs) / 100);
+                });
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(900_000);
+        List<Long> sinceThePoll = checkTimes.subList(checkTimes.size() - 5, checkTimes.size());
+        assertThat(sinceThePoll.get(0)).isBetween(241_000L, 267_000L);
+        assertThat(sinceThePoll.get(4)).isBetween(484_000L, 536_000L);
+        assertThat(sinceThePoll.get(1) - sinceThePoll.get(0)).isBetween(28_500L, 31_500L);
+        assertThat(sinceThePoll.get(2) - sinceThePoll.get(1)).isBetween(57_000L, 63_000L);
+        assertThat(sinceThePoll.get(3) - sinceThePoll.get(2)).isBetween(114_000L, 126_000L);
+    }
+
+    /** A segment without an answer keeps its last backlog, with which the next answer is compared. */
+    @Test
+    public void testUnknownBacklogKeepsThePreviousOne() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer, initialLayout.splitSegment(0, 0L), permits(true),
+                (segment, sub) -> timer.nowMs > 50_000 && timer.nowMs < 100_000
+                        ? CompletableFuture.failedFuture(new IllegalStateException("test"))
+                        : completed(steady(timer, 200_000)));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(202_700);
+        assertTrue(c.getBlockedSegmentIds().isEmpty(), "the poll after about 62 s failed, the one after 126 s didn't");
+    }
+
+    /**
+     * The regular polls come at the same times as without the additional checks, also when one of these finds a
+     * drained segment, until the next poll counts that find as its own and starts again.
+     */
+    @Test
+    public void testAdditionalChecksDoNotMoveTheRegularPolls() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        List<Long> additional = new ArrayList<>();
+        RateLimiter permits = mock(RateLimiter.class);
+        when(permits.tryAcquire(anyInt())).thenAnswer(__ -> additional.add(timer.nowMs));
+        List<Long> regular = new ArrayList<>();
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer,
+                initialLayout.splitSegment(0, 0L).splitSegment(1, 0L), permits, (segment, sub) -> {
+                    if (segment.segmentId() == 0) {
+                        return completed(steady(timer, 200_000));
+                    }
+                    if (!additional.contains(timer.nowMs)) {
+                        regular.add(timer.nowMs);
+                    }
+                    return completed(1000L);
+                });
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(203_000);
+        assertThat(c.getBlockedSegmentIds()).as("only the children of segment 1").hasSize(2);
+        timer.advanceTo(276_000);
+        long[] expectedMs = {250, 500, 1000, 2000, 6000, 14_000, 30_000, 62_000, 126_000, 254_000, 256_000, 260_000};
+        assertThat(regular).hasSizeGreaterThanOrEqualTo(expectedMs.length);
+        for (int i = 0; i < expectedMs.length; i++) {
+            assertThat(regular.get(i)).isBetween(expectedMs[i] * 94 / 100, expectedMs[i] * 106 / 100);
+        }
+    }
+
+    /** Without permits nothing is sent, and the next attempt follows after the same pause, here 30 s. */
+    @Test
+    public void testAdditionalChecksNeedPermits() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        AtomicInteger checks = new AtomicInteger();
+        List<Long> refusals = new ArrayList<>();
+        RateLimiter permits = mock(RateLimiter.class);
+        when(permits.tryAcquire(1)).thenAnswer(__ -> !refusals.add(timer.nowMs));
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer, initialLayout.splitSegment(0, 0L), permits,
+                (segment, sub) -> {
+                    checks.incrementAndGet();
+                    return completed(steady(timer, 200_000));
+                });
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(200_000);
+        assertEquals(checks.get(), 3 + 6);
+        int last = refusals.size() - 1;
+        assertThat(refusals.get(last) - refusals.get(last - 1)).isBetween(28_500L, 31_500L);
+
+        when(permits.tryAcquire(1)).thenReturn(true);
+        timer.advanceTo(231_600);
+        assertTrue(c.getBlockedSegmentIds().isEmpty(), "the next regular poll comes after about 254 s");
+    }
+
+    /** The answer of an additional check is ignored if a regular poll has started since the check was sent. */
+    @Test
+    public void testAnswerThatARegularPollHasOvertakenIsIgnored() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        CompletableFuture<Long> late = new CompletableFuture<>();
+        AtomicBoolean additional = new AtomicBoolean();
+        AtomicBoolean asked = new AtomicBoolean();
+        RateLimiter permits = mock(RateLimiter.class);
+        when(permits.tryAcquire(1)).thenAnswer(__ -> !additional.getAndSet(true));
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer, initialLayout.splitSegment(0, 0L), permits,
+                (segment, sub) -> additional.get() && !asked.getAndSet(true) ? late
+                        : completed(steady(timer, 200_000)));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(140_000);
+        assertTrue(asked.get());
+        late.complete(0L);
+        assertFalse(c.getBlockedSegmentIds().isEmpty(), "the poll after about 126 s has asked since then");
+    }
+
+    /** A backlog that rises between two polls and then falls is no progress if it's higher than at the poll before. */
+    @Test
+    public void testNoAdditionalChecksIfTheBacklogHasRisenSinceThePoll() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        List<Long> additional = new ArrayList<>();
+        RateLimiter permits = mock(RateLimiter.class);
+        when(permits.tryAcquire(1)).thenAnswer(__ -> additional.add(timer.nowMs));
+        // The poll after about 126 s starts a series. Its checks see 1100 entries, the poll after about 254 s 950
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer, initialLayout.splitSegment(0, 0L), permits,
+                (segment, sub) -> completed(timer.nowMs < 100_000 ? 1000L : !additional.isEmpty()
+                        && timer.nowMs < 235_000 ? 1100L : timer.nowMs < 235_000 ? 900L : 950L));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(400_000);
+        assertThat(additional).isNotEmpty().allMatch(timeMs -> timeMs < 235_000);
+    }
+
+    /** A poll that finds nothing left to check ends the series too, so it doesn't go on for a segment sealed later. */
+    @Test
+    public void testPollWithoutUndrainedSegmentsEndsTheAdditionalChecks() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        List<Long> additional = new ArrayList<>();
+        RateLimiter permits = mock(RateLimiter.class);
+        when(permits.tryAcquire(1)).thenAnswer(__ -> additional.add(timer.nowMs));
+        // The second additional check, 90 s after the poll after about 126 s, finds the segment drained
+        SegmentLayout layout = initialLayout.splitSegment(0, 0L);
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer, layout, permits, (segment, sub) -> completed(
+                segment.segmentId() != 0 || timer.nowMs < 100_000 ? 1000L : additional.size() < 2 ? 900L : 0L));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(275_000);
+        assertThat(additional).hasSize(2);
+        assertTrue(c.getBlockedSegmentIds().isEmpty());
+
+        // Just before the next additional check, which was planned 120 s after the last one
+        assertThat(timer.tasks).hasSize(1);
+        timer.advanceTo(timer.tasks.peek().atMs() - 100);
+        c.onLayoutChange(layout.splitSegment(1, 0L)).get();
+        timer.advanceTo(timer.nowMs + 1000);
+        assertThat(additional).hasSize(2);
+    }
+
+    /** Each segment that a check asks for needs a permit, also of a subscription with more of them than there are. */
+    @Test
+    public void testPermitsForEachSegment() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        RateLimiter permits = permits(true);
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer,
+                initialLayout.splitSegment(0, 0L).splitSegment(1, 0L), permits,
+                (segment, sub) -> completed(steady(timer, 200_000)));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(190_000);
+        verify(permits, atLeastOnce()).tryAcquire(2);
+        verify(permits, never()).tryAcquire(1);
+    }
+
+    /** The estimate at a poll is made from the last additional check, which tells the current speed. */
+    @Test
+    public void testPauseFollowsTheCurrentSpeed() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        List<Long> additional = new ArrayList<>();
+        RateLimiter permits = mock(RateLimiter.class);
+        when(permits.tryAcquire(1)).thenAnswer(__ -> additional.add(timer.nowMs));
+        List<Long> regular = new ArrayList<>();
+        // Falls slowly at first, and 100 times as fast from 200 s on: drained after 285 s
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer, initialLayout.splitSegment(0, 0L), permits,
+                (segment, sub) -> {
+                    if (!additional.contains(timer.nowMs)) {
+                        regular.add(timer.nowMs);
+                    }
+                    return completed(timer.nowMs < 200_000 ? 850_000 + (200_000 - timer.nowMs) / 10
+                            : 10 * Math.max(0, 285_000 - timer.nowMs));
+                });
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(300_000);
+        long pollMs = regular.stream().filter(timeMs -> timeMs > 235_000).findFirst().orElseThrow();
+        long nextMs = additional.stream().filter(timeMs -> timeMs > pollMs).findFirst().orElseThrow();
+        double halfOfTheRestMs = (285_000 - pollMs) / 2.0;
+        assertThat((double) nextMs - pollMs).isBetween(halfOfTheRestMs * 0.94, halfOfTheRestMs * 1.06);
+    }
+
+    @Test
+    public void testAnswerAfterCloseIsIgnored() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        CompletableFuture<Long> late = new CompletableFuture<>();
+        AtomicBoolean additional = new AtomicBoolean();
+        RateLimiter permits = mock(RateLimiter.class);
+        when(permits.tryAcquire(1)).thenAnswer(__ -> {
+            additional.set(true);
+            return true;
+        });
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer, initialLayout.splitSegment(0, 0L), permits,
+                (segment, sub) -> additional.get() ? late : completed(steady(timer, 200_000)));
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        for (int i = 0; i < 100 && !additional.get(); i++) {
+            timer.advanceTo(timer.tasks.peek().atMs());
+        }
+        assertTrue(additional.get());
+        c.close();
+        late.complete(0L);
+        assertFalse(c.getBlockedSegmentIds().isEmpty());
+        assertTrue(timer.tasks.isEmpty());
+    }
+
+    @Test
+    public void testNoAdditionalChecksAfterClose() throws Exception {
+        VirtualTimer timer = new VirtualTimer();
+        AtomicInteger checks = new AtomicInteger();
+        SubscriptionCoordinator c = coordinatorWithBacklogs(timer, initialLayout.splitSegment(0, 0L), permits(true),
+                (segment, sub) -> {
+                    checks.incrementAndGet();
+                    return completed(steady(timer, 200_000));
+                });
+        c.registerConsumer("consumer-1", 1L, openCnx()).get();
+        timer.advanceTo(140_000);
+        int before = checks.get();
+        c.close();
+        assertTrue(timer.tasks.isEmpty());
+        timer.advanceTo(300_000);
+        assertEquals(checks.get(), before);
+    }
+
+    /** A backlog of 100,000 entries that falls steadily until the segment is drained. */
+    private static long steady(VirtualTimer timer, long drainedAtMs) {
+        return (long) Math.ceil(Math.max(0, drainedAtMs - timer.nowMs) * 100_000.0 / drainedAtMs);
+    }
+
+    private static CompletableFuture<Long> completed(Long backlog) {
+        return CompletableFuture.completedFuture(backlog);
+    }
+
+    private static RateLimiter permits(boolean granted) {
+        RateLimiter permits = mock(RateLimiter.class);
+        when(permits.tryAcquire(anyInt())).thenReturn(granted);
+        return permits;
+    }
+
+    private SubscriptionCoordinator coordinatorWithBacklogs(VirtualTimer timer, SegmentLayout layout,
+                                                            RateLimiter permits, SegmentDrainChecker checker) {
+        SubscriptionCoordinator c = new SubscriptionCoordinator("test-sub", topicName, layout, resources,
+                timer.scheduler, Duration.ofMinutes(5), checker, Duration.ofSeconds(2), Duration.ofSeconds(900));
+        c.progressCheckPermits = permits;
+        c.nanoTime = timer::nanoTime;
+        return c;
+    }
+
     private SubscriptionCoordinator orderedCoordinator(VirtualTimer timer, SegmentLayout layout, String subscription,
-                                                       SegmentDrainChecker checker) {
+                                                       DrainedAnswer checker) {
         return new SubscriptionCoordinator(subscription, topicName, layout, resources, timer.scheduler,
-                Duration.ofMinutes(5), checker, Duration.ofSeconds(2), Duration.ofSeconds(900));
+                Duration.ofMinutes(5), checker == null ? null : drainChecker(checker), Duration.ofSeconds(2),
+                Duration.ofSeconds(900));
+    }
+
+    /** Whether a segment is drained, for the tests that don't look at how far it is. */
+    private interface DrainedAnswer {
+        CompletableFuture<Boolean> isDrained(SegmentInfo segment, String subscription);
+    }
+
+    private static SegmentDrainChecker drainChecker(DrainedAnswer answer) {
+        return (segment, sub) -> answer.isDrained(segment, sub).thenApply(drained -> drained ? 0L : 1L);
     }
 
     /** A scheduler whose tasks run in the test's thread, when the test moves the time forward. */
@@ -821,6 +1129,10 @@ public class SubscriptionCoordinatorTest {
             });
         }
 
+        long nanoTime() {
+            return TimeUnit.MILLISECONDS.toNanos(nowMs);
+        }
+
         void advanceTo(long timeMs) {
             while (!tasks.isEmpty() && tasks.peek().atMs() <= timeMs) {
                 Task task = tasks.poll();
@@ -842,13 +1154,13 @@ public class SubscriptionCoordinatorTest {
         // window that overlaps with close().
         CompletableFuture<Boolean> blocking = new CompletableFuture<>();
         java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
-        SegmentDrainChecker checker = (segment, sub) -> {
+        DrainedAnswer checker = (segment, sub) -> {
             checks.incrementAndGet();
             return blocking;
         };
         SubscriptionCoordinator c = new SubscriptionCoordinator("test-sub",
                 topicName, initialLayout.splitSegment(0, 0L), resources, scheduler,
-                Duration.ofMillis(200), checker, Duration.ofMillis(20), Duration.ofSeconds(1));
+                Duration.ofMillis(200), drainChecker(checker), Duration.ofMillis(20), Duration.ofSeconds(1));
         c.registerConsumer("consumer-1", 1L, openCnx()).get();
         // Wait until at least one poll has started.
         Awaitility.await().atMost(2, TimeUnit.SECONDS).until(() -> checks.get() >= 1);
@@ -910,7 +1222,7 @@ public class SubscriptionCoordinatorTest {
         // disappear from the next assignment.
         Set<Long> drained = ConcurrentHashMap.newKeySet();
         coordinator.installDrainChecker((segment, sub) ->
-                CompletableFuture.completedFuture(drained.contains(segment.segmentId())));
+                CompletableFuture.completedFuture(drained.contains(segment.segmentId()) ? 0L : 1L));
         Set<Long> assigned = new HashSet<>(segmentIds(
                 findByName(coordinator.currentAssignment(), "consumer-1")));
         // Parent stays (sealed always assignable); children of 0 are blocked.
@@ -1232,7 +1544,7 @@ public class SubscriptionCoordinatorTest {
         // subscription may be a checkpoint group.
         assertFalse(coordinator.canShareSegmentsByEntryBucket());
         // A STREAM register installs the drain checker.
-        coordinator.installDrainChecker((segment, sub) -> CompletableFuture.completedFuture(true));
+        coordinator.installDrainChecker((segment, sub) -> CompletableFuture.completedFuture(0L));
         assertTrue(coordinator.canShareSegmentsByEntryBucket());
         // Once marked as a checkpoint group, the subscription gets whole segments only.
         coordinator.markCheckpointGroup();
@@ -1277,14 +1589,14 @@ public class SubscriptionCoordinatorTest {
     @Test
     public void testDrainedParentRetiresFromAssignment() throws Exception {
         Set<Long> drained = ConcurrentHashMap.newKeySet();
-        SegmentDrainChecker checker = (segment, sub) ->
+        DrainedAnswer checker = (segment, sub) ->
                 CompletableFuture.completedFuture(drained.contains(segment.segmentId()));
         SegmentLayout base = SegmentLayout.fromMetadata(
                 ScalableTopicController.createInitialMetadata(1, 4, Map.of()));
         SegmentLayout rolled = base.rebucketSegment(0, EntryBucketSplits.equalWidth(8), 0L);
         SubscriptionCoordinator coordinator = new SubscriptionCoordinator("test-sub",
                 topicName, base, resources, scheduler, Duration.ofMillis(200),
-                checker, Duration.ofMillis(50), Duration.ofSeconds(5));
+                drainChecker(checker), Duration.ofMillis(50), Duration.ofSeconds(5));
         try {
             for (int i = 1; i <= 5; i++) {
                 coordinator.registerConsumer("consumer-" + i, i, openCnx()).get();
@@ -1356,7 +1668,7 @@ public class SubscriptionCoordinatorTest {
     /** A coordinator with parent-drain ordering, whose segments only drain through markSegmentsDrained. */
     private SubscriptionCoordinator coordinatorDrainedOnlyByTest() {
         return new SubscriptionCoordinator("test-sub", topicName, initialLayout, resources, scheduler,
-                Duration.ofMillis(200), (segment, sub) -> CompletableFuture.completedFuture(false),
+                Duration.ofMillis(200), (segment, sub) -> CompletableFuture.completedFuture(1L),
                 Duration.ofMillis(50), Duration.ofSeconds(5));
     }
 

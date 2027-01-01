@@ -754,12 +754,13 @@ public class ScalableTopicControllerTest {
         }).when(executor).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
         when(scalableTopics.getSegmentSubscriptionBacklogAsync(anyString(), eq("sub")))
                 .thenReturn(CompletableFuture.completedFuture(100L))
-                .thenReturn(CompletableFuture.completedFuture(10L))
-                .thenReturn(CompletableFuture.completedFuture(1L))
+                .thenReturn(CompletableFuture.completedFuture(100L))
+                .thenReturn(CompletableFuture.completedFuture(100L))
                 .thenReturn(CompletableFuture.completedFuture(0L));
 
         controller.registerConsumer("sub", "c1", 1L, ScalableConsumerType.STREAM, openCnx()).get();
-        // Falling backlog still backs off to the cap. Observing zero resets the next delay.
+        // A backlog that stands still backs off to the cap; one that falls would start additional checks.
+        // Observing zero resets the next delay.
         long[] expectedDelaysMs = {3000, 6000, 8000, 8000, 3000};
         for (int i = 0; i < expectedDelaysMs.length; i++) {
             assertThat(polls).hasSize(i + 1);

@@ -22,7 +22,7 @@ import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.common.scalable.SegmentInfo;
 
 /**
- * Resolves whether a (sealed) segment has been fully drained by a particular subscription.
+ * Resolves how far a (sealed) segment has been drained by a particular subscription.
  *
  * <p>Used by {@link SubscriptionCoordinator} to decide when newly-active children of a
  * split / merge can be assigned to consumers: an active child is only assignable once
@@ -38,13 +38,14 @@ import org.apache.pulsar.common.scalable.SegmentInfo;
 public interface SegmentDrainChecker {
 
     /**
-     * Returns {@code true} if the segment's cursor for {@code subscription} has reached the
-     * end of the segment's data, {@code false} otherwise. Errors complete the future
-     * exceptionally; callers should treat them as "not drained yet" and retry.
+     * Returns the number of entries that {@code subscription} still has to acknowledge in the segment. The segment is
+     * drained if there are none. Completes with null if that isn't known yet, because the segment or the subscription
+     * isn't loaded. Errors complete the future exceptionally; callers should treat both as "not drained yet" and
+     * retry.
      *
      * @param segment the segment to check (only meaningful for sealed segments — active
      *                segments still receive new messages, so they're never drained)
      * @param subscription the subscription whose cursor we're asking about
      */
-    CompletableFuture<Boolean> isDrained(SegmentInfo segment, String subscription);
+    CompletableFuture<Long> getBacklog(SegmentInfo segment, String subscription);
 }

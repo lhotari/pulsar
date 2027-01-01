@@ -174,7 +174,7 @@ public class SubscriptionCoordinatorMetricsTest {
         SubscriptionCoordinator coordinator = coordinator(initialLayout(1).splitSegment(0, 0L), false);
         coordinator.restoreConsumers(List.of("c1", "c2"));
         assertStats(coordinator, 0, 0, 2, 0);
-        coordinator.installDrainChecker((segment, subscription) -> CompletableFuture.completedFuture(false));
+        coordinator.installDrainChecker((segment, subscription) -> CompletableFuture.completedFuture(1L));
         assertStats(coordinator, 0, 0, 2, 2);
         register(coordinator, "c1", 1);
         assertStats(coordinator, 1, 0, 1, 2);
@@ -372,14 +372,14 @@ public class SubscriptionCoordinatorMetricsTest {
 
     @Test
     public void testDrainPollCompletingAfterCloseDoesNotCountOrRearm() {
-        CompletableFuture<Boolean> drained = new CompletableFuture<>();
+        CompletableFuture<Long> drained = new CompletableFuture<>();
         SubscriptionCoordinator coordinator = coordinator(initialLayout(1).splitSegment(0, 0L), false);
         coordinator.installDrainChecker((segment, subscription) -> drained);
         register(coordinator, "c1", 1);
         scheduled.get(scheduled.size() - 1).run();
         coordinator.close();
         int scheduledBeforeCompletion = scheduled.size();
-        drained.complete(true);
+        drained.complete(0L);
         assertStats(coordinator, 0, 0, 0, 0);
         assertThat(scheduled).as("closed drain poll must not rearm").hasSize(scheduledBeforeCompletion);
         assertThat(rebalances).containsExactly(RebalanceReason.CONSUMER_JOIN);
@@ -422,7 +422,7 @@ public class SubscriptionCoordinatorMetricsTest {
 
     private SubscriptionCoordinator coordinator(SegmentLayout layout, boolean ordered) {
         SegmentDrainChecker checker = ordered
-                ? (segment, subscription) -> CompletableFuture.completedFuture(false) : null;
+                ? (segment, subscription) -> CompletableFuture.completedFuture(1L) : null;
         SubscriptionCoordinator coordinator = new SubscriptionCoordinator("sub",
                 TopicName.get("topic://tenant/ns/metrics"), layout, resources, scheduler,
                 Duration.ofMinutes(1), checker, Duration.ofHours(1), Duration.ofHours(2));
