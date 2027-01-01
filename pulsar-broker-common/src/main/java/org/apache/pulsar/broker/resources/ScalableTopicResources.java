@@ -25,6 +25,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -122,6 +123,8 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
      * {@link TopicResources} for {@code TopicListener}.
      */
     private final Map<MetadataPathListener, String> pathListeners = new ConcurrentHashMap<>();
+    /** The same listeners by their path, so that a notification finds its own among those of all the topics. */
+    private final Map<String, Set<MetadataPathListener>> listenersByPath = new ConcurrentHashMap<>();
 
     /**
      * Per-namespace listeners for scalable-topic create / modify / delete events.
@@ -129,8 +132,9 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
      * fan-out matches direct children of the listener's namespace base path. Same
      * leak-avoidance rationale as {@link #pathListeners}.
      */
-    private final Map<NamespaceListener, NamespaceName> namespaceListeners =
-            new ConcurrentHashMap<>();
+    private final Map<NamespaceListener, String> namespaceListeners = new ConcurrentHashMap<>();
+    /** The same listeners by their namespace's base path. */
+    private final Map<String, Set<NamespaceListener>> listenersByNamespacePath = new ConcurrentHashMap<>();
 
     /** Broker-scoped observers sharing the existing metadata-store listener. */
     private final Set<Consumer<Notification>> metadataListeners = ConcurrentHashMap.newKeySet();
@@ -159,8 +163,9 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
 
     /**
      * Listener for metadata events on a specific scalable-topic-related path. The
-     * fan-out in {@link ScalableTopicResources} compares each notification's path
-     * against {@link #getMetadataPath()} and dispatches on exact match.
+     * fan-out in {@link ScalableTopicResources} dispatches a notification to the
+     * listeners whose {@link #getMetadataPath()} was the notification's path when
+     * they registered.
      */
     public interface MetadataPathListener {
         /** Exact path this listener is interested in (no wildcard / prefix). */
@@ -173,9 +178,10 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
     /**
      * Register a per-path metadata listener. Idempotent — re-registering the same
      * listener just refreshes its path mapping (e.g. if the listener moved its path).
+     * A notification that is dispatched at the same time as such a move may miss it.
      */
     public void registerPathListener(MetadataPathListener listener) {
-        pathListeners.put(listener, listener.getMetadataPath());
+        register(pathListeners, listenersByPath, listener, listener.getMetadataPath());
     }
 
     /**
@@ -183,7 +189,37 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
      * listeners that were never registered.
      */
     public void deregisterPathListener(MetadataPathListener listener) {
-        pathListeners.remove(listener);
+        deregister(pathListeners, listenersByPath, listener);
+    }
+
+    // Changes of a listener are atomic by its entry in the first map, and those of a path by its entry in the second
+    private static <T> void register(Map<T, String> listeners, Map<String, Set<T>> byPath, T listener, String path) {
+        Objects.requireNonNull(path);
+        listeners.compute(listener, (__, previous) -> {
+            if (previous != null && !previous.equals(path)) {
+                remove(byPath, previous, listener);
+            }
+            byPath.compute(path, (___, existing) -> {
+                Set<T> ofPath = existing != null ? existing : ConcurrentHashMap.newKeySet(1);
+                ofPath.add(listener);
+                return ofPath;
+            });
+            return path;
+        });
+    }
+
+    private static <T> void deregister(Map<T, String> listeners, Map<String, Set<T>> byPath, T listener) {
+        listeners.computeIfPresent(listener, (__, path) -> {
+            remove(byPath, path, listener);
+            return null;
+        });
+    }
+
+    private static <T> void remove(Map<String, Set<T>> byPath, String path, T listener) {
+        byPath.computeIfPresent(path, (__, ofPath) -> {
+            ofPath.remove(listener);
+            return ofPath.isEmpty() ? null : ofPath;
+        });
     }
 
     // --- Namespace-level scalable-topics listeners ---
@@ -206,10 +242,12 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
      * Register a per-namespace listener. The listener will receive every
      * Created / Modified / Deleted event whose path is a direct child of
      * {@code /topics/<tenant>/<ns>}. Idempotent — re-registering the same listener
-     * just updates the namespace mapping.
+     * just updates the namespace mapping. A notification that is dispatched at the same
+     * time as such a move may miss it.
      */
     public void registerNamespaceListener(NamespaceListener listener) {
-        namespaceListeners.put(listener, listener.getNamespaceName());
+        register(namespaceListeners, listenersByNamespacePath, listener,
+                namespacePath(listener.getNamespaceName()));
     }
 
     /**
@@ -217,7 +255,7 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
      * times or for listeners that were never registered.
      */
     public void deregisterNamespaceListener(NamespaceListener listener) {
-        namespaceListeners.remove(listener);
+        deregister(namespaceListeners, listenersByNamespacePath, listener);
     }
 
     /**
@@ -255,36 +293,32 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
         String path = notification.getPath();
 
         // Path listeners — exact match.
-        if (!pathListeners.isEmpty()) {
-            for (Map.Entry<MetadataPathListener, String> entry : pathListeners.entrySet()) {
-                if (entry.getValue().equals(path)) {
-                    try {
-                        entry.getKey().onNotification(notification);
-                    } catch (Exception e) {
-                        log.warn().attr("listener", entry.getKey())
-                                .attr("path", path)
-                                .exceptionMessage(e)
-                                .log("Failed to dispatch scalable-topic path notification");
-                    }
-                }
+        for (MetadataPathListener listener : listenersByPath.getOrDefault(path, Set.of())) {
+            // Another listener can have moved or deregistered it just now
+            if (!path.equals(pathListeners.get(listener))) {
+                continue;
+            }
+            try {
+                listener.onNotification(notification);
+            } catch (Exception e) {
+                log.warn().attr("listener", listener)
+                        .attr("path", path)
+                        .exceptionMessage(e)
+                        .log("Failed to dispatch scalable-topic path notification");
             }
         }
 
         // Namespace listeners — direct child of /topics/<ns>.
-        if (!namespaceListeners.isEmpty() && path.startsWith(SCALABLE_TOPIC_PATH + "/")) {
-            for (Map.Entry<NamespaceListener, NamespaceName> entry : namespaceListeners.entrySet()) {
-                String basePath = namespacePath(entry.getValue());
-                if (!path.startsWith(basePath + "/")) {
-                    continue;
-                }
-                String rest = path.substring(basePath.length() + 1);
-                if (rest.indexOf('/') >= 0) {
+        if (!listenersByNamespacePath.isEmpty() && path.startsWith(SCALABLE_TOPIC_PATH + "/")) {
+            String parent = path.substring(0, path.lastIndexOf('/'));
+            for (NamespaceListener listener : listenersByNamespacePath.getOrDefault(parent, Set.of())) {
+                if (!parent.equals(namespaceListeners.get(listener))) {
                     continue;
                 }
                 try {
-                    entry.getKey().onNotification(notification);
+                    listener.onNotification(notification);
                 } catch (Exception e) {
-                    log.warn().attr("listener", entry.getKey())
+                    log.warn().attr("listener", listener)
                             .attr("path", path)
                             .exceptionMessage(e)
                             .log("Failed to dispatch scalable-topic namespace notification");

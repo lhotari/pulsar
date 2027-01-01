@@ -19,9 +19,16 @@
 package org.apache.pulsar.broker.resources;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
@@ -145,9 +152,165 @@ public class ScalableTopicListenerRegistryTest {
         resources.deregisterPathListener(new RecordingListener("/topics/tenant/ns/never"));
     }
 
-    private static final class RecordingListener
+    @Test
+    public void registeringAgainRefreshesThePath() {
+        var listener = new RecordingListener("/topics/tenant/ns/a");
+        resources.registerPathListener(listener);
+        resources.registerPathListener(listener);
+        resources.handleNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/a"));
+        assertEquals(listener.received.size(), 1, "a listener that registered twice must see an event once");
+
+        listener.path = "/topics/tenant/ns/b";
+        resources.registerPathListener(listener);
+        resources.handleNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/a"));
+        assertEquals(listener.received.size(), 1, "the previous path must not reach the listener");
+        resources.handleNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/b"));
+        assertEquals(listener.received.size(), 2);
+
+        // By the path that it registered with, whatever it returns now
+        listener.path = "/topics/tenant/ns/c";
+        resources.deregisterPathListener(listener);
+        resources.handleNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/b"));
+        assertEquals(listener.received.size(), 2);
+    }
+
+    @Test
+    public void listenerThatAnotherOneMovesDoesNotReceiveItsPreviousPath() {
+        String path = "/topics/tenant/ns/a";
+        List<RecordingListener> both = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            both.add(new RecordingListener(path) {
+                @Override
+                public void onNotification(Notification notification) {
+                    super.onNotification(notification);
+                    // Whichever comes first moves the other
+                    RecordingListener other = both.get(both.get(0) == this ? 1 : 0);
+                    other.path = "/topics/tenant/ns/b";
+                    resources.registerPathListener(other);
+                }
+            });
+        }
+        both.forEach(resources::registerPathListener);
+
+        resources.handleNotification(new Notification(NotificationType.Modified, path));
+
+        assertEquals(both.get(0).received.size() + both.get(1).received.size(), 1);
+    }
+
+    @Test
+    public void namespaceListenerThatAnotherOneMovesDoesNotReceiveItsPreviousNamespace() {
+        class Listener implements ScalableTopicResources.NamespaceListener {
+            NamespaceName namespace = NamespaceName.get("tenant/ns");
+            Listener other;
+            int received;
+
+            @Override public NamespaceName getNamespaceName() {
+                return namespace;
+            }
+            @Override public void onNotification(Notification notification) {
+                received++;
+                // Whichever comes first moves the other
+                other.namespace = NamespaceName.get("tenant/ns2");
+                resources.registerNamespaceListener(other);
+            }
+        }
+        var first = new Listener();
+        var second = new Listener();
+        first.other = second;
+        second.other = first;
+        resources.registerNamespaceListener(first);
+        resources.registerNamespaceListener(second);
+
+        resources.handleNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/a"));
+
+        assertEquals(first.received + second.received, 1);
+    }
+
+    @Test
+    public void failedRefreshKeepsThePreviousPath() {
+        var listener = new RecordingListener("/topics/tenant/ns/a");
+        resources.registerPathListener(listener);
+        listener.path = null;
+        assertThrows(NullPointerException.class, () -> resources.registerPathListener(listener));
+
+        resources.handleNotification(new Notification(NotificationType.Modified, "/topics/tenant/ns/a"));
+        assertEquals(listener.received.size(), 1);
+    }
+
+    @Test
+    public void listenerIsKeptWhileOthersOfItsPathComeAndGo() throws Exception {
+        String path = "/topics/tenant/ns/a";
+        var stop = new AtomicBoolean();
+        var started = new CountDownLatch(1);
+        var others = CompletableFuture.runAsync(() -> {
+            var other = new RecordingListener(path);
+            while (!stop.get()) {
+                resources.registerPathListener(other);
+                resources.deregisterPathListener(other);
+                started.countDown();
+            }
+        });
+        try {
+            assertTrue(started.await(10, TimeUnit.SECONDS));
+            for (int i = 0; i < 20_000; i++) {
+                var listener = new RecordingListener(path);
+                resources.registerPathListener(listener);
+                resources.handleNotification(new Notification(NotificationType.Modified, path));
+                assertEquals(listener.received.size(), 1);
+                resources.deregisterPathListener(listener);
+            }
+        } finally {
+            stop.set(true);
+            others.get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void namespaceListenerReceivesOnlyTheRecordsOfItsNamespace() {
+        List<String> received = new ArrayList<>();
+        var namespace = new AtomicReference<>(NamespaceName.get("tenant/ns"));
+        var listener = new ScalableTopicResources.NamespaceListener() {
+            @Override public NamespaceName getNamespaceName() {
+                return namespace.get();
+            }
+            @Override public void onNotification(Notification notification) {
+                received.add(notification.getPath());
+                throw new RuntimeException("boom");
+            }
+        };
+        var second = new ArrayList<String>();
+        resources.registerNamespaceListener(listener);
+        resources.registerNamespaceListener(new ScalableTopicResources.NamespaceListener() {
+            @Override public NamespaceName getNamespaceName() {
+                return NamespaceName.get("tenant/ns");
+            }
+            @Override public void onNotification(Notification notification) {
+                second.add(notification.getPath());
+            }
+        });
+        List<String> paths = List.of("/topics/tenant/ns/a", "/topics/tenant/ns", "/topics/tenant/ns/a/controller",
+                "/topics/tenant/ns/a/subscriptions/s", "/topics/tenant/ns2/b", "/topics/other/ns/c",
+                "/topics/tenant/ns//a", "/topics/tenant/ns/a/",
+                "/admin/tenant/ns/d", "/topics", "/");
+        paths.forEach(path -> resources.handleNotification(new Notification(NotificationType.Modified, path)));
+        assertEquals(received, List.of("/topics/tenant/ns/a"));
+        assertEquals(second, received, "a listener that throws must not stop the others");
+
+        namespace.set(NamespaceName.get("tenant/ns2"));
+        resources.registerNamespaceListener(listener);
+        paths.forEach(path -> resources.handleNotification(new Notification(NotificationType.Modified, path)));
+        assertEquals(received, List.of("/topics/tenant/ns/a", "/topics/tenant/ns2/b"));
+        assertEquals(second.size(), 2, "moving a listener must not affect the others of its namespace");
+
+        resources.deregisterNamespaceListener(listener);
+        resources.deregisterNamespaceListener(listener);
+        paths.forEach(path -> resources.handleNotification(new Notification(NotificationType.Modified, path)));
+        assertEquals(received.size(), 2);
+    }
+
+    private static class RecordingListener
             implements ScalableTopicResources.MetadataPathListener {
-        final String path;
+        String path;
         final List<Notification> received = new ArrayList<>();
 
         RecordingListener(String path) {
