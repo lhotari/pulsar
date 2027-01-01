@@ -21,6 +21,7 @@ package org.apache.pulsar.client.api.v5;
 import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import lombok.Cleanup;
@@ -123,6 +124,53 @@ public class V5MultiBrokerControllerFailoverTest extends V5MultiBrokerClientBase
                 sent.add(value);
             }
             receiveUntil(consumer, sent);
+        } finally {
+            leader.close();
+        }
+    }
+
+    /**
+     * A broker that leads the controller stops with a stream consumer connected. It doesn't wait for the consumer's
+     * grace period, which starts when the connection closes, and it keeps the registration.
+     */
+    @Test
+    public void testLeaderStopsWithoutWaitingForTheGracePeriod() throws Exception {
+        String topic = newScalableTopic(1);
+        TopicName tn = TopicName.get(topic);
+        // The default timeout. The cluster's brokers use 0, which doesn't wait for the executors at all.
+        PulsarService leader = SharedMultiBrokerPulsarCluster.get().startExtraBroker(config -> {
+            config.setBrokerShutdownTimeoutMs(60_000);
+            return new PulsarService(config);
+        });
+        try {
+            ScalableTopicController controller =
+                    leader.getBrokerService().getScalableTopicService().getOrCreateController(tn).get();
+            assertThat(controller.isLeader()).as("the extra broker leads").isTrue();
+            @Cleanup
+            Producer<String> producer = v5Client.newProducer(Schema.string())
+                    .topic(topic)
+                    .create();
+            @Cleanup
+            StreamConsumer<String> consumer = v5Client.newStreamConsumer(Schema.string())
+                    .topic(topic)
+                    .subscriptionName("sub")
+                    .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                    .subscribe();
+            producer.newMessage().key("k").value("before").send();
+            receiveUntil(consumer, Set.of("before"));
+            var resources = brokers.get(0).getPulsarResources().getScalableTopicResources();
+            List<String> registered = resources.listConsumersAsync(tn, "sub").get();
+            assertThat(registered).as("registered consumers").hasSize(1);
+
+            long startNanos = System.nanoTime();
+            leader.close();
+
+            assertThat(Duration.ofNanos(System.nanoTime() - startNanos)).as("time to stop")
+                    .isLessThan(Duration.ofSeconds(20));
+            assertThat(resources.listConsumersAsync(tn, "sub").get()).as("registered consumers after the stop")
+                    .isEqualTo(registered);
+            producer.newMessage().key("k").value("after").send();
+            receiveUntil(consumer, Set.of("after"));
         } finally {
             leader.close();
         }

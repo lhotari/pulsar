@@ -532,6 +532,38 @@ public class ScalableTopicControllerFailoverTest {
                 .as("registered consumers").containsExactly("consumer-1");
     }
 
+    /**
+     * A controller that moves away from a running broker and back: the broker leads again, and evicts the consumer that
+     * hasn't come back, but not the one that has.
+     */
+    @Test(timeOut = 60_000)
+    public void testBrokerEvictsAgainAfterItsControllerMovedAndCameBack() throws Exception {
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setScalableTopicAutoScaleEnabled(false);
+        config.setScalableTopicConsumerSessionGracePeriodSeconds(3);
+        when(broker1.brokerService.getPulsar().getConfig()).thenReturn(config);
+        ScalableTopicService service = new ScalableTopicService(broker1.brokerService, broker1.resources,
+                broker1.coordinationService);
+        try {
+            ScalableTopicController controller = service.getOrCreateController(topic).get();
+            service.registerConsumer(topic, "sub", "back", 1L, ScalableConsumerType.STREAM, openCnx()).get();
+            service.registerConsumer(topic, "sub", "gone", 2L, ScalableConsumerType.STREAM, openCnx()).get();
+            broker2.newController().initialize().get();
+
+            broker2.takeOverControllerLock();
+            Awaitility.await().until(() -> !controller.isLeader());
+            broker1.takeOverControllerLock();
+            Awaitility.await().until(controller::isLeader);
+            service.registerConsumer(topic, "sub", "back", 3L, ScalableConsumerType.STREAM, openCnx()).get();
+
+            Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                    assertThat(broker1.resources.listConsumersAsync(topic, "sub").get())
+                            .as("registered consumers").containsExactly("back"));
+        } finally {
+            service.close();
+        }
+    }
+
     @Test(timeOut = 30_000)
     public void testOldAutoEvaluationCannotBlockOrClearTheReacquiredTerm() throws Exception {
         ServiceConfiguration config = new ServiceConfiguration();
@@ -696,6 +728,7 @@ public class ScalableTopicControllerFailoverTest {
             when(brokerService.getPulsar()).thenReturn(pulsar);
             when(pulsar.getBrokerId()).thenReturn(brokerId);
             when(pulsar.getExecutor()).thenReturn(scheduler);
+            when(pulsar.getConfiguration()).thenReturn(new ServiceConfiguration());
             when(pulsar.getAdminClient()).thenReturn(admin);
             when(admin.scalableTopics()).thenReturn(scalableTopics);
             when(scalableTopics.createSegmentAsync(anyString(), any()))

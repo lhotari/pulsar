@@ -774,7 +774,9 @@ public class SubscriptionCoordinator {
     private CompletableFuture<Void> evictExpiredConsumer(String consumerName, ScheduledFuture<?> timer) {
         synchronized (this) {
             ConsumerSession session = sessions.get(consumerName);
-            if (closed || session == null || session.isConnected() || session.getGraceTimer() != timer) {
+            // The scheduler is shut down when the broker stops: the consumer may be connected to the next leader
+            if (closed || scheduler.isShutdown() || session == null || session.isConnected()
+                    || session.getGraceTimer() != timer) {
                 return CompletableFuture.completedFuture(null);
             }
             sessions.remove(consumerName);

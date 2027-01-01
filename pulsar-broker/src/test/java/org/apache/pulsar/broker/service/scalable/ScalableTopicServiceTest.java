@@ -344,6 +344,97 @@ public class ScalableTopicServiceTest {
         assertTrue(scheduler.awaitTermination(2, TimeUnit.SECONDS));
     }
 
+    /** Stops the service as the broker does, which then waits for its executor's pending tasks. */
+    private void stopAndAwaitExecutors() throws Exception {
+        service.stop();
+        awaitExecutors();
+    }
+
+    private void awaitExecutors() throws Exception {
+        scheduler.shutdown();
+        assertThat(scheduler.awaitTermination(5, TimeUnit.SECONDS)).as("broker's executor terminated").isTrue();
+        assertThat(service.getScheduler().awaitTermination(5, TimeUnit.SECONDS))
+                .as("controllers' executor terminated").isTrue();
+    }
+
+    @Test(timeOut = 30_000)
+    public void testGracePeriodDoesNotDelayShutdown() throws Exception {
+        scheduler.setRemoveOnCancelPolicy(false);
+        TopicName topic = scalableTopic("stop-grace");
+        service.createScalableTopic(topic, 2).get();
+        TransportCnx cnx = openCnx();
+        register(topic, cnx).get();
+        service.onConsumerDisconnect(topic, "sub", "consumer", cnx);
+
+        stopAndAwaitExecutors();
+
+        assertThat(resources.listConsumersAsync(topic, "sub").get())
+                .as("registrations left to the next leader").containsExactly("consumer");
+    }
+
+    /**
+     * A subscribe that arrives before the broker has closed the connection is answered. The close then starts no grace
+     * period, and the registration stays for the next leader.
+     */
+    @Test(timeOut = 30_000)
+    public void testSubscribeAfterStop() throws Exception {
+        scheduler.setRemoveOnCancelPolicy(false);
+        TopicName led = scalableTopic("stop-led");
+        TopicName other = scalableTopic("stop-other");
+        service.createScalableTopic(led, 2).get();
+        service.createScalableTopic(other, 2).get();
+        service.getOrCreateController(led).get();
+
+        service.stop();
+
+        for (TopicName topic : List.of(led, other)) {
+            TransportCnx cnx = openCnx();
+            assertThat(register(topic, cnx).get(10, TimeUnit.SECONDS).assignedSegments())
+                    .as("segments of " + topic).hasSize(2);
+            service.onConsumerDisconnect(topic, "sub", "consumer", cnx);
+        }
+        awaitExecutors();
+        for (TopicName topic : List.of(led, other)) {
+            assertThat(resources.listConsumersAsync(topic, "sub").get())
+                    .as("registrations of " + topic).containsExactly("consumer");
+        }
+    }
+
+    @Test(timeOut = 30_000)
+    public void testStopDuringATakeover() throws Exception {
+        scheduler.setRemoveOnCancelPolicy(false);
+        TopicName topic = scalableTopic("stop-takeover");
+        service.createScalableTopic(topic, 2).get();
+        service.close();
+        ScalableTopicResources heldResources = spy(resources);
+        doReturn(CompletableFuture.completedFuture(List.of("sub"))).when(heldResources).listSubscriptionsAsync(topic);
+        CompletableFuture<List<String>> held = new CompletableFuture<>();
+        doReturn(held).when(heldResources).listConsumersAsync(topic, "sub");
+        service = new ScalableTopicService(brokerService, heldResources, coordinationService);
+        CompletableFuture<ScalableTopicController> controller = service.getOrCreateController(topic);
+        Awaitility.await().untilAsserted(() -> verify(heldResources).listConsumersAsync(topic, "sub"));
+
+        service.stop();
+        held.complete(List.of("consumer"));
+
+        assertThat(controller).as("takeover").succeedsWithin(10, TimeUnit.SECONDS);
+        awaitExecutors();
+    }
+
+    /** The coordination service releases the locks when the broker closes it, after the connections have closed. */
+    @Test(timeOut = 30_000)
+    public void testStopLeavesTheLockToTheCoordinationService() throws Exception {
+        TopicName topic = scalableTopic("stop-lock");
+        service.createScalableTopic(topic, 2).get();
+        service.getOrCreateController(topic).get();
+
+        service.stop();
+        assertThat(store.exists(resources.controllerLockPath(topic)).get()).as("lock after the stop").isTrue();
+
+        coordinationService.close();
+        assertThat(store.exists(resources.controllerLockPath(topic)).get()).as("lock after the close").isFalse();
+    }
+
     @Test
     public void testControllerOwnerCheckToleratesSchedulerShutdown() {
         TopicName segment = SegmentTopicName.fromParent(scalableTopic("owner-check"), HashRange.of(0, 0xffff), 0);
@@ -383,7 +474,7 @@ public class ScalableTopicServiceTest {
         TopicName topic = scalableTopic("metrics-cleanup");
         service.createScalableTopic(topic, 1).get();
         ScalableTopicController controller = service.getOrCreateController(topic).get();
-        Object[] tasks = scheduler.getQueue().toArray();
+        Object[] tasks = service.getScheduler().getQueue().toArray();
         clearInvocations(observedResources, scalableTopicsAdmin);
 
         service.closeMetrics();
@@ -393,7 +484,7 @@ public class ScalableTopicServiceTest {
         assertThat(controller.isClosed()).isFalse();
         assertThat(controller.isLeader()).isTrue();
         assertThat(store.exists(resources.controllerLockPath(topic)).get()).isTrue();
-        assertThat(scheduler.getQueue().toArray()).containsExactlyInAnyOrder(tasks);
+        assertThat(service.getScheduler().getQueue().toArray()).containsExactlyInAnyOrder(tasks);
     }
 
     /** A consumer whose first subscribe timed out while the controller was loading, and then repeated it. */
@@ -506,7 +597,7 @@ public class ScalableTopicServiceTest {
         return create;
     }
 
-    private CompletableFuture<?> register(TopicName topic, TransportCnx cnx) {
+    private CompletableFuture<ConsumerAssignment> register(TopicName topic, TransportCnx cnx) {
         return service.registerConsumer(topic, "sub", "consumer", 1, ScalableConsumerType.STREAM, cnx);
     }
 
@@ -653,7 +744,8 @@ public class ScalableTopicServiceTest {
         // cancel but makes a no-op: the queue empties once that retry ran.
         Awaitility.await().untilAsserted(() -> {
             assertFalse(store.exists(lockPath).get(), "the failed controller must give the lock back");
-            assertTrue(scheduler.getQueue().isEmpty(), "the failed controller must leave no task scheduled");
+            assertTrue(service.getScheduler().getQueue().isEmpty(),
+                    "the failed controller must leave no task scheduled");
         });
         // The close leaves the persisted registrations to the next controller.
         assertEquals(resources.listConsumersAsync(tn, "sub-a").get(), List.of("c1"));
@@ -662,10 +754,11 @@ public class ScalableTopicServiceTest {
         // The retry runs the only controller of the topic. Serving, it schedules the GC and auto
         // split/merge ticks, and restores c1 and c2 with grace timers: releasing it cancels them.
         assertTrue(service.getOrCreateController(tn).get().isLeader(), "the retry must lead the topic");
-        assertFalse(scheduler.getQueue().isEmpty(), "the serving controller must have scheduled its tasks");
+        assertFalse(service.getScheduler().getQueue().isEmpty(),
+                "the serving controller must have scheduled its tasks");
         service.releaseController(tn).get();
         assertFalse(store.exists(lockPath).get());
-        assertTrue(scheduler.getQueue().isEmpty(), "no task may outlive the released controller");
+        assertTrue(service.getScheduler().getQueue().isEmpty(), "no task may outlive the released controller");
     }
 
     /**
@@ -705,7 +798,7 @@ public class ScalableTopicServiceTest {
         assertFalse(store.exists(lockPath).get());
         // Once the failed attempt's takeover retry ran, as a no-op.
         Awaitility.await().untilAsserted(() ->
-                assertTrue(scheduler.getQueue().isEmpty(), "no task may outlive the released controller"));
+                assertTrue(service.getScheduler().getQueue().isEmpty(), "no task may outlive the released controller"));
     }
 
     @Test

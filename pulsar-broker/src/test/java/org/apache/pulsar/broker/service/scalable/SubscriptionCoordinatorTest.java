@@ -44,6 +44,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
@@ -688,6 +689,22 @@ public class SubscriptionCoordinatorTest {
         // Past the 200ms grace period, the persisted registration must still be there.
         Awaitility.await().during(1, TimeUnit.SECONDS).atMost(2, TimeUnit.SECONDS).untilAsserted(() ->
                 verify(resources, never()).unregisterConsumerAsync(topicName, "test-sub", "consumer-1"));
+    }
+
+    /** An eviction can wait for a layout change, until the consumer is connected to the next leader. */
+    @Test
+    public void testEvictionThatWaitedForItsTurnDoesNothingOnceTheSchedulerIsShutDown() {
+        AtomicReference<Supplier<CompletableFuture<Void>>> eviction = new AtomicReference<>();
+        coordinator.setEvictionScheduler(eviction::set);
+        TransportCnx cnx = openCnx();
+        coordinator.registerConsumer("consumer-1", 1L, cnx).join();
+        coordinator.onConsumerDisconnect("consumer-1", cnx);
+        Awaitility.await().until(() -> eviction.get() != null);
+
+        scheduler.shutdown();
+        eviction.get().get().join();
+
+        verify(resources, never()).unregisterConsumerAsync(topicName, "test-sub", "consumer-1");
     }
 
     @Test

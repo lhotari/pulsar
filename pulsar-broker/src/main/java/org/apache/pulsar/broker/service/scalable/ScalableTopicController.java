@@ -110,6 +110,7 @@ public class ScalableTopicController {
     private final TopicName topicName;
     private final ScalableTopicResources resources;
     private final BrokerService brokerService;
+    private ScheduledExecutorService scheduler;
     private final LeaderElection<String> leaderElection;
     /** Wall-clock source used for sealed-segment retention math. Tests override. */
     private final Clock clock;
@@ -263,6 +264,7 @@ public class ScalableTopicController {
         this.topicName = topicName;
         this.resources = resources;
         this.brokerService = brokerService;
+        this.scheduler = brokerService.getPulsar().getExecutor();
         this.clock = clock;
         this.gcInterval = gcInterval;
         this.log = LOG.with().attr("topic", topicName).build();
@@ -699,7 +701,12 @@ public class ScalableTopicController {
     }
 
     private ScheduledExecutorService scheduler() {
-        return brokerService.getPulsar().getExecutor();
+        return scheduler;
+    }
+
+    /** Before {@link #initialize()}. */
+    void setScheduler(ScheduledExecutorService scheduler) {
+        this.scheduler = scheduler;
     }
 
     private void runGcTickSafely() {
@@ -1156,7 +1163,7 @@ public class ScalableTopicController {
                     topicName,
                     currentLayout,
                     resources,
-                    brokerService.getPulsar().getExecutor());
+                    scheduler());
         }
         Duration gracePeriod = Duration.ofSeconds(
                 config.getScalableTopicConsumerSessionGracePeriodSeconds());
@@ -1166,7 +1173,7 @@ public class ScalableTopicController {
                 topicName,
                 currentLayout,
                 resources,
-                brokerService.getPulsar().getExecutor(),
+                scheduler(),
                 gracePeriod,
                 checker,
                 Duration.ofSeconds(drainInterval.lowerEndpoint()),
