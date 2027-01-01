@@ -2494,9 +2494,15 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private int bookkeeperClientSpeculativeReadTimeoutInMillis = 0;
     @FieldContext(
         category = CATEGORY_STORAGE_BK,
-        doc = "Number of channels per bookie"
+        doc = "Number of connections of a BookKeeper client of the broker to each bookie. All adds and reads of a"
+            + " ledger use the same connection to a bookie. Fewer connections can save CPU on the broker and the"
+            + " bookies, because more requests and responses are sent together, but a stalled connection then delays"
+            + " more ledgers. A single IO thread handles a connection, including its TLS encryption. Consider a"
+            + " higher value when single BookKeeper IO threads are close to a full CPU while others have capacity"
+            + " left. By default, the names of these threads start with bookkeeper-io. Consider 2 to save more CPU,"
+            + " after checking the throughput and the tail latency with your workload."
     )
-    private int bookkeeperNumberOfChannelsPerBookie = 16;
+    private int bookkeeperNumberOfChannelsPerBookie = 4;
     @FieldContext(
         dynamic = true,
         category = CATEGORY_STORAGE_BK,
